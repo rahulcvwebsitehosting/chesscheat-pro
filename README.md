@@ -34,14 +34,25 @@ Beast and Fast switch each other off. Settings (including badges and the eval ba
 
 ## Installing it
 
+### Easiest way: the release ZIP
+
+1. Go to the [Releases page](https://github.com/rahulcvwebsitehosting/chesscheat-pro/releases) and download **`ChessCheat-Pro-v4.3.0.zip`** from the latest release.
+2. Unzip it somewhere you'll find it again (for example a new folder on your Desktop). On Windows: right-click the ZIP → **Extract All**. On macOS: double-click it.
+3. Open `chrome://extensions` in Chrome (or `edge://extensions` in Edge) and switch on **Developer mode** (top-right toggle).
+4. Click **Load unpacked** and select the extracted folder — the one that has `manifest.json` at the top level. (Don't pick the ZIP file itself; Chrome needs the unzipped folder.)
+5. Optional but handy: pin ChessCheat Pro to your toolbar with the puzzle-piece icon.
+6. Open Chess.com, open any board, and press **Start Analysis** in the floating panel. That's it.
+
+**Firefox:** unzip the same way, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…**, and choose the `manifest.json` inside the extracted folder. Temporary add-ons disappear when Firefox closes, so you'll need to load it again next time.
+
+### From source instead
+
 ```bash
 git clone https://github.com/rahulcvwebsitehosting/chesscheat-pro.git
 cd chesscheat-pro
 ```
 
-**Chrome / Edge:** open `chrome://extensions` (or `edge://extensions`), turn on Developer mode, click **Load unpacked**, and pick this folder. Then open Chess.com and press **Start Analysis** in the panel.
-
-**Firefox:** open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…**, and choose `manifest.json`. Temporary add-ons disappear when Firefox closes, so you'll need to load it again next time.
+Then load the cloned folder the same way as above (**Load unpacked** → select the folder). This is the route if you want to tweak the code.
 
 ## Using it
 
