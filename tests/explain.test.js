@@ -6,8 +6,8 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, gradeMoveBadge};')();
-const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, gradeMoveBadge } = api;
+const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, gradeMoveBadge};')();
+const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, gradeMoveBadge } = api;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -119,6 +119,11 @@ check('transition: mass change classified as new-position', t.type === 'new-posi
 t = classifyBoardTransition(parseBoard('4k3/8/8/8/4P3/8/8/4K3'), parseBoard('4k3/8/8/8/4p3/8/8/4K3'));
 check('transition: colour-flip in place is ambiguous', t.type === 'ambiguous', JSON.stringify(t));
 check('countChanged counts differing squares', countChanged(start, applyUci(start, 'e2e4')) === 2);
+check('back-rank pawn: white pawn on rank 8 detected (picker open)', hasBackRankPawn('P7/8/8/8/8/8/8/4K2k') === true);
+check('back-rank pawn: black pawn on rank 1 detected (picker open)', hasBackRankPawn('4k2K/8/8/8/8/8/8/7p') === true);
+check('back-rank pawn: start position has none', hasBackRankPawn('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR') === false);
+check('back-rank pawn: pawn on rank 7 is fine, not a picker', hasBackRankPawn('4k3/P7/8/8/8/8/8/4K3') === false);
+check('back-rank pawn: null/garbage fen is false', hasBackRankPawn(null) === false && hasBackRankPawn('8/8') === false);
 
 // 19. inferSideToMoveFromCheck: exactly one king in check => that side to move
 check('in-check inference: white in check => white to move', inferSideToMoveFromCheck(parseBoard('4k3/8/8/8/4r3/8/8/4K3')) === 'w');

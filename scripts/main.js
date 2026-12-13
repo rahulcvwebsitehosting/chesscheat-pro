@@ -311,6 +311,17 @@ function countChanged(prev, next) {
   return n;
 }
 
+// A pawn on the first/last rank is never a settled legal position: it means
+// the promotion picker is open mid-move. Tick() must wait for the picker to
+// resolve instead of diffing/analysing that illegal snapshot (which flips
+// the turn, clears analysis, and leaves autoplay stuck with the picker open).
+function hasBackRankPawn(fenPart) {
+  if (!fenPart) return false;
+  const ranks = fenPart.split('/');
+  if (ranks.length !== 8) return false;
+  return /[Pp]/.test(ranks[0]) || /[Pp]/.test(ranks[7]);
+}
+
 // Classify a board transition — this is what separates "a move was played"
 // from "a brand-new position was loaded" (next Puzzle Rush puzzle, new game,
 // rematch). The old code treated a failed diff as "alternate the turn",
@@ -1780,7 +1791,7 @@ async function dragMove(uci, kind) {
   const drop = targetAt(dropSq); // re-resolve: the source press re-rendered pieces
   fireTypes(drop, k.up, b.x, b.y, 0);
   // Promotion? Chess.com opens a picker; click the requested piece.
-  if (uci[4]) await tryPromotionPicker(uci, prePieces);
+  if (uci[4]) await tryPromotionPicker(uci, prePieces, expectedFenAfter(S.board, uci));
   return true;
 }
 
@@ -1813,7 +1824,7 @@ async function clickMove(uci, kind) {
     } catch (e) {}
     await sleep(140); // selection/picker needs a beat to register
   }
-  if (uci[4]) await tryPromotionPicker(uci, prePieces);
+  if (uci[4]) await tryPromotionPicker(uci, prePieces, expectedFenAfter(S.board, uci));
   return true;
 }
 
@@ -1835,17 +1846,31 @@ async function tryPromotionPicker(uci, prePieces, expectedFen) {
   const boardEl = document.querySelector('wc-chess-board');
   const sqSize = boardEl ? boardEl.getBoundingClientRect().width / 8 : 0;
   const promoSel = '[class*="promot"], [class*="Promotion"], [class*="promo"]';
-  for (let i = 0; i < 40; i++) {
+  // Picker pieces may carry the two-letter class (wq), a type word (queen),
+  // data-piece-type, or an aria label — accept any of those signals.
+  const typeWord = { q: 'queen', r: 'rook', b: 'bishop', n: 'knight' }[uci[4]] || '';
+  const matchesWant = (el) => {
+    if (!el || !el.classList) return false;
+    if (el.classList.contains(want)) return true;
+    if (el.getAttribute && el.getAttribute('data-piece-type') === uci[4]) return true;
+    const hay = (String(el.className && el.className.baseVal !== undefined ? '' : el.className || '') + ' ' +
+      (el.getAttribute ? (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') : '')).toLowerCase();
+    return !!typeWord && hay.includes(typeWord);
+  };
+  for (let i = 0; i < 24; i++) {
     await sleep(75);
     const found = new Set();
-    const consider = (el) => { if (el) found.add(el); };
-    document.querySelectorAll('[class*="promot"] .piece.' + want + ', [class*="promo"] .piece.' + want)
-      .forEach(consider);
-    document.querySelectorAll('.piece.' + want).forEach(el => {
-      consider(el.classList && el.classList.contains('piece') ? el : el.querySelector('.piece.' + want));
-    });
-    document.querySelectorAll('[data-piece-type="' + uci[4] + '"]').forEach(el => {
-      consider(el.classList && el.classList.contains('piece') ? el : el.querySelector('.piece.' + want));
+    const consider = (el) => {
+      if (!el) return;
+      const cand = (el.classList && el.classList.contains('piece')) ? el
+        : (el.querySelector ? el.querySelector('.piece') : null) || el;
+      found.add(cand);
+    };
+    document.querySelectorAll('.piece.' + want).forEach(consider);
+    document.querySelectorAll('[data-piece-type="' + uci[4] + '"]').forEach(el => { if (matchesWant(el)) consider(el); });
+    if (typeWord) document.querySelectorAll('.piece').forEach(el => { if (matchesWant(el)) consider(el); });
+    document.querySelectorAll(promoSel).forEach(box => {
+      box.querySelectorAll('.piece, [data-piece-type]').forEach(el => { if (matchesWant(el)) consider(el); });
     });
     let best = null, bestScore = Infinity;
     for (const target of found) {
@@ -1865,6 +1890,22 @@ async function tryPromotionPicker(uci, prePieces, expectedFen) {
       if (inBoard) score += 5000;
       if (score < bestScore) { bestScore = score; best = { el: target, cx, cy }; }
     }
+    if (!best) {
+      // No type-matched candidate: fall back to the picker piece closest to
+      // the destination square inside a promotion container (the picker is
+      // laid out outward from the promotion square, queen first). Container
+      // only — this can never click an unrelated board piece.
+      for (const box of document.querySelectorAll(promoSel)) {
+        box.querySelectorAll('.piece').forEach(el => {
+          if (prePieces && prePieces.has(el)) return;
+          const r = el.getBoundingClientRect();
+          if (!r.width || !r.height) return;
+          const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+          const score = dest ? Math.hypot(cx - dest.x, cy - dest.y) : 0;
+          if (score < bestScore) { bestScore = score; best = { el, cx, cy }; }
+        });
+      }
+    }
     if (!best) continue; // picker not open yet — keep waiting, click nothing
     firePointer('pointerdown', best.cx, best.cy, best.el);
     firePointer('mousedown', best.cx, best.cy, best.el);
@@ -1874,7 +1915,7 @@ async function tryPromotionPicker(uci, prePieces, expectedFen) {
     best.el.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: best.cx, clientY: best.cy }));
     // Verify the promotion actually happened (or that the board changed at
     // all when no expected FEN was supplied).
-    for (let v = 0; v < 10; v++) {
+    for (let v = 0; v < 8; v++) {
       await sleep(90);
       const now = getFenString();
       if (expectedFen ? now === expectedFen : now !== (S.fenPart || '')) return true;
@@ -2743,6 +2784,10 @@ function tick() {
 
   const fenPart = getFenString();
   if (!isValidFenPart(fenPart)) return;
+  // Promotion picker open (pawn parked on the back rank): not a settled
+  // position — wait for the picker click to resolve the promotion, then
+  // diff clean-board → promoted-board as one move.
+  if (hasBackRankPawn(fenPart)) return;
 
   if (fenPart !== S.fenPart) {
     const newBoard = parseBoard(fenPart);
