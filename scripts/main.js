@@ -1387,7 +1387,20 @@ function updateBadges() {
   const title = document.getElementById('cc-best-title');
   if (title) title.textContent = isYourTurn()
     ? (S.mode === 'game' ? 'Your best move — and why' : 'Puzzle solution — and why')
-    : (S.mode === 'game' ? "Opponent's best move — why they should play it" : "Bot's best move — why");
+    : (S.mode === 'game' ? 'Opponent to move — waiting for their move' : 'Bot to move — waiting for their move');
+  // Never present the opponent's engine move as the headline suggestion:
+  // while it is not our turn the main slot waits (the predicted reply card
+  // still shows OUR next move from the engine line).
+  if (!isYourTurn() || (S.mode !== 'game' && !S.turnConfirmed)) {
+    const bestEl2 = document.getElementById('cc-best-move');
+    if (bestEl2 && bestEl2.textContent !== 'Waiting…') {
+      bestEl2.textContent = S.mode === 'game' ? 'Waiting for opponent…' : 'Waiting for bot…';
+      bestEl2.classList.add('calculating'); bestEl2.classList.remove('ready');
+    }
+    const ind2 = document.getElementById('cc-arrow-indicator');
+    if (ind2) ind2.style.display = 'none';
+    if (document.querySelector('.cheat-highlight')) clearHighlights();
+  }
 }
 
 function updateUIState(isRunning) {
@@ -1497,6 +1510,9 @@ function clearHighlights() {
 function renderHighlightBoxes() {
   const boardEl = document.querySelector('wc-chess-board');
   if (!boardEl || !S.analysis || !S.analysis.bestMove) return;
+  // Highlights are OUR suggestion only: never draw boxes for the opponent's
+  // engine move while it is their turn (or while a puzzle turn is unproven).
+  if (!isYourTurn() || (S.mode !== 'game' && !S.turnConfirmed)) { clearHighlights(); return; }
   if (S.analysis.fenPart !== S.fenPart) { clearHighlights(); return; } // stale — board moved
   const rect = boardEl.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
@@ -1520,6 +1536,11 @@ function renderHighlightBoxes() {
 }
 function applyHighlights(uci) {
   const ind = document.getElementById('cc-arrow-indicator');
+  if (!isYourTurn() || (S.mode !== 'game' && !S.turnConfirmed)) {
+    if (ind) ind.style.display = 'none';
+    clearHighlights();
+    return;
+  }
   if (ind && uci && uci.length >= 4) {
     ind.style.display = 'flex';
     document.getElementById('cc-from-square').textContent = uci.slice(0, 2);
@@ -2530,6 +2551,13 @@ function startSearch() {
   S.livePv = []; S.liveScore = null; S.liveDepth = 0;
   const depthLive = document.getElementById('cc-live-depth');
   if (depthLive) depthLive.textContent = '';
+  // If this search is for OUR turn, the headline should say Analyzing (it may
+  // still show "Waiting…" left over from an opponent-turn transient).
+  const bestElStart = document.getElementById('cc-best-move');
+  if (bestElStart && isYourTurn() && (S.mode === 'game' || S.turnConfirmed)) {
+    bestElStart.textContent = 'Analyzing…';
+    bestElStart.classList.add('calculating'); bestElStart.classList.remove('ready');
+  }
   // Max strength is re-issued per search, but Hash is only re-sent when the
   // worker/mode changes (see sendEngineOptions) — reallocating a large hash
   // table on every move is a silent multi-second stall.
@@ -2604,11 +2632,22 @@ function finishAnalysis(bestMove) {
     mover: S.sideToMove, depth: effectiveDepth(),
   });
   const bestEl = document.getElementById('cc-best-move');
+  // Headline shows OUR move only. If it is the opponent's turn (or a puzzle
+  // turn is not yet proven), the engine result for the side to move is not
+  // presented as our suggestion: no headline move, no highlights (guarded in
+  // applyHighlights/renderHighlightBoxes too). The predicted-reply card below
+  // still shows YOUR next move from the engine line.
+  const mainTurn = yourTurn && (S.mode === 'game' || S.turnConfirmed);
   if (bestEl) {
-    bestEl.textContent = bestMove.slice(0, 2) + ' → ' + bestMove.slice(2, 4) + (bestMove[4] ? '=' + bestMove[4].toUpperCase() : '');
-    bestEl.classList.remove('calculating'); bestEl.classList.add('ready');
+    if (mainTurn) {
+      bestEl.textContent = bestMove.slice(0, 2) + ' → ' + bestMove.slice(2, 4) + (bestMove[4] ? '=' + bestMove[4].toUpperCase() : '');
+      bestEl.classList.remove('calculating'); bestEl.classList.add('ready');
+    } else {
+      bestEl.textContent = S.mode === 'game' ? 'Waiting for opponent…' : 'Waiting for bot…';
+      bestEl.classList.add('calculating'); bestEl.classList.remove('ready');
+    }
   }
-  setWhy('cc-why-main', main.points);
+  setWhy('cc-why-main', mainTurn ? main.points : []);
 
   // --- predicted opponent reply (PV[1]) explained too ---
   const replyCard = document.getElementById('cc-reply-card');
@@ -2820,7 +2859,12 @@ function tick() {
     S.lastAutoplayFailAt = 0;
     clearHighlights();
     const bestEl = document.getElementById('cc-best-move');
-    if (bestEl) { bestEl.textContent = 'Analyzing...'; bestEl.classList.add('calculating'); bestEl.classList.remove('ready'); }
+    if (bestEl) {
+      const myTurnNow = isYourTurn() && (S.mode === 'game' || S.turnConfirmed);
+      bestEl.textContent = myTurnNow ? 'Analyzing...'
+        : (S.mode === 'game' ? 'Opponent to move…' : 'Bot to move…');
+      bestEl.classList.add('calculating'); bestEl.classList.remove('ready');
+    }
     const arrow = document.getElementById('cc-arrow-indicator');
     if (arrow) arrow.style.display = 'none';
     setWhy('cc-why-main', []);
