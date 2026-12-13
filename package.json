@@ -1,0 +1,29 @@
+{
+  "name": "chesscheat-pro",
+  "version": "4.3.0",
+  "description": "Stockfish analysis for Chess.com with plain-English explanations, move-quality badges, an eval bar, Fast/Beast modes, and autoplay for games, puzzles, and Puzzle Rush.",
+  "scripts": {
+    "test": "node tests/explain.test.js",
+    "check": "node --check scripts/main.js && node --check engine-host.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rahulcvwebsitehosting/chesscheat-pro.git"
+  },
+  "author": "Rahul Shyam",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/rahulcvwebsitehosting/chesscheat-pro/issues"
+  },
+  "homepage": "https://github.com/rahulcvwebsitehosting/chesscheat-pro#readme",
+  "keywords": [
+    "chess",
+    "chess.com",
+    "stockfish",
+    "browser-extension",
+    "chess-analysis"
+  ],
+  "dependencies": {
+    "stockfish.wasm": "^0.10.0"
+  }
+}

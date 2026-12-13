@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "ChessCheat Pro",
+  "version": "4.3",
+  "icons": {
+    "16": "icon.png",
+    "48": "icon.png",
+    "128": "icon.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "chesscheatextension@gmail.com"
+    }
+  },
+  "description": "Stockfish analysis for chess.com with plain-English explanations for your best move, the opponent's best reply and the move they just played — plus Fast mode, a Beast mode powered by bundled Stockfish 19 NNUE, and optional autoplay for games, puzzles and Puzzle Rush.",
+  "web_accessible_resources": [
+    {
+      "resources": ["engine/*", "engine-host.html"],
+      "matches": ["https://www.chess.com/*", "https://chess.com/*"]
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
+  "content_scripts": [
+    {
+      "js": ["scripts/main.js"],
+      "matches": [
+        "https://www.chess.com/*",
+        "https://chess.com/*"
+      ]
+    }
+  ]
+}

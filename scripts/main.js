@@ -1,0 +1,3164 @@
+/**
+ * ChessCheat Pro - Stockfish analysis for Chess.com (minimal UI)
+ * Features:
+ *  - Best move for the side to move, with a plain-English explanation of WHY
+ *  - Predicted opponent reply (the PV's next move) explained as well
+ *  - "Opponent just played X" analysis: why they played it + move quality
+ *  - Robust turn detection: piece-diff tracking, clocks, move-list parity,
+ *    orientation via the a1-square position, puzzle / puzzle-rush detection
+ *  - Autoplay: the bot makes the move itself (games, puzzles, puzzle rush)
+ *    by simulating a real pointer drag on the board, incl. promotion choice
+ *  - On-board move-quality badges (brilliant/best/inaccuracy/mistake/blunder)
+ *    pinned to the square the piece just moved to, togglable in the panel
+ */
+
+var hackRunning = false;
+var globalDepth = 11;
+var engine = null;
+var getPlays = null;
+var autoplayEnabled = false;
+var fastModeEnabled = true; // time-limited full-strength search (see buildGoCommand)
+var beastModeEnabled = false; // Chess.com 3200-beater: SF19 NNUE + deep search
+var moveBadgesEnabled = true; // on-board move-quality symbols (brilliant/best/blunder…)
+var evalBarEnabled = true; // built-in eval rail beside the board
+
+// Persisted settings (depth + autoplay + fast/beast mode + board display)
+try {
+  const saved = JSON.parse(localStorage.getItem('cc-settings') || '{}');
+  if (saved.depth) globalDepth = Math.max(1, Math.min(40, saved.depth));
+  autoplayEnabled = !!saved.autoplay;
+  if (saved.fast != null) fastModeEnabled = !!saved.fast;
+  beastModeEnabled = !!saved.beast;
+  if (saved.badges != null) moveBadgesEnabled = !!saved.badges;
+  if (saved.evalBar != null) evalBarEnabled = !!saved.evalBar;
+  if (beastModeEnabled) fastModeEnabled = false; // Beast supersedes Fast
+} catch (e) {}
+function saveSettings() {
+  try {
+    localStorage.setItem('cc-settings', JSON.stringify({
+      depth: globalDepth, autoplay: autoplayEnabled, fast: fastModeEnabled,
+      beast: beastModeEnabled, badges: moveBadgesEnabled, evalBar: evalBarEnabled,
+    }));
+  } catch (e) {}
+}
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+// Session state
+const S = {
+  seq: 0,                 // analysis sequence number (ignore stale engine replies)
+  fenPart: null,          // board-only FEN (no turn/castling fields)
+  board: null,            // parsed 8x8 board for fenPart
+  sideToMove: 'w',
+  bottomColor: 'w',       // colour at the bottom of the board (orientation)
+  yourColor: 'w',         // colour we play for / solve as (fixed in puzzles)
+  mode: 'game',           // 'game' | 'puzzle' | 'puzzle-rush'
+  puzzlePath: null,
+  searching: false,
+  searchFenPart: null,    // position the CURRENT search was started for
+  searchSide: null,       // side to move the current search was started for
+  stopRequested: false,   // a stop was sent; wait for its bestmove before next search
+  pendingAnalysis: false, // queued analysis request (see requestAnalysis)
+  startTimer: null,       // deferred engine command burst (see scheduleSearch)
+  aliveWatchdog: null,    // no-output-after-go watchdog timer
+  analysis: null,         // {fenPart, sideToMove, bestMove, pv, scoreWhite, depth}
+  lastAnalysis: null,     // previous completed analysis (for eval swings)
+  oppLast: null,          // {uci, label, mover, points, quality, beforeScore, boardBefore}
+  lastChangeAt: 0,
+  clockCheckAt: 0,
+  preAmbiguousBoard: null, // last clean board before an animation-transient chain (see tick)
+  playing: false,         // autoplay is mid-drag
+  playingSince: 0,        // when the current synthetic move started (stuck-lock guard)
+  playScheduledFor: null, // "fenPart|uci" we already scheduled/played
+  lastAutoplayedKey: null,
+  lastAutoplayFailAt: 0,  // backoff after a drag/click that didn't register
+  retryCount: 0,
+  turnConfirmed: false,   // sideToMove is proven (diff/check/grace), not just guessed
+  turnSource: 'vote',     // how sideToMove was determined: diff|check|vote|grace|clock|move-list
+  highlightSig: '',       // last rendered highlight geometry (skip redundant rebuilds)
+  moveBadge: null,        // {fenPart, sq, kind, symbol, label} last graded move
+  moveBadgeSig: '',       // last rendered badge geometry
+  moveBadgeKey: '',       // identity of the badge currently in the DOM
+  lastPlayed: null,       // {uci, mover, boardBefore, beforeScore, resultFen, graded}
+  liveDepth: 0,           // depth of the engine's latest info line (footer readout)
+  evalScore: null,        // latest {cp}|{mate} in White's POV (board eval rail)
+  stallCount: 0,          // consecutive engine stalls for this position (watchdog)
+};
+
+/* ============================ PURE CHESS LOGIC ============================ */
+// ==== PURE-CHESS-START ====
+// Everything in this block is DOM-free so it can be unit-tested under Node
+// (see tests/explain.test.js). Board rows: row 0 = rank 8, row 7 = rank 1.
+// Cols: 0 = file a .. 7 = file h. Pieces: 'PNBRQK' white, 'pnbrqk' black.
+
+const PIECE_VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+const PIECE_NAME = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
+const FILES = 'abcdefgh';
+
+function parseBoard(fenPart) {
+  const board = [];
+  const ranks = String(fenPart || '').split('/');
+  for (let r = 0; r < 8; r++) {
+    const row = new Array(8).fill(null);
+    let f = 0;
+    for (const ch of (ranks[r] || '')) {
+      if (ch >= '1' && ch <= '8') f += parseInt(ch, 10);
+      else if (f < 8) row[f++] = ch;
+    }
+    board.push(row);
+  }
+  return board;
+}
+function cloneBoard(board) { return board.map(row => row.slice()); }
+function pieceColor(p) { return !p ? null : (p === p.toUpperCase() ? 'w' : 'b'); }
+function oppColor(c) { return c === 'w' ? 'b' : 'w'; }
+function sqToRC(sq) { return { r: 8 - parseInt(sq[1], 10), f: FILES.indexOf(sq[0]) }; }
+function rcToSq(r, f) { return FILES[f] + (8 - r); }
+function inBoard(r, f) { return r >= 0 && r < 8 && f >= 0 && f < 8; }
+function uciParts(uci) {
+  return { from: uci.slice(0, 2), to: uci.slice(2, 4), promo: uci[4] || null };
+}
+
+// Squares a piece attacks (pseudo-legal: ignores pins / own-king safety,
+// which is exactly what we want for "threatens / defends" explanations).
+function attackSquares(board, r, f) {
+  const piece = board[r][f];
+  if (!piece) return [];
+  const type = piece.toLowerCase();
+  const out = [];
+  const push = (rr, ff) => { if (inBoard(rr, ff)) out.push({ r: rr, f: ff }); };
+  if (type === 'p') {
+    const dir = pieceColor(piece) === 'w' ? -1 : 1;
+    push(r + dir, f - 1); push(r + dir, f + 1);
+  } else if (type === 'n') {
+    for (const [dr, df] of [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]]) push(r + dr, f + df);
+  } else if (type === 'k') {
+    for (let dr = -1; dr <= 1; dr++) for (let df = -1; df <= 1; df++) {
+      if (dr || df) push(r + dr, f + df);
+    }
+  } else {
+    const dirs = [];
+    if (type === 'b' || type === 'q') dirs.push([-1,-1],[-1,1],[1,-1],[1,1]);
+    if (type === 'r' || type === 'q') dirs.push([-1,0],[1,0],[0,-1],[0,1]);
+    for (const [dr, df] of dirs) {
+      let rr = r + dr, ff = f + df;
+      while (inBoard(rr, ff)) {
+        out.push({ r: rr, f: ff });
+        if (board[rr][ff]) break;
+        rr += dr; ff += df;
+      }
+    }
+  }
+  return out;
+}
+function isAttacked(board, r, f, byColor) {
+  for (let rr = 0; rr < 8; rr++) for (let ff = 0; ff < 8; ff++) {
+    const p = board[rr][ff];
+    if (p && pieceColor(p) === byColor) {
+      if (attackSquares(board, rr, ff).some(s => s.r === r && s.f === f)) return true;
+    }
+  }
+  return false;
+}
+function attackedBy(board, r, f, byColor) {
+  const res = [];
+  for (let rr = 0; rr < 8; rr++) for (let ff = 0; ff < 8; ff++) {
+    const p = board[rr][ff];
+    if (p && pieceColor(p) === byColor &&
+        attackSquares(board, rr, ff).some(s => s.r === r && s.f === f)) res.push(p);
+  }
+  return res;
+}
+function findKing(board, color) {
+  const k = color === 'w' ? 'K' : 'k';
+  for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++)
+    if (board[r][f] === k) return { r, f };
+  return null;
+}
+function isInCheck(board, color) {
+  const k = findKing(board, color);
+  return k ? isAttacked(board, k.r, k.f, oppColor(color)) : false;
+}
+
+// Apply a UCI move (handles captures, en passant, castling, promotion).
+function applyUci(board, uci) {
+  const b = cloneBoard(board);
+  if (!uci || uci.length < 4) return b;
+  const { from, to, promo } = uciParts(uci);
+  const F = sqToRC(from), T = sqToRC(to);
+  const piece = b[F.r][F.f];
+  if (!piece) return b;
+  const color = pieceColor(piece);
+  const captured = b[T.r][T.f];
+  b[F.r][F.f] = null;
+  if (piece.toLowerCase() === 'p' && F.f !== T.f && !captured) {
+    b[F.r][T.f] = null; // en passant victim sits beside the origin square
+  }
+  b[T.r][T.f] = promo ? (color === 'w' ? promo.toUpperCase() : promo.toLowerCase()) : piece;
+  if (piece.toLowerCase() === 'k' && Math.abs(T.f - F.f) === 2) {
+    const rank = F.r;
+    if (T.f === 6) { b[rank][5] = b[rank][7]; b[rank][7] = null; }
+    if (T.f === 2) { b[rank][3] = b[rank][0]; b[rank][0] = null; }
+  }
+  return b;
+}
+
+// Board -> FEN board-part (no side/castling fields, matching getFenString()).
+// Used to verify an autoplayed move landed EXACTLY as intended (e.g. a
+// castle really moved the rook too, a promotion really promoted).
+function boardToFenPart(board) {
+  const rows = [];
+  for (let r = 0; r < 8; r++) {
+    let row = '', empty = 0;
+    for (let f = 0; f < 8; f++) {
+      const p = board[r][f];
+      if (!p) empty++;
+      else { if (empty) { row += empty; empty = 0; } row += p; }
+    }
+    if (empty) row += empty;
+    rows.push(row);
+  }
+  return rows.join('/');
+}
+function expectedFenAfter(boardBefore, uci) {
+  return boardBefore && uci ? boardToFenPart(applyUci(boardBefore, uci)) : null;
+}
+
+// If `uci` castles on `board`, return the rook's move {rookFrom, rookTo}.
+// Chess.com only castles when the king is dropped ONTO (or clicked onto) its
+// rook — dragging the king two squares to g1/c1 moves just the king, which
+// is the castling bug this fixes. Returns null for non-castling moves.
+function castleRookMove(board, uci) {
+  if (!board || !uci || uci.length < 4) return null;
+  const { from, to } = uciParts(uci);
+  const F = sqToRC(from), T = sqToRC(to);
+  const piece = board[F.r][F.f];
+  if (!piece || piece.toLowerCase() !== 'k' || Math.abs(T.f - F.f) !== 2) return null;
+  const kingside = T.f === 6;
+  return {
+    rookFrom: rcToSq(F.r, kingside ? 7 : 0),
+    rookTo: rcToSq(F.r, kingside ? 5 : 3),
+  };
+}
+
+// Screen grid position (col,row 0..7 from top-left as displayed) for a UCI
+// move's from/to squares, honouring board orientation. Pure: unit-tested.
+// Highlight rendering uses this + the board's live rect in fixed-position
+// overlay divs, so highlights cannot end up hidden under/behind the board's
+// own piece layers (the old in-board appended divs were swallowed that way
+// on the current Chess.com board, whose pieces render above them).
+function highlightSquares(uci, flipped) {
+  if (!uci || uci.length < 4) return [];
+  const out = [];
+  for (const [kind, sq] of [['from', uci.slice(0, 2)], ['to', uci.slice(2, 4)]]) {
+    const { r, f } = sqToRC(sq); // r0=rank8 .. r7=rank1, f0=a-file
+    out.push({ kind, sq, col: flipped ? 7 - f : f, row: flipped ? 7 - r : r });
+  }
+  return out;
+}
+
+// Reconstruct the played UCI move by diffing two board snapshots.
+// This is what makes turn detection reliable in puzzles / puzzle rush,
+// where there is no clock and the board orientation/duplicity doesn't map
+// neatly to "player colour": whoever's piece moved tells us whose turn is next.
+function diffBoards(prev, next) {
+  if (!prev || !next) return null;
+  const changed = [];
+  for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
+    if (prev[r][f] !== next[r][f]) changed.push({ r, f, before: prev[r][f], after: next[r][f] });
+  }
+  if (!changed.length || changed.length > 5) return null; // animating / new game
+
+  // Destination candidates: a square that gained a piece.
+  const dests = changed.filter(c => c.after &&
+    (!c.before || pieceColor(c.before) !== pieceColor(c.after)));
+  let best = null;
+  for (const d of dests) {
+    const color = pieceColor(d.after);
+    const type = d.after.toLowerCase();
+    // Origin: a square that lost a piece of the same colour/type
+    // (pawn origins match promoted destinations; castling matches the king).
+    let origin = changed.find(c => c.before && pieceColor(c.before) === color && !c.after &&
+      (c.before.toLowerCase() === type || c.before.toLowerCase() === 'p'));
+    if (!origin && type === 'k') { // castling rook also moved; king origin still emptied
+      origin = changed.find(c => c.before === (color === 'w' ? 'K' : 'k') && !c.after);
+    }
+    if (!origin) continue;
+    // Prefer the destination that is not the castling rook hop (rook lands on f-file
+    // next to king; king destination is 2 files from origin).
+    const dist = Math.abs(d.f - origin.f) + Math.abs(d.r - origin.r);
+    const cand = {
+      from: rcToSq(origin.r, origin.f), to: rcToSq(d.r, d.f),
+      mover: color, uci: rcToSq(origin.r, origin.f) + rcToSq(d.r, d.f) +
+        (type !== 'p' && d.before === null && origin.before && origin.before.toLowerCase() === 'p'
+          ? d.after.toLowerCase() : ''),
+      captured: d.before, piece: origin.before, dist, dest: d, origin,
+    };
+    if (type === 'k' && Math.abs(d.f - origin.f) === 2) cand.isCastle = d.f === 6 ? 'O-O' : 'O-O-O';
+    if (!best || (cand.isCastle && !best.isCastle) || cand.dist > best.dist) best = cand;
+  }
+  if (!best) return null;
+  return { uci: best.uci, from: best.from, to: best.to, mover: best.mover,
+           captured: best.captured, piece: best.piece, isCastle: best.isCastle || null };
+}
+
+// How many squares differ between two snapshots. A single move touches at
+// most 4 squares (castling); a new puzzle/game position touches far more.
+function countChanged(prev, next) {
+  if (!prev || !next) return 64;
+  let n = 0;
+  for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++)
+    if (prev[r][f] !== next[r][f]) n++;
+  return n;
+}
+
+// Classify a board transition — this is what separates "a move was played"
+// from "a brand-new position was loaded" (next Puzzle Rush puzzle, new game,
+// rematch). The old code treated a failed diff as "alternate the turn",
+// which is wrong for a fresh position: the turn must be re-derived, because
+// e.g. the next Rush puzzle may flip the board and the bot may move first.
+function classifyBoardTransition(prev, next) {
+  const changed = countChanged(prev, next);
+  if (changed === 0) return { type: 'none', changed };
+  const diff = diffBoards(prev, next);
+  if (diff) return { type: 'move', diff, changed };
+  if (changed > 5) return { type: 'new-position', changed };
+  return { type: 'ambiguous', changed };
+}
+
+// Opponents who PREMOVE (or move very fast) can make TWO plies land between
+// two polls of the board: our move and their instant reply. The resulting
+// diff contains moves by BOTH colours, and diffBoards() then reports only the
+// furthest-moving one — which is usually OURS, so the turn was flipped to the
+// opponent, autoplay stopped and the position was analysed for the wrong side.
+// Detecting "both colours moved" lets the caller keep the side to move as it
+// was (two plies bring it back to the same player).
+function detectDoublePly(prev, next) {
+  if (!prev || !next) return false;
+  const changed = [];
+  for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
+    if (prev[r][f] !== next[r][f]) changed.push({ before: prev[r][f], after: next[r][f] });
+  }
+  if (changed.length < 3 || changed.length > 8) return false;
+  const gained = new Set();
+  for (const c of changed) {
+    if (!c.after) continue;                                  // a square emptied
+    if (c.before && pieceColor(c.before) === pieceColor(c.after)) continue; // same piece stayed
+    gained.add(pieceColor(c.after));                          // a piece arrived here
+  }
+  return gained.size >= 2;
+}
+
+// In any legal position at most ONE king can be in check, and it must be the
+// king of the side to move (you cannot end your move leaving the enemy king
+// in check, and you cannot leave your own king in check at move start).
+// So "exactly one king in check" identifies the side to move with certainty
+// — a strong signal for puzzle starts, where the bot's first move/check is
+// exactly what makes the turn hard to guess from orientation alone.
+// Returns 'w' | 'b' | null (neither or both in check => no certainty).
+function inferSideToMoveFromCheck(board) {
+  if (!board) return null;
+  const wIn = isInCheck(board, 'w');
+  const bIn = isInCheck(board, 'b');
+  if (wIn === bIn) return null;
+  return wIn ? 'w' : 'b';
+}
+
+// Initial side to move for a puzzle position. The board is always oriented
+// with the solver at the bottom, so `yourColor` is the bottom colour — but
+// the BOT moves first in a good share of puzzles/Rush positions, so the
+// bottom colour alone does NOT mean "you move next". Guessing wrong feeds
+// Stockfish the wrong side in the FEN and highlights the bot's piece as
+// "your best move". Resolution:
+//   - exactly one king in check  => that side, CONFIRMED (legal-position fact)
+//   - otherwise                  => solver (`yourColor`) as the default guess,
+//                                   NOT confirmed: it only becomes confirmed
+//                                   when a move is observed (diff) or the
+//                                   position has sat stable long enough that
+//                                   the bot clearly is not going to move first
+//                                   (see tick()'s grace-period confirmation).
+function resolvePuzzleSide(board, yourColor) {
+  const fromCheck = inferSideToMoveFromCheck(board);
+  if (fromCheck) return { side: fromCheck, confirmed: true, source: 'check' };
+  return { side: yourColor, confirmed: false, source: 'solver-default' };
+}
+
+function scoreEquiv(score) {
+  // score: {cp: pawns-from-White, mate: mate-in-for-White} | null
+  if (!score) return null;
+  if (score.mate != null) return score.mate > 0 ? 100 - score.mate : -100 - score.mate;
+  return score.cp;
+}
+function scoreForColor(score, color) {
+  const v = scoreEquiv(score);
+  return v == null ? null : (color === 'w' ? v : -v);
+}
+function formatScoreWhite(score) {
+  if (!score) return '';
+  if (score.mate != null) {
+    if (score.mate === 0) return 'mate';
+    return (score.mate > 0 ? '+' : '-') + 'M' + Math.abs(score.mate);
+  }
+  const v = score.cp;
+  return (v > 0 ? '+' : '') + v.toFixed(1);
+}
+function classifyLoss(lossPawns) {
+  if (lossPawns == null) return 'unknown quality';
+  if (lossPawns <= 0.15) return 'Best move';
+  if (lossPawns <= 0.5) return 'Excellent move';
+  if (lossPawns <= 1.0) return 'Good move';
+  if (lossPawns <= 2.0) return 'Inaccuracy (?)';
+  if (lossPawns <= 4.0) return 'Mistake (?)';
+  return 'Blunder (??)';
+}
+
+// --- Fast mode search budgeting (pure, unit-tested) ------------------------
+// Fast mode never weakens the engine (no Skill/Elo reduction — sendEngineOptions
+// pins Skill 20 / UCI_LimitStrength off / UCI_Elo max). Instead it searches at
+// FULL strength for a fixed time budget: iterative deepening means the time
+// limit simply stops the search at whatever depth was reached, so the move is
+// always the best found so far — 'max speed at highest strength'. Budgets are
+// sized per mode: ~0.7s reaches very deep search with the Wasm/NNUE engines
+// (and shows live in the footer), puzzles get a fuller second to find the
+// exact tactic.
+function fastMovetimeMs(mode) {
+  if (mode === 'puzzle-rush') return 700;
+  if (mode === 'puzzle') return 1000;
+  return 700;
+}
+// --- Beast mode search budgeting (pure, unit-tested) ----------------------
+// Beast mode is aimed at beating Chess.com's strongest (3200) bot: it uses
+// the newest Stockfish available (19, NNUE) and gives it real thinking time
+// instead of Fast mode's sub-second budget. 5s/move is already far beyond any
+// human or bot at that level (Chess.com's 3200 bot is deliberately limited);
+// Puzzle Rush gets less so it is still playable, puzzles a bit more.
+function beastMovetimeMs(mode) {
+  if (mode === 'puzzle-rush') return 2500;
+  if (mode === 'puzzle') return 5000;
+  return 5000;
+}
+// Build the UCI `go` command. Fast/Beast: high depth CAP + movetime budget
+// (the budget is the real limiter; the cap only guards quiet positions).
+// Balanced: fixed depth as before. Beast wins if both flags somehow set.
+function buildGoCommand(opts) {
+  if (opts && opts.beast) return 'go depth 60 movetime ' + beastMovetimeMs(opts.mode);
+  if (opts && opts.fast) return 'go depth 30 movetime ' + fastMovetimeMs(opts.mode);
+  return 'go depth ' + ((opts && opts.depth) || 11);
+}
+
+function moveLabel(boardBefore, uci) {
+  const { from, to, promo } = uciParts(uci);
+  const F = sqToRC(from), T = sqToRC(to);
+  const piece = boardBefore[F.r][F.f];
+  if (!piece) return from + '→' + to;
+  const type = piece.toLowerCase();
+  if (type === 'k' && Math.abs(T.f - F.f) === 2) return T.f === 6 ? 'O-O' : 'O-O-O';
+  const name = PIECE_NAME[type];
+  const isEp = type === 'p' && F.f !== T.f && !boardBefore[T.r][T.f] &&
+    boardBefore[F.r][T.f] && boardBefore[F.r][T.f].toLowerCase() === 'p';
+  const cap = boardBefore[T.r][T.f] ? ' x' + PIECE_NAME[boardBefore[T.r][T.f].toLowerCase()] : (isEp ? ' x pawn (en passant)' : '');
+  const promoTxt = promo ? '=' + PIECE_NAME[promo] : '';
+  return name + ' ' + from + '→' + to + cap + promoTxt;
+}
+
+// Pieces of `kingColor` that are pinned to their king by an enemy slider:
+// [{sq, piece, by, bySq}] — the first friendly piece on a king-to-slider line.
+function pinnedPieces(board, kingColor) {
+  const out = [];
+  const k = findKing(board, kingColor);
+  if (!k) return out;
+  for (const [dr, df] of [[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[-1,1],[1,-1],[1,1]]) {
+    const diag = dr !== 0 && df !== 0;
+    let rr = k.r + dr, ff = k.f + df, first = null;
+    while (inBoard(rr, ff)) {
+      const p = board[rr][ff];
+      if (p) {
+        if (!first) {
+          if (pieceColor(p) !== kingColor) break; // enemy piece shields the king, no pin
+          first = { r: rr, f: ff, p };
+        } else {
+          const t = p.toLowerCase();
+          if (pieceColor(p) === oppColor(kingColor) &&
+              (diag ? (t === 'b' || t === 'q') : (t === 'r' || t === 'q')))
+            out.push({ sq: rcToSq(first.r, first.f), piece: first.p,
+                       by: p, bySq: rcToSq(rr, ff) });
+          break;
+        }
+      }
+      rr += dr; ff += df;
+    }
+  }
+  return out;
+}
+
+// Build the human explanation for a move.
+// opts: {boardBefore, uci, pv, scoreWhiteBefore, scoreWhiteAfter, mover, depth,
+//        followUpUci} — followUpUci: the engine's best reply AFTER this move
+//        (used to explain what punishes the move the opponent just played).
+function explainMove(opts) {
+  const { boardBefore, uci, pv, scoreWhiteBefore, scoreWhiteAfter, mover } = opts;
+  const points = [];
+  if (!boardBefore || !uci) return { points: ['Engine move.'], quality: 'unknown quality', label: uci || '' };
+  const { from, to, promo } = uciParts(uci);
+  const F = sqToRC(from), T = sqToRC(to);
+  const enemy = oppColor(mover);
+  const piece = boardBefore[F.r][F.f];
+  const type = piece ? piece.toLowerCase() : '?';
+  const isEp = type === 'p' && F.f !== T.f && !boardBefore[T.r][T.f] &&
+    boardBefore[F.r][T.f] && boardBefore[F.r][T.f].toLowerCase() === 'p';
+  const captured = boardBefore[T.r][T.f] || (isEp ? (mover === 'w' ? 'p' : 'P') : null);
+  const after = applyUci(boardBefore, uci);
+  const label = moveLabel(boardBefore, uci);
+  const who = mover === 'w' ? 'White' : 'Black';
+
+  const beforePov = scoreForColor(scoreWhiteBefore, mover);
+  const afterPov = scoreForColor(scoreWhiteAfter, mover);
+  const cpLoss = (beforePov != null && afterPov != null) ? Math.max(0, beforePov - afterPov) : null;
+
+  // --- mate / check ---------------------------------------------------
+  const givesCheck = isInCheck(after, enemy);
+  const mateForMover = scoreWhiteAfter && scoreWhiteAfter.mate != null
+    ? (mover === 'w' ? scoreWhiteAfter.mate : -scoreWhiteAfter.mate) : null;
+  if (mateForMover != null && mateForMover > 0) {
+    points.push('Forces checkmate in ' + mateForMover +
+      ' — the opponent has no defence against the coming mate threat.');
+  }
+  if (givesCheck && !(mateForMover > 0)) {
+    points.push('Gives check: the enemy king must respond, so ' + who +
+      ' dictates the next move and gains a tempo.');
+  }
+  const wasInCheck = isInCheck(boardBefore, mover);
+  if (wasInCheck && !isInCheck(after, mover) && type !== 'k' && !captured) {
+    points.push('Blocks the check on ' + to + ' — interposing a piece deals with the attack first.');
+  } else if (wasInCheck && !isInCheck(after, mover)) {
+    points.push('Gets the king out of check — the position had to be dealt with first.');
+  }
+
+  // --- capture --------------------------------------------------------
+  if (captured) {
+    const gain = PIECE_VALUE[captured.toLowerCase()] - (type === 'p' ? 0 : 0);
+    const targetDefended = attackedBy(after, T.r, T.f, enemy).length > 0;
+    const recaptureValue = targetDefended ? PIECE_VALUE[type] : 0;
+    if (gain > recaptureValue) {
+      points.push('Captures the ' + PIECE_NAME[captured.toLowerCase()] + ' (' + from + '→' + to +
+        ')' + (isEp ? ' en passant' : '') + ', winning material.');
+    } else if (isEp) {
+      points.push('Captures the pawn en passant on ' + to + ' — a pawn that just pushed two squares can be taken as if it pushed one.');
+    } else if (type === captured.toLowerCase()) {
+      points.push('Trades ' + PIECE_NAME[type] + 's on ' + to +
+        (gain >= recaptureValue ? ' — a fair and simplifying exchange.' :
+         ', even though it is defended, because the resulting position is better.'));
+    } else {
+      points.push('Captures the ' + PIECE_NAME[captured.toLowerCase()] + ' on ' + to + '.');
+    }
+  }
+
+  // --- promotion / castling -------------------------------------------
+  if (promo) points.push('Promotes to a ' + PIECE_NAME[promo] + ' — a huge material swing.');
+  if (type === 'k' && Math.abs(T.f - F.f) === 2) {
+    points.push('Castles ' + (T.f === 6 ? 'kingside' : 'queenside') +
+      ': the king tucks behind its pawn shield and the rook joins the fight.');
+  }
+
+  // --- escape: the moving piece was under attack -----------------------
+  const wasAttacked = isAttacked(boardBefore, F.r, F.f, enemy);
+  const destAttackers = attackedBy(after, T.r, T.f, enemy);
+  const destValueAtRisk = destAttackers.length ? PIECE_VALUE[type] : 0;
+  if (wasAttacked && (PIECE_VALUE[type] || 0) >= 1 && destValueAtRisk < (PIECE_VALUE[type] || 0)) {
+    points.push('The ' + PIECE_NAME[type] + ' on ' + from + ' was under attack — this moves it to safety' +
+      (destAttackers.length ? ' (it is still watched, but the trade favours ' + who + ').' : '.'));
+  }
+
+  // --- attacks after the move (value targets / fork) -------------------
+  const myAttacks = attackSquares(after, T.r, T.f);
+  const targets = myAttacks
+    .map(s => after[s.r][s.f])
+    .filter(p => p && pieceColor(p) === enemy);
+  const valuable = targets.filter(p => PIECE_VALUE[p.toLowerCase()] >= 5);
+  const forkTargets = targets.filter(p => PIECE_VALUE[p.toLowerCase()] >= 3);
+  const queenSq = myAttacks.find(s => after[s.r][s.f] && after[s.r][s.f].toLowerCase() === 'q' &&
+    pieceColor(after[s.r][s.f]) === enemy);
+  if (queenSq && type !== 'q') {
+    points.push('Attacks the queen on ' + rcToSq(queenSq.r, queenSq.f) + ' — the queen has to give ground.');
+  } else if (valuable.length) {
+    points.push('Attacks the ' + PIECE_NAME[valuable[0].toLowerCase()] + ' — ' + who +
+      ' wins a tempo while the opponent defends.');
+  }
+  if (forkTargets.length >= 2) {
+    points.push('Fork! The ' + PIECE_NAME[type] + ' on ' + to + ' attacks ' + forkTargets.length +
+      ' valuable pieces at once — they cannot all be defended.');
+  }
+
+  // --- pin: a newly pinned enemy piece cannot move without exposing its king ---
+  const pinsBeforeKeys = new Set(pinnedPieces(boardBefore, enemy).map(p => p.sq + '|' + p.bySq));
+  const newPin = pinnedPieces(after, enemy).find(p =>
+    !pinsBeforeKeys.has(p.sq + '|' + p.bySq) && PIECE_VALUE[p.piece.toLowerCase()] >= 3);
+  if (newPin) {
+    points.push('Pin! The ' + PIECE_NAME[newPin.piece.toLowerCase()] + ' on ' + newPin.sq +
+      ' is pinned to its king by the ' + PIECE_NAME[newPin.by.toLowerCase()] + ' on ' + newPin.bySq +
+      ' — it cannot move without exposing the king.');
+  }
+
+  // --- skewer: a slider attacks a valuable piece with another behind it ---
+  if (['b', 'r', 'q'].includes(type)) {
+    const sDirs = [];
+    if (type !== 'r') sDirs.push([-1,-1],[-1,1],[1,-1],[1,1]);
+    if (type !== 'b') sDirs.push([-1,0],[1,0],[0,-1],[0,1]);
+    let skewer = null;
+    for (const [dr, df] of sDirs) {
+      let rr = T.r + dr, ff = T.f + df, first = null;
+      while (inBoard(rr, ff)) {
+        const p = after[rr][ff];
+        if (p) {
+          if (!first) {
+            if (pieceColor(p) !== enemy) break;
+            first = p;
+          } else {
+            if ((first.toLowerCase() === 'k' || PIECE_VALUE[first.toLowerCase()] >= 5) &&
+                pieceColor(p) === enemy && PIECE_VALUE[p.toLowerCase()] >= 3)
+              skewer = { front: first, behind: p };
+            break;
+          }
+        }
+        rr += dr; ff += df;
+      }
+      if (skewer) break;
+    }
+    if (skewer) {
+      points.push('Skewer! The ' + PIECE_NAME[type] + ' lines up ' +
+        (skewer.front.toLowerCase() === 'k' ? 'the king' : 'the ' + PIECE_NAME[skewer.front.toLowerCase()]) +
+        ' with the ' + PIECE_NAME[skewer.behind.toLowerCase()] +
+        ' behind it — if the front piece moves, the one behind it is hit.');
+    }
+  }
+
+  // --- defends a threatened friendly piece -----------------------------
+  for (const s of myAttacks) {
+    const p = after[s.r][s.f];
+    if (p && pieceColor(p) === mover && PIECE_VALUE[p.toLowerCase()] >= 3 &&
+        isAttacked(boardBefore, s.r, s.f, enemy)) {
+      points.push('Defends the ' + PIECE_NAME[p.toLowerCase()] + ' on ' + rcToSq(s.r, s.f) +
+        ', which was under attack.');
+      break;
+    }
+  }
+
+  // --- discovered attack ----------------------------------------------
+  const ortho = [[-1,0],[1,0],[0,-1],[0,1]], diag = [[-1,-1],[-1,1],[1,-1],[1,1]];
+  let discovered = false;
+  for (const [dr, df] of [...ortho, ...diag]) {
+    const isDiag = dr !== 0 && df !== 0;
+    // friendly slider behind the moving piece, enemy target beyond it
+    let rr = F.r - dr, ff = F.f - df, slider = null;
+    while (inBoard(rr, ff)) { if (boardBefore[rr][ff]) { slider = boardBefore[rr][ff]; break; } rr -= dr; ff -= df; }
+    rr = F.r + dr; ff = F.f + df; let target = null;
+    while (inBoard(rr, ff)) { if (boardBefore[rr][ff]) { target = boardBefore[rr][ff]; break; } rr += dr; ff += df; }
+    if (slider && target && pieceColor(slider) === mover && pieceColor(target) === enemy &&
+        ((isDiag && ['b','q'].includes(slider.toLowerCase())) ||
+         (!isDiag && ['r','q'].includes(slider.toLowerCase()))) &&
+        (target.toLowerCase() === 'k' || PIECE_VALUE[target.toLowerCase()] >= 3)) {
+      discovered = true; break;
+    }
+  }
+  if (discovered) {
+    points.push('Discovered attack: moving this piece uncovers a ' + who +
+      ' slider aimed at the enemy pieces behind it' +
+      (isInCheck(after, enemy) ? ' — and that gives check.' : '.'));
+  }
+
+  // --- centre / development / king safety ------------------------------
+  const CENTRE = ['d4','e4','d5','e5','c4','c5','f4','f5'];
+  if (CENTRE.includes(to)) {
+    points.push('Grabs space in the centre (' + to + ') — central pieces control more squares and open lines for the other pieces.');
+  }
+  if ((type === 'n' || type === 'b') && mover === 'w' && F.r >= 6 && T.r <= 5) {
+    points.push('Develops the ' + PIECE_NAME[type] + ' toward the centre instead of leaving it on the back rank.');
+  }
+  if ((type === 'n' || type === 'b') && mover === 'b' && F.r <= 1 && T.r >= 2) {
+    points.push('Develops the ' + PIECE_NAME[type] + ' toward the centre instead of leaving it on the back rank.');
+  }
+  if (type === 'k' && Math.abs(T.f - F.f) !== 2) {
+    const cornerish = T.f <= 1 || T.f >= 6;
+    const wasExposed = isAttacked(boardBefore, F.r, F.f, enemy);
+    if (cornerish || wasExposed) {
+      points.push('Improves king safety by moving the king to ' + to + '.');
+    }
+  }
+
+  // --- engine verdict / principal variation ----------------------------
+  if (scoreWhiteAfter) {
+    const povTxt = formatScoreWhite(mover === 'w' ? scoreWhiteAfter :
+      (scoreWhiteAfter.mate != null
+        ? { mate: -scoreWhiteAfter.mate } : { cp: -scoreWhiteAfter.cp }));
+    const mateHere = mateForMover != null && mateForMover > 0;
+    if (!mateHere && afterPov != null) {
+      points.push('Engine evaluation after this move: ' + povTxt + ' for ' + who +
+        (afterPov > 1 ? ' — a clearly winning edge.' :
+         afterPov > 0.3 ? ' — a comfortable pull.' :
+         afterPov > -0.3 ? ' — the position stays balanced.' :
+         afterPov > -1 ? ' — ' + who + ' is slightly worse but alive.' :
+         ' — the opponent keeps the advantage, so accuracy matters.'));
+    }
+  }
+  if (Array.isArray(pv) && pv.length > 1) {
+    let b = cloneBoard(boardBefore);
+    const seq = [];
+    for (const m of pv.slice(0, 4)) {
+      if (!uciParts(m) || !b[sqToRC(m.slice(0, 2)).r][sqToRC(m.slice(0, 2)).f]) break;
+      seq.push(moveLabel(b, m));
+      b = applyUci(b, m);
+    }
+    if (seq.length > 1) points.push('Engine line: ' + seq.join(', ') + ' — that is the plan to follow.');
+  }
+
+  // --- what punishes / follows this move (e.g. judging the opponent's move) ---
+  if (opts.followUpUci && opts.followUpUci !== uci && (cpLoss == null || cpLoss >= 0.5)) {
+    const sub = explainMove({
+      boardBefore: after, uci: opts.followUpUci, pv: [opts.followUpUci],
+      scoreWhiteBefore: null, scoreWhiteAfter: null,
+      mover: enemy, depth: opts.depth,
+    });
+    const first = sub.points.find(p => !/^Best move at depth/.test(p));
+    if (first) {
+      points.push((cpLoss != null && cpLoss >= 1 ? 'Punished by ' : 'The engine replies ') +
+        sub.label + ' — ' + first.charAt(0).toLowerCase() + first.slice(1));
+    }
+  }
+
+  if (!points.length) {
+    points.push('Best move at depth ' + (opts.depth || '') +
+      ': it improves the position without giving the opponent anything concrete — follow the engine line.');
+  }
+  return { points, quality: classifyLoss(cpLoss), cpLoss, label };
+}
+
+// ---- Move-quality badges (on-board symbols) --------------------------------
+// Chess.com's move classification, approximated from the engine data we
+// already have: the eval before the move (from the completed search of that
+// position), the eval after it, and the engineered line after the move.
+// `brilliant` additionally needs a real material sacrifice — defined as the
+// mover ending up at least a pawn down within the next few plies of the
+// engine line while still standing fine (the classic sound sacrifice).
+const MOVE_BADGES = {
+  brilliant:  { symbol: '!!', label: 'Brilliant' },
+  great:      { symbol: '!',  label: 'Great' },
+  best:       { symbol: '★',  label: 'Best' },
+  excellent:  { symbol: '✓',  label: 'Excellent' },
+  good:       { symbol: '✓',  label: 'Good' },
+  book:       { symbol: '📖', label: 'Book' },
+  inaccuracy: { symbol: '?!', label: 'Inaccuracy' },
+  mistake:    { symbol: '?',  label: 'Mistake' },
+  blunder:    { symbol: '??', label: 'Blunder' },
+};
+
+function materialFor(board, color) {
+  if (!board) return 0;
+  let total = 0;
+  for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
+    const p = board[r][f];
+    if (!p || pieceColor(p) !== color) continue;
+    total += PIECE_VALUE[p.toLowerCase()] || 0;
+  }
+  return total;
+}
+
+// How much material (in pawns) the mover gives up across the move itself and
+// the first few engine-line replies. 0 = no sacrifice. A queen trade or an
+// equal exchange nets 0; a true sacrifice nets >= 1.
+function moveSacrificesMaterial(boardBefore, uci, pvAfter) {
+  if (!boardBefore || !uci || uci.length < 4) return 0;
+  const from = sqToRC(uci.slice(0, 2));
+  const piece = boardBefore[from.r][from.f];
+  const mover = pieceColor(piece);
+  if (!mover) return 0;
+  // Material BALANCE from the mover's point of view (capturing an enemy piece
+  // must count). A pure "own pieces" count would call an equal trade where the
+  // mover captures first a sacrifice.
+  const balanceFor = (bd) => {
+    const b = materialFor(bd, 'w') - materialFor(bd, 'b');
+    return mover === 'w' ? b : -b;
+  };
+  const start = balanceFor(boardBefore);
+  let board = applyUci(boardBefore, uci);
+  let low = balanceFor(board);
+  for (const m of (pvAfter || []).slice(0, 4)) {
+    if (!m || m.length < 4) break;
+    const f = sqToRC(m.slice(0, 2));
+    if (!board[f.r][f.f]) break; // unusable PV entry — stop
+    board = applyUci(board, m);
+    low = Math.min(low, balanceFor(board));
+  }
+  return Math.max(0, start - low);
+}
+
+// Grade a played move. Returns { kind, symbol, label, cpLoss } or null when
+// there is not enough engine data to judge it.
+function gradeMoveBadge(opts) {
+  const { scoreBefore, scoreAfter, mover, sacrifice, wasBest } = opts || {};
+  const beforePov = scoreForColor(scoreBefore, mover);
+  const afterPov = scoreForColor(scoreAfter, mover);
+  if (beforePov == null || afterPov == null) return null;
+  const cpLoss = Math.max(0, beforePov - afterPov);
+  const sac = sacrifice || 0;
+  let kind;
+  // `wasBest`: the mover played exactly the engine's top choice (true for
+  // autoplay). Small eval jitter between two independent searches must not
+  // demote the engine's own move from Best to Excellent.
+  if ((wasBest && cpLoss <= 1.0) || cpLoss <= 0.15) {
+    // A sound sacrifice that keeps the mover fine is "brilliant". Requiring
+    // the pre-move eval to be within reach stops a random sac in an already
+    // +8 position from being celebrated.
+    kind = (sac >= 1 && afterPov >= -0.6 && beforePov <= 4.5) ? 'brilliant' : 'best';
+  } else if (cpLoss <= 0.5) {
+    kind = 'excellent';
+  } else if (cpLoss <= 1.0) {
+    kind = 'good';
+  } else if (cpLoss <= 2.0) {
+    kind = 'inaccuracy';
+  } else if (cpLoss <= 4.0) {
+    kind = 'mistake';
+  } else {
+    kind = 'blunder';
+  }
+  const style = MOVE_BADGES[kind];
+  return { kind, symbol: style.symbol, label: style.label, cpLoss };
+}
+// ==== PURE-CHESS-END ====
+
+/* ============================ STYLES (Chess.com-style glossy glass) ============================ */
+const STYLES = `
+  :root {
+    /* Chess.com dark theme, glass edition: warm charcoal surfaces with
+       translucent white borders/highlights and the signature green accent. */
+    --cc-glass: rgba(39, 37, 34, .78);
+    --cc-glass-solid: rgba(39, 37, 34, .94);
+    --cc-surface: rgba(255, 255, 255, .06);
+    --cc-surface-strong: rgba(255, 255, 255, .10);
+    --cc-border: rgba(255, 255, 255, .14);
+    --cc-border-soft: rgba(255, 255, 255, .09);
+    --cc-text: #f5f4f2;
+    --cc-muted: #cfcac4;
+    --cc-faint: #a8a29e;
+    --cc-accent: #81b64c;
+    --cc-accent-light: #a3d97e;
+    --cc-danger: #ff9d9d;
+  }
+  .cc-panel {
+    position: fixed; top: 80px; right: 20px; width: 330px; z-index: 999999;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 14px; line-height: 1.45; color: var(--cc-text);
+    background: var(--cc-glass-solid); /* fallback where backdrop-filter is unavailable */
+    border: 1px solid var(--cc-border); border-radius: 14px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .16),
+                inset 0 -1px 0 rgba(0, 0, 0, .25),
+                0 16px 40px rgba(0, 0, 0, .45);
+    overflow: hidden;
+  }
+  @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .cc-panel {
+      background: var(--cc-glass);
+      -webkit-backdrop-filter: blur(18px) saturate(1.5);
+      backdrop-filter: blur(18px) saturate(1.5);
+    }
+  }
+  /* Glossy sheen sweeping the top of the glass */
+  .cc-panel::before {
+    content: ''; position: absolute; inset: 0; z-index: 0; pointer-events: none;
+    border-radius: inherit;
+    background: linear-gradient(180deg, rgba(255,255,255,.16) 0%, rgba(255,255,255,.05) 32%, rgba(255,255,255,0) 58%);
+  }
+  .cc-header, .cc-body, .cc-footer { position: relative; z-index: 1; }
+  .cc-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 13px 16px; cursor: move; touch-action: none;
+    background: linear-gradient(180deg, rgba(255,255,255,.07), rgba(255,255,255,0));
+    border-bottom: 1px solid var(--cc-border-soft);
+  }
+  .cc-logo { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .cc-logo-text { font-size: 15px; font-weight: 600; letter-spacing: -.01em; color: #fff; white-space: nowrap;
+    text-shadow: 0 1px 2px rgba(0,0,0,.4); }
+  .cc-header-right { display: flex; align-items: center; gap: 6px; }
+  .cc-status-badge, .cc-player-indicator {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 12px; font-weight: 500; color: var(--cc-muted);
+    padding: 3px 9px; background: var(--cc-surface);
+    border: 1px solid var(--cc-border-soft); border-radius: 999px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.08);
+  }
+  .cc-status-badge .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--cc-faint); }
+  .cc-status-badge.active .dot { background: var(--cc-accent-light); box-shadow: 0 0 6px rgba(163,217,126,.8); }
+  .cc-status-badge.active #cc-status-text { color: var(--cc-accent-light); }
+  .cc-body { padding: 14px 16px 16px; max-height: 72vh; overflow-y: auto; }
+  .cc-body::-webkit-scrollbar { width: 8px; }
+  .cc-body::-webkit-scrollbar-thumb { background: rgba(255,255,255,.22); border-radius: 999px; }
+  .cc-body::-webkit-scrollbar-track { background: transparent; }
+
+  .cc-toggle {
+    width: 100%; padding: 10px 14px; margin-bottom: 12px; cursor: pointer;
+    font: inherit; font-size: 14px; font-weight: 600; color: #fff;
+    background: linear-gradient(180deg, #9bcb6a 0%, #81b64c 55%, #74a843 100%);
+    border: 1px solid rgba(255,255,255,.25); border-radius: 10px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.45), inset 0 -2px 0 rgba(0,0,0,.18), 0 3px 10px rgba(0,0,0,.35);
+    text-shadow: 0 1px 2px rgba(0,0,0,.35);
+    transition: filter .15s ease, transform .05s ease;
+  }
+  .cc-toggle:hover { filter: brightness(1.08); }
+  .cc-toggle:active { transform: translateY(1px); }
+  .cc-toggle.stop {
+    background: linear-gradient(180deg, rgba(229,72,77,.32), rgba(229,72,77,.18));
+    color: #ffc9c9; border-color: rgba(255,157,157,.45);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.25), 0 3px 10px rgba(0,0,0,.3);
+  }
+  .cc-toggle.stop:hover { filter: brightness(1.12); }
+  .cc-toggle:disabled { opacity: .6; cursor: wait; }
+  .cc-toggle:focus-visible, .cc-switch input:focus-visible + .track { outline: 2px solid var(--cc-accent-light); outline-offset: 2px; }
+
+  .cc-row { display: flex; gap: 6px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+  .cc-pill {
+    font-size: 12px; font-weight: 500; padding: 3px 10px;
+    background: var(--cc-surface); color: var(--cc-muted);
+    border: 1px solid var(--cc-border-soft); border-radius: 999px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.07);
+  }
+  .cc-pill.your-turn { color: #cdeeb4; background: rgba(129,182,76,.24); border-color: rgba(163,217,126,.45); }
+  .cc-pill.opp-turn { color: #ffc9c9; background: rgba(229,72,77,.22); border-color: rgba(255,157,157,.4); }
+
+  .cc-autoplay {
+    display: flex; align-items: center; gap: 10px; margin-bottom: 10px;
+  }
+  .cc-ap-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+  .cc-autoplay .cc-ap-label { font-size: 13px; font-weight: 600; color: var(--cc-text); }
+  .cc-autoplay .cc-ap-status { font-size: 12px; color: var(--cc-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cc-switch { position: relative; width: 44px; height: 24px; flex: none; cursor: pointer; }
+  .cc-switch input { opacity: 0; width: 0; height: 0; }
+  .cc-switch .track { position: absolute; inset: 0; background: rgba(255,255,255,.18); border-radius: 999px;
+    border: 1px solid rgba(255,255,255,.14);
+    box-shadow: inset 0 1px 3px rgba(0,0,0,.35);
+    transition: background .15s ease; }
+  .cc-switch .track::after { content:''; position: absolute; top: 2px; left: 2px; width: 19px; height: 19px;
+    background: linear-gradient(180deg, #ffffff, #d9d9d9); border-radius: 50%;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.9), 0 1px 4px rgba(0,0,0,.45); transition: transform .15s ease; }
+  .cc-switch input:checked + .track { background: linear-gradient(180deg, #9bcb6a, #81b64c); }
+  .cc-switch input:checked + .track::after { transform: translateX(20px); }
+  /* Beast mode gets a hot amber accent so it reads as the strongest setting */
+  .cc-switch.beast input:checked + .track {
+    background: linear-gradient(180deg, #ffc266, #d98324);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 0 10px rgba(240,180,90,.45);
+  }
+  .cc-ap-label.beast-label { color: #ffce85; }
+
+  .cc-depth-control { margin: 4px 0 14px; transition: opacity .15s ease; }
+  .cc-depth-control.cc-disabled { opacity: .55; } /* dimmed in Fast mode, but STILL draggable (dragging it disables Fast mode) */
+  .cc-control-label { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .cc-control-label span, .cc-depth-hints { font-size: 12px; color: var(--cc-muted); }
+  .cc-depth-value { font-size: 12px; font-weight: 600; color: var(--cc-text);
+    padding: 1px 8px; background: var(--cc-surface); border: 1px solid var(--cc-border-soft); border-radius: 999px; }
+  .cc-slider-container { position: relative; height: 4px; background: rgba(255,255,255,.16); border-radius: 999px;
+    box-shadow: inset 0 1px 2px rgba(0,0,0,.4); }
+  .cc-slider-fill { position: absolute; inset: 0 auto 0 0; border-radius: 999px;
+    background: linear-gradient(180deg, #9bcb6a, #81b64c); box-shadow: inset 0 1px 0 rgba(255,255,255,.35); }
+  .cc-slider { position: absolute; inset: -8px 0 auto; width: 100%; height: 20px; -webkit-appearance: none; appearance: none; background: transparent; cursor: pointer; margin: 0; }
+  .cc-slider::-webkit-slider-thumb { -webkit-appearance:none; width:18px;height:18px;border-radius:50%;
+    background: linear-gradient(180deg, #ffffff, #dcdcdc); border: 1px solid rgba(255,255,255,.5);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.9), 0 1px 5px rgba(0,0,0,.45); }
+  .cc-slider::-moz-range-thumb { width:18px;height:18px;border-radius:50%;
+    background: linear-gradient(180deg, #ffffff, #dcdcdc); border: 1px solid rgba(255,255,255,.5);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.9), 0 1px 5px rgba(0,0,0,.45); }
+  .cc-depth-hints { display: flex; justify-content: space-between; margin-top: 6px; }
+
+  .cc-card { margin-bottom: 12px; padding: 12px 14px; background: var(--cc-surface);
+    border: 1px solid var(--cc-border-soft); border-radius: 12px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.07), 0 2px 8px rgba(0,0,0,.18); }
+  .cc-card-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .07em;
+    color: var(--cc-muted); margin-bottom: 8px; }
+  .cc-card-title.opp { color: #f5c97b; }
+  .cc-best-move { font-size: 26px; font-weight: 700; letter-spacing: -.02em; color: #fff; padding: 2px 0;
+    text-shadow: 0 1px 3px rgba(0,0,0,.45); }
+  .cc-best-move.calculating { color: var(--cc-faint); font-size: 15px; font-weight: 500; text-shadow: none; }
+  .cc-best-move.ready { color: #fff; }
+  .cc-why { margin: 8px 0 0; padding-left: 18px; font-size: 13.5px; line-height: 1.5; color: #e8e4e0; }
+  .cc-why li { margin-bottom: 4px; }
+  .cc-why li::marker { color: var(--cc-accent-light); }
+  .cc-quality { display: inline-block; margin-top: 8px; font-size: 12px; font-weight: 600; padding: 2px 10px;
+    border-radius: 999px; background: rgba(129,182,76,.28); color: #d9f2c2;
+    border: 1px solid rgba(163,217,126,.4); box-shadow: inset 0 1px 0 rgba(255,255,255,.12); }
+  .cc-quality.bad { background: rgba(229,72,77,.28); color: #ffc9c9; border-color: rgba(255,157,157,.45); }
+  .cc-quality.mid { background: rgba(245,197,66,.24); color: #ffe1a1; border-color: rgba(245,197,66,.45); }
+  .cc-submove { font-size: 16px; font-weight: 600; color: #fff;
+    padding: 6px 10px; background: rgba(0,0,0,.28); border: 1px solid var(--cc-border-soft);
+    border-radius: 8px; box-shadow: inset 0 1px 0 rgba(255,255,255,.08); }
+
+  .cc-eval-container { margin-top: 12px; }
+  .cc-eval-bar { position: relative; height: 8px; background: rgba(0,0,0,.5); border-radius: 999px; overflow: hidden;
+    border: 1px solid rgba(255,255,255,.12); box-shadow: inset 0 1px 3px rgba(0,0,0,.5); }
+  .cc-eval-fill { position: absolute; top:0; left:0; bottom:0; width: 50%;
+    background: linear-gradient(180deg, #ffffff 0%, #e7e5e4 45%, #cfcac4 100%);
+    transition: width .4s ease; }
+  .cc-eval-fill::after { content:''; position:absolute; inset:0;
+    background: linear-gradient(180deg, rgba(255,255,255,.7), rgba(255,255,255,0) 55%); }
+  .cc-eval-value { display: block; margin-top: 5px; text-align: right;
+    font-size: 12px; font-weight: 600; color: var(--cc-muted); }
+
+  /* Built-in board eval bar — the same glossy glass language as the panel,
+     sized/positioned over the board like Chess.com's own eval rail. */
+  .cc-eval-rail { position: fixed; width: 16px; z-index: 900000; pointer-events: none;
+    border-radius: 7px; overflow: hidden;
+    background: linear-gradient(180deg, #2b2a27, #1d1c1a);
+    border: 1px solid rgba(255,255,255,.18);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.18), inset 0 -1px 0 rgba(0,0,0,.45),
+                0 4px 14px rgba(0,0,0,.45); }
+  .cc-eval-rail::after { content:''; position:absolute; inset:0; z-index:3; pointer-events:none;
+    background: linear-gradient(90deg, rgba(255,255,255,.28), rgba(255,255,255,0) 45%, rgba(0,0,0,.16)); }
+  .cc-eval-rail .cc-eval-rail-fill { position: absolute; left:0; right:0; height: 50%; bottom: 0;
+    background: linear-gradient(180deg, #ffffff 0%, #f4f3f1 40%, #d8d5d1 100%);
+    transition: height .45s ease, top .45s ease, bottom .45s ease; }
+  .cc-eval-rail .cc-eval-rail-mid { position:absolute; left:0; right:0; top:50%; height:1px; z-index:2;
+    background: rgba(0,0,0,.45); box-shadow: 0 1px 0 rgba(255,255,255,.25); }
+  .cc-eval-rail-label { position: fixed; z-index: 900000; pointer-events: none;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums;
+    padding: 2px 7px; border-radius: 999px; color: #fff;
+    background: rgba(39,37,34,.9); border: 1px solid rgba(255,255,255,.18);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.14), 0 2px 8px rgba(0,0,0,.4);
+    text-shadow: 0 1px 2px rgba(0,0,0,.5); }
+  .cc-arrow-indicator { display:flex; align-items:center; justify-content:center; gap:10px; margin-top:10px;
+    padding: 6px; border: 1px dashed rgba(255,255,255,.22); border-radius: 8px; color: var(--cc-muted); font-size: 13px; font-weight: 500; }
+
+  /* On-board move-quality badge (brilliant / best / blunder …) — a fixed
+     overlay pinned to the destination square so it survives board re-renders
+     exactly like the suggestion highlights. */
+  .cc-move-badge { position: fixed; z-index: 900002; pointer-events: none;
+    border-radius: 50%; display: flex; align-items: center; justify-content: center;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 800; line-height: 1; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.35);
+    border: 1.5px solid rgba(255,255,255,.55);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 3px 9px rgba(0,0,0,.45);
+    animation: ccBadgePop .28s cubic-bezier(.2,.9,.3,1.3); }
+  .cc-move-badge-brilliant  { background: linear-gradient(180deg,#2fd0c0,#149a8d); }
+  .cc-move-badge-great      { background: linear-gradient(180deg,#5aa4d8,#3a7fb8); }
+  .cc-move-badge-best       { background: linear-gradient(180deg,#97ca5c,#6da337); }
+  .cc-move-badge-excellent  { background: linear-gradient(180deg,#9cc459,#7ba33d); }
+  .cc-move-badge-good       { background: linear-gradient(180deg,#adb6a6,#8c9785); }
+  .cc-move-badge-book       { background: linear-gradient(180deg,#b79a6c,#96784b); }
+  .cc-move-badge-inaccuracy { background: linear-gradient(180deg,#f3cf4e,#d8a92c); color: #2a2417; text-shadow: none; }
+  .cc-move-badge-mistake    { background: linear-gradient(180deg,#f0a338,#d07f1d); }
+  .cc-move-badge-blunder    { background: linear-gradient(180deg,#f2645a,#cf3b31); }
+  .cc-move-badge-label { position: absolute; left: 100%; top: 50%; transform: translateY(-50%);
+    margin-left: 5px; padding: 2px 7px; border-radius: 999px;
+    font-size: 10px; font-weight: 700; letter-spacing: .02em; white-space: nowrap;
+    color: #fff; text-shadow: none; background: rgba(28,26,24,.9);
+    border: 1px solid rgba(255,255,255,.18);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.12), 0 2px 6px rgba(0,0,0,.4); }
+  .cc-move-badge-label.left { left: auto; right: 100%; margin-left: 0; margin-right: 5px; }
+  @keyframes ccBadgePop { 0% { transform: scale(.35); opacity: 0; }
+    65% { transform: scale(1.12); opacity: 1; } 100% { transform: scale(1); opacity: 1; } }
+
+  .cc-group-title { margin: 14px 0 8px; font-size: 10.5px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: .09em; color: var(--cc-faint);
+    display: flex; align-items: center; gap: 8px; }
+  .cc-group-title::after { content: ''; flex: 1; height: 1px;
+    background: linear-gradient(90deg, var(--cc-border-soft), transparent); }
+  .cc-footer { padding: 9px 16px; font-size: 12px; color: var(--cc-faint);
+    border-top: 1px solid var(--cc-border-soft);
+    background: linear-gradient(180deg, rgba(255,255,255,0), rgba(255,255,255,.04)); }
+  .cc-footer { display: flex; justify-content: space-between; gap: 8px; }
+  #cc-live-depth { font-variant-numeric: tabular-nums; color: var(--cc-accent-light); }
+
+  .cheat-highlight { position: fixed; pointer-events: none; z-index: 900000; border-radius: 4px;
+    box-sizing: border-box; margin: 0; padding: 0; }
+  .cheat-highlight.from-square { background: rgba(129,182,76,.42) !important;
+    box-shadow: inset 0 0 0 3px rgba(129,182,76,.95) !important; }
+  .cheat-highlight.to-square { background: rgba(245,197,66,.42) !important;
+    box-shadow: inset 0 0 0 3px rgba(245,197,66,.95) !important; }
+  @keyframes spin { from { transform: rotate(0deg);} to { transform: rotate(360deg);} }
+  .spin { animation: spin 1s linear infinite; }
+  @media (prefers-reduced-motion: reduce) { .cc-panel, .cc-toggle, .cc-switch .track, .cc-switch .track::after, .cc-eval-fill { transition: none; } .cc-move-badge { animation: none; } }
+  @media (prefers-reduced-transparency: reduce) {
+    .cc-panel { background: #272522; -webkit-backdrop-filter: none; backdrop-filter: none; }
+    .cc-panel::before { display: none; }
+  }
+  @media (max-width: 768px) { .cc-panel { width: calc(100% - 24px); right: 12px; left: 12px; top: auto; bottom: 12px; } }
+`;
+
+function injectStyles() {
+  if (document.getElementById('cc-styles')) return;
+  const styleEl = document.createElement('style');
+  styleEl.id = 'cc-styles';
+  styleEl.textContent = STYLES;
+  document.head.appendChild(styleEl);
+}
+
+/* ============================ BOARD READING ============================ */
+function getFenString() {
+  let fen = '', empty = 0;
+  const boardEl = document.querySelector('wc-chess-board');
+  if (!boardEl) return '';
+  const pieces = boardEl.querySelectorAll('.piece');
+  // Cache square -> piece class in one pass (square ids are absolute board
+  // coordinates on chess.com, e.g. square-11 = a1, regardless of flipping).
+  const bySquare = {};
+  pieces.forEach(p => {
+    for (const c of p.classList) {
+      if (c.startsWith('square-')) {
+        const pc = Array.from(p.classList).find(x => x.length === 2 && 'wb'.includes(x[0]) && 'pnbrqk'.includes(x[1]));
+        if (pc) bySquare[c.slice(7)] = pc;
+      }
+    }
+  });
+  for (let rank = 8; rank >= 1; rank--) {
+    for (let file = 1; file <= 8; file++) {
+      const piece = bySquare['' + file + rank] || bySquare[FILES[file - 1] + rank];
+      if (piece) {
+        if (empty) { fen += empty; empty = 0; }
+        fen += piece[0] === 'b' ? piece[1] : piece[1].toUpperCase();
+      } else empty++;
+    }
+    if (empty) { fen += empty; empty = 0; }
+    if (rank > 1) fen += '/';
+  }
+  return fen;
+}
+function isValidFenPart(fenPart) {
+  if (!fenPart) return false;
+  const ranks = fenPart.split('/');
+  return ranks.length === 8 && ranks.every(rank => {
+    let n = 0;
+    for (const c of rank) n += ('12345678'.includes(c) ? parseInt(c, 10) : 1);
+    return n === 8;
+  }) && /[Kk]/.test(fenPart);
+}
+
+/* ============================ TURN / MODE DETECTION ============================ */
+// Is the board shown from Black's side (black at the bottom)?
+function detectFlipped(boardEl) {
+  if (!boardEl) return false;
+  // Strongest signal: where is the a1 square on screen?
+  // White POV: a1 bottom-left. Black POV: a1 top-right.
+  const a1 = boardEl.querySelector('[class*="square-11"], [class*="square-a1"]');
+  if (a1) {
+    const b = boardEl.getBoundingClientRect(), s = a1.getBoundingClientRect();
+    if (s.width > 0) {
+      const cx = s.left + s.width / 2, cy = s.top + s.height / 2;
+      const onLeft = cx < b.left + b.width / 2, onBottom = cy > b.top + b.height / 2;
+      return !(onLeft && onBottom); // not bottom-left => flipped
+    }
+  }
+  if (boardEl.classList.contains('flipped')) return true;
+  const oc = (boardEl.getAttribute('orientation') || boardEl.getAttribute('data-color') || '').toLowerCase();
+  if (oc === 'black') return true;
+  if (oc === 'white') return false;
+  const cls = Array.from(boardEl.classList).join(' ');
+  if (/is-black|orientation-black/.test(cls)) return true;
+  return false;
+}
+
+function detectMode() {
+  const url = location.pathname.toLowerCase();
+  if (/puzzle-rush|puzzle\/rush|rush/.test(url) && /puzzle/.test(url)) return 'puzzle-rush';
+  if (/puzzle-rush|puzzle\/rush/.test(url)) return 'puzzle-rush';
+  if (/puzzles?(\/|$)/.test(url) || /daily-puzzle/.test(url)) return 'puzzle';
+  // DOM fallbacks — ignore nav/menu links advertising Puzzle Rush (they exist
+  // on ordinary puzzle and game pages too); only in-layout, visible,
+  // non-anchor elements count.
+  const inLayoutHit = (sel) => {
+    for (const el of document.querySelectorAll(sel)) {
+      if (el.closest('a, nav, header, footer')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) return true;
+    }
+    return false;
+  };
+  if (inLayoutHit('[data-testid*="puzzle-rush"], [class*="puzzle-rush"], [class*="puzzleRush"], [data-testid*="rush-timer"], [class*="rush-streak"]')) return 'puzzle-rush';
+  if (inLayoutHit('[data-testid*="puzzle"], [class*="daily-puzzle"], [class*="puzzle-board"]')) return 'puzzle';
+  return 'game';
+}
+
+// Moving clock = that side to move (normal games only).
+function detectClockTurn(bottomColor) {
+  const clocks = Array.from(document.querySelectorAll('[class*="clock"]'))
+    .filter(el => /\d+:\d+/.test(el.textContent || '') && el.getBoundingClientRect().height > 0);
+  if (clocks.length < 2) return null;
+  clocks.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+  const pickActive = (el) => {
+    const hay = (el.className && el.className.baseVal !== undefined ? '' : String(el.className || '')) + ' ' +
+      (el.closest('[class*="active"],[class*="running"]') ? 'active' : '');
+    return /active|running/.test(hay);
+  };
+  const topEl = clocks[0], botEl = clocks[clocks.length - 1];
+  if (pickActive(botEl)) return bottomColor;
+  if (pickActive(topEl)) return oppColor(bottomColor);
+  return null;
+}
+
+// Parity of the move list: odd number of half-moves played => Black to move.
+function detectMoveListTurn() {
+  const containers = document.querySelectorAll(
+    '.move-list-move, [class*="move-list"] [class*="move"], .vertical-move-list [class*="move"], [data-testid*="move-list"] [class*="move"]');
+  if (!containers.length) return null;
+  let text = '';
+  containers.forEach(el => { text += ' ' + (el.textContent || ''); });
+  const sans = text.match(/(O-O-O|O-O|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](=[QRBN])?[+#]?)/g);
+  if (!sans || !sans.length) return null;
+  return (sans.length % 2 === 1) ? 'b' : 'w';
+}
+
+function detectTurnIndicator() {
+  const el = document.querySelector('[data-turn], [class*="turn-indicator"]');
+  if (!el) return null;
+  const t = (el.getAttribute('data-turn') || el.textContent || '').toLowerCase();
+  if (t.includes('white')) return 'w';
+  if (t.includes('black')) return 'b';
+  return null;
+}
+
+// Vote among all signals to get the initial side to move in a NORMAL GAME
+// (puzzles/Rush use resolvePuzzleSide instead — see classifyBoardTransition).
+// After the first observed move, diffBoards() takes over and keeps this exact.
+function voteInitialSide(fenPart, bottomColor, mode) {
+  const votes = { w: 0, b: 0 };
+  const add = (side, n) => { if (side) votes[side] += n; };
+  if (fenPart === 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR') add('w', 5);
+  add(detectClockTurn(bottomColor), 4);
+  add(detectMoveListTurn(), 3);
+  add(detectTurnIndicator(), 3);
+  if (mode !== 'game') add(bottomColor, 3); // puzzles: you are the bottom colour, and you move next
+  console.log('[ChessCheat] turn votes:', votes);
+  if (votes.w === votes.b) return mode !== 'game' ? bottomColor : 'w';
+  return votes.w > votes.b ? 'w' : 'b';
+}
+
+function isYourTurn() {
+  return S.sideToMove === S.yourColor;
+}
+
+/* ============================ PANEL UI ============================ */
+function createPanelHTML() {
+  return `
+    <div class="cc-header">
+      <div class="cc-logo">
+        <div class="cc-logo-text">Chess Analysis</div>
+      </div>
+      <div class="cc-header-right">
+        <span class="cc-player-indicator" id="cc-player-indicator" title="Colour at the bottom of the board">
+          <span class="cc-piece">♔</span><span class="cc-color-text">White</span>
+        </span>
+        <span class="cc-status-badge" id="cc-status"><span class="dot"></span><span id="cc-status-text">Ready</span></span>
+      </div>
+    </div>
+    <div class="cc-body">
+      <div class="cc-toggle-wrapper">
+        <button class="cc-toggle" id="cc-toggle-btn">
+          <span id="cc-toggle-text">Start analysis</span>
+        </button>
+      </div>
+
+      <div class="cc-row">
+        <span class="cc-pill mode" id="cc-mode-badge">Game</span>
+        <span class="cc-pill" id="cc-turn-badge">—</span>
+      </div>
+
+      <div class="cc-autoplay">
+        <span class="cc-ap-text">
+          <span class="cc-ap-label">Fast mode</span>
+          <span class="cc-ap-status" id="cc-fast-status">${fastModeEnabled ? 'On — quick, full-strength search' : 'Off — fixed depth'}</span>
+        </span>
+        <label class="cc-switch" title="Full-strength search with a short time budget per move — fast at any depth">
+          <input type="checkbox" id="cc-fast-toggle" ${fastModeEnabled ? 'checked' : ''}>
+          <span class="track"></span>
+        </label>
+      </div>
+
+      <div class="cc-autoplay">
+        <span class="cc-ap-text">
+          <span class="cc-ap-label beast-label">Beast mode</span>
+          <span class="cc-ap-status" id="cc-beast-status">${beastModeEnabled ? 'On — Stockfish 19 NNUE, deep search' : 'Off'}</span>
+        </span>
+        <label class="cc-switch beast" title="Stockfish 19 NNUE at full power with a deep 5-second search per move — built to beat the 3200 bot">
+          <input type="checkbox" id="cc-beast-toggle" ${beastModeEnabled ? 'checked' : ''}>
+          <span class="track"></span>
+        </label>
+      </div>
+
+      <div class="cc-autoplay">
+        <span class="cc-ap-text">
+          <span class="cc-ap-label">Autoplay</span>
+          <span class="cc-ap-status" id="cc-autoplay-status">${autoplayEnabled ? 'On — will move for you' : 'Off'}</span>
+        </span>
+        <label class="cc-switch" title="Play the suggested move itself — works in games, puzzles and Puzzle Rush">
+          <input type="checkbox" id="cc-autoplay-toggle" ${autoplayEnabled ? 'checked' : ''}>
+          <span class="track"></span>
+        </label>
+      </div>
+
+      <div class="cc-group-title">Board display</div>
+
+      <div class="cc-autoplay">
+        <span class="cc-ap-text">
+          <span class="cc-ap-label">Move badges</span>
+          <span class="cc-ap-status" id="cc-move-badges-status">${moveBadgesEnabled ? 'On — brilliant, best, blunder… on the piece' : 'Off'}</span>
+        </span>
+        <label class="cc-switch" title="Show a symbol on the piece that just moved (!! brilliant, ★ best, ?! inaccuracy, ?? blunder…)">
+          <input type="checkbox" id="cc-move-badges-toggle" ${moveBadgesEnabled ? 'checked' : ''}>
+          <span class="track"></span>
+        </label>
+      </div>
+
+      <div class="cc-autoplay">
+        <span class="cc-ap-text">
+          <span class="cc-ap-label">Eval bar</span>
+          <span class="cc-ap-status" id="cc-evalbar-status">${evalBarEnabled ? 'On — evaluation beside the board' : 'Off'}</span>
+        </span>
+        <label class="cc-switch" title="Show the evaluation bar next to the board">
+          <input type="checkbox" id="cc-evalbar-toggle" ${evalBarEnabled ? 'checked' : ''}>
+          <span class="track"></span>
+        </label>
+      </div>
+
+      <div class="cc-depth-control" id="cc-depth-control">
+        <div class="cc-control-label"><span>Depth</span><div class="cc-depth-value" id="cc-depth-display">${globalDepth}</div></div>
+        <div class="cc-slider-container">
+          <div class="cc-slider-fill" id="cc-slider-fill" style="width: ${(globalDepth / 40) * 100}%"></div>
+          <input type="range" class="cc-slider" id="cc-depth-slider" min="1" max="40" value="${globalDepth}">
+        </div>
+        <div class="cc-depth-hints"><span>Fast</span><span>Accurate</span></div>
+      </div>
+
+      <div class="cc-card">
+        <div class="cc-card-title" id="cc-best-title">Best move</div>
+        <div class="cc-best-move calculating" id="cc-best-move">Waiting…</div>
+        <ul class="cc-why" id="cc-why-main"></ul>
+        <div class="cc-eval-container">
+          <div class="cc-eval-bar">
+            <div class="cc-eval-fill" id="cc-eval-fill" style="width: 50%"></div>
+          </div>
+          <span class="cc-eval-value" id="cc-eval-value">0.0</span>
+        </div>
+        <div class="cc-arrow-indicator" id="cc-arrow-indicator" style="display:none;">
+          <span id="cc-from-square">-</span><span>→</span><span id="cc-to-square">-</span>
+        </div>
+      </div>
+
+      <div class="cc-card" id="cc-opp-last-card" style="display:none;">
+        <div class="cc-card-title opp">Opponent just played — why, and how good it was</div>
+        <div class="cc-submove" id="cc-opp-last-move">—</div>
+        <span class="cc-quality" id="cc-opp-last-quality"></span>
+        <ul class="cc-why" id="cc-why-opp-last"></ul>
+      </div>
+
+      <div class="cc-card" id="cc-reply-card" style="display:none;">
+        <div class="cc-card-title opp" id="cc-reply-title">Predicted reply</div>
+        <div class="cc-submove" id="cc-reply-move">—</div>
+        <ul class="cc-why" id="cc-why-reply"></ul>
+      </div>
+    </div>
+    <div class="cc-footer"><span id="cc-engine-label">Stockfish</span><span id="cc-live-depth"></span></div>`;
+}
+
+function setWhy(elId, points) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  el.innerHTML = '';
+  (points || []).forEach(p => {
+    const li = document.createElement('li');
+    li.textContent = p;
+    el.appendChild(li);
+  });
+}
+
+function updateBadges() {
+  const modeBadge = document.getElementById('cc-mode-badge');
+  if (modeBadge) modeBadge.textContent =
+    S.mode === 'puzzle-rush' ? 'Puzzle Rush' : S.mode === 'puzzle' ? 'Puzzle' : 'Game';
+  const turn = document.getElementById('cc-turn-badge');
+  if (turn) {
+    if (S.mode !== 'game' && !S.turnConfirmed) {
+      // Puzzle/Rush start: the bot may still be about to make its first move.
+      turn.textContent = '● Detecting turn…'; turn.className = 'cc-pill';
+      turn.title = 'Waiting to see whether the bot moves first';
+    }
+    else if (isYourTurn()) { turn.textContent = '● Your turn'; turn.className = 'cc-pill your-turn'; turn.title = ''; }
+    else { turn.textContent = '● ' + (S.mode === 'game' ? 'Opponent' : 'Bot') + ' to move'; turn.className = 'cc-pill opp-turn'; turn.title = ''; }
+  }
+  const ind = document.getElementById('cc-player-indicator');
+  if (ind) {
+    const black = S.bottomColor === 'b';
+    ind.querySelector('.cc-piece').textContent = black ? '♚' : '♔';
+    ind.querySelector('.cc-color-text').textContent = black ? 'Black' : 'White';
+  }
+  const title = document.getElementById('cc-best-title');
+  if (title) title.textContent = isYourTurn()
+    ? (S.mode === 'game' ? 'Your best move — and why' : 'Puzzle solution — and why')
+    : (S.mode === 'game' ? "Opponent's best move — why they should play it" : "Bot's best move — why");
+}
+
+function updateUIState(isRunning) {
+  const btn = document.getElementById('cc-toggle-btn');
+  const status = document.getElementById('cc-status');
+  const statusText = document.getElementById('cc-status-text');
+  const bestMove = document.getElementById('cc-best-move');
+  if (!btn) return;
+  if (isRunning) {
+    btn.classList.add('stop');
+    btn.innerHTML = '<span id="cc-toggle-text">Stop analysis</span>';
+    status.classList.add('active');
+    statusText.textContent = 'Active';
+    if (bestMove) { bestMove.classList.add('calculating'); bestMove.classList.remove('ready'); bestMove.textContent = 'Calculating...'; }
+  } else {
+    btn.classList.remove('stop');
+    btn.innerHTML = '<span id="cc-toggle-text">Start analysis</span>';
+    status.classList.remove('active');
+    statusText.textContent = 'Ready';
+    if (bestMove) { bestMove.classList.remove('calculating', 'ready'); bestMove.textContent = 'Waiting...'; }
+    setWhy('cc-why-main', []); setWhy('cc-why-reply', []); setWhy('cc-why-opp-last', []);
+    ['cc-reply-card', 'cc-opp-last-card'].forEach(id => { const e = document.getElementById(id); if (e) e.style.display = 'none'; });
+    const ap = document.getElementById('cc-autoplay-status');
+    if (ap) ap.textContent = autoplayEnabled ? 'On — will move for you' : 'Off';
+  }
+}
+
+function ensureEvalRail() {
+  if (document.getElementById('cc-eval-rail')) return;
+  const rail = document.createElement('div');
+  rail.id = 'cc-eval-rail';
+  rail.className = 'cc-eval-rail';
+  rail.style.display = 'none';
+  const fill = document.createElement('div');
+  fill.className = 'cc-eval-rail-fill';
+  fill.id = 'cc-eval-rail-fill';
+  const mid = document.createElement('div');
+  mid.className = 'cc-eval-rail-mid';
+  rail.appendChild(fill);
+  rail.appendChild(mid);
+  const label = document.createElement('div');
+  label.className = 'cc-eval-rail-label';
+  label.id = 'cc-eval-rail-label';
+  label.style.display = 'none';
+  document.documentElement.appendChild(rail);
+  document.documentElement.appendChild(label);
+}
+
+// Built-in board eval bar: docked to the board's left edge (falls back to
+// the right if there is no room), sized to the board, filled white from the
+// SIDE AT THE BOTTOM of the board — exactly how Chess.com's own eval rail
+// behaves when the board is flipped. Updates live from engine `info` scores
+// and follows the board on scroll/resize/tick.
+function renderEvalRail() {
+  const rail = document.getElementById('cc-eval-rail');
+  const label = document.getElementById('cc-eval-rail-label');
+  if (!rail || !label) return;
+  if (!evalBarEnabled) { rail.style.display = 'none'; label.style.display = 'none'; return; }
+  const boardEl = document.querySelector('wc-chess-board');
+  const score = S.evalScore;
+  if (!boardEl || !score) { rail.style.display = 'none'; label.style.display = 'none'; return; }
+  const rect = boardEl.getBoundingClientRect();
+  if (!rect.width || !rect.height) { rail.style.display = 'none'; label.style.display = 'none'; return; }
+  const h = Math.round(rect.height);
+  let left = Math.round(rect.left - 26);
+  if (left < 6) left = Math.round(rect.right + 10); // cramped: use the right side
+  rail.style.display = 'block';
+  rail.style.left = left + 'px';
+  rail.style.top = Math.round(rect.top) + 'px';
+  rail.style.height = h + 'px';
+  const equiv = Math.max(-10, Math.min(10, scoreEquiv(score)));
+  const whitePct = Math.max(2, Math.min(98, 50 + equiv * 5));
+  const fill = document.getElementById('cc-eval-rail-fill');
+  if (fill) {
+    fill.style.height = whitePct + '%';
+    if (S.bottomColor === 'b') { fill.style.top = '0'; fill.style.bottom = 'auto'; }
+    else { fill.style.top = 'auto'; fill.style.bottom = '0'; }
+  }
+  label.textContent = formatScoreWhite(score);
+  label.style.display = 'block';
+  label.style.left = left + 'px';
+  label.style.top = Math.round(rect.top - 22) + 'px';
+}
+
+function updateEvalBar(scoreWhite) {
+  const fill = document.getElementById('cc-eval-fill');
+  const val = document.getElementById('cc-eval-value');
+  if (!fill || !val || !scoreWhite) return;
+  const equiv = Math.max(-10, Math.min(10, scoreEquiv(scoreWhite)));
+  fill.style.width = (50 + equiv * 5) + '%';
+  val.textContent = formatScoreWhite(scoreWhite);
+  S.evalScore = scoreWhite;
+  renderEvalRail();
+}
+
+/* ============================ HIGHLIGHTS ============================ */
+function clearHighlights() {
+  S.highlightSig = '';
+  document.querySelectorAll('.cheat-highlight').forEach(el => el.remove());
+}
+// Highlights are FIXED-POSITION overlay divs laid over the board's current
+// screen rect (not children of the board). On the current Chess.com board,
+// pieces/nodes are stacked above anything appended inside wc-chess-board, so
+// the previous in-board highlights were invisible. Fixed overlays with a
+// high z-index always show, and they also survive board re-renders because
+// every tick()/applyHighlights() call re-derives their position.
+function renderHighlightBoxes() {
+  const boardEl = document.querySelector('wc-chess-board');
+  if (!boardEl || !S.analysis || !S.analysis.bestMove) return;
+  if (S.analysis.fenPart !== S.fenPart) { clearHighlights(); return; } // stale — board moved
+  const rect = boardEl.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const cell = rect.width / 8;
+  if (Math.abs(rect.height / 8 - cell) > 2) return; // mid-layout; skip this pass
+  // Cheap no-op when nothing moved: tick() calls this continuously, and
+  // rebuilding the DOM on every tick would flicker.
+  const sig = [S.analysis.bestMove, S.bottomColor,
+    Math.round(rect.left), Math.round(rect.top), Math.round(cell)].join('|');
+  if (sig === S.highlightSig && document.querySelector('.cheat-highlight')) return;
+  S.highlightSig = sig;
+  clearHighlights();
+  for (const h of highlightSquares(S.analysis.bestMove, S.bottomColor === 'b')) {
+    const d = document.createElement('div');
+    d.className = 'cheat-highlight ' + h.kind + '-square';
+    d.style.cssText =
+      `position:fixed;left:${rect.left + h.col * cell}px;top:${rect.top + h.row * cell}px;` +
+      `width:${cell}px;height:${cell}px;`;
+    document.documentElement.appendChild(d);
+  }
+}
+function applyHighlights(uci) {
+  const ind = document.getElementById('cc-arrow-indicator');
+  if (ind && uci && uci.length >= 4) {
+    ind.style.display = 'flex';
+    document.getElementById('cc-from-square').textContent = uci.slice(0, 2);
+    document.getElementById('cc-to-square').textContent = uci.slice(2, 4);
+  }
+  renderHighlightBoxes();
+}
+
+/* ======================= MOVE-QUALITY BADGES ======================= */
+// A badge belongs to ONE position ("this is how good the move that produced
+// this position was"). It stays visible while that position is on the board
+// and is replaced by the next graded move (exactly like Chess.com's own
+// review symbols). Rendering is fixed-position, so it must be redrawn when
+// the board moves/resizes — callers do that from tick()/resize/scroll.
+function clearMoveBadge() {
+  S.moveBadgeSig = '';
+  S.moveBadgeKey = '';
+  document.querySelectorAll('.cc-move-badge').forEach(el => el.remove());
+}
+
+function setMoveBadge(badge) {
+  S.moveBadge = badge || null;
+  S.moveBadgeSig = '';
+  renderMoveBadge();
+}
+
+function renderMoveBadge() {
+  if (!moveBadgesEnabled || !S.moveBadge || S.moveBadge.fenPart !== S.fenPart) {
+    clearMoveBadge();
+    return;
+  }
+  const boardEl = document.querySelector('wc-chess-board');
+  if (!boardEl) { clearMoveBadge(); return; }
+  const rect = boardEl.getBoundingClientRect();
+  if (!rect.width || !rect.height) { clearMoveBadge(); return; }
+  const cell = rect.width / 8;
+  if (Math.abs(rect.height / 8 - cell) > 2) return; // mid-layout; retry next tick
+  const b = S.moveBadge;
+  const { r, f } = sqToRC(b.sq);
+  const flipped = S.bottomColor === 'b';
+  const col = flipped ? 7 - f : f;
+  const row = flipped ? 7 - r : r;
+  const size = Math.max(18, Math.round(cell * 0.42));
+  const left = Math.round(rect.left + (col + 1) * cell - size * 0.78);
+  const top = Math.round(rect.top + row * cell + size * 0.1);
+  const sig = [b.fenPart, b.sq, b.kind, Math.round(rect.left), Math.round(rect.top),
+    Math.round(cell), flipped ? 1 : 0].join('|');
+  if (sig === S.moveBadgeSig && document.querySelector('.cc-move-badge')) return;
+  S.moveBadgeSig = sig;
+  // Same badge, new geometry (scroll/resize): just move it, so the pop-in
+  // animation does not replay while the board is being scrolled.
+  const contentKey = b.fenPart + '|' + b.sq + '|' + b.kind;
+  const existing = document.querySelector('.cc-move-badge');
+  if (existing && S.moveBadgeKey === contentKey) {
+    existing.style.left = left + 'px';
+    existing.style.top = top + 'px';
+    existing.style.width = size + 'px';
+    existing.style.height = size + 'px';
+    existing.style.fontSize = Math.round(size * 0.5) + 'px';
+    return;
+  }
+  S.moveBadgeKey = contentKey;
+  document.querySelectorAll('.cc-move-badge').forEach(el => el.remove());
+  const el = document.createElement('div');
+  el.className = 'cc-move-badge cc-move-badge-' + b.kind;
+  el.style.left = left + 'px';
+  el.style.top = top + 'px';
+  el.style.width = size + 'px';
+  el.style.height = size + 'px';
+  el.style.fontSize = Math.round(size * 0.5) + 'px';
+  el.textContent = b.symbol;
+  el.title = b.label;
+  const label = document.createElement('span');
+  label.className = 'cc-move-badge-label' + (col >= 4 ? ' left' : '');
+  label.textContent = b.label;
+  el.appendChild(label);
+  document.documentElement.appendChild(el);
+}
+
+// Grade the move that produced the CURRENT position, once the engine has
+// finished analysing that position. Needs the eval of the position BEFORE the
+// move (captured by tick when the move was detected) and the eval after it.
+function gradeLastPlayedMove() {
+  const lp = S.lastPlayed;
+  if (!lp || lp.graded || !S.analysis || S.analysis.fenPart !== lp.resultFen) return;
+  lp.graded = true;
+  const scoreBefore = lp.beforeScore;
+  const scoreAfter = S.analysis.scoreWhite;
+  if (scoreBefore == null || scoreAfter == null) return;
+  const sacrifice = moveSacrificesMaterial(lp.boardBefore, lp.uci, S.analysis.pv || []);
+  const badge = gradeMoveBadge({
+    scoreBefore, scoreAfter, mover: lp.mover, sacrifice, wasBest: !!lp.wasBest,
+  });
+  if (!badge) return;
+  setMoveBadge({
+    fenPart: lp.resultFen, sq: lp.uci.slice(2, 4),
+    kind: badge.kind, symbol: badge.symbol, label: badge.label,
+  });
+  console.log('[ChessCheat] Badge:', badge.label, '(' + badge.symbol + ') at', lp.uci.slice(2, 4),
+    '| cpLoss', badge.cpLoss, '| sacrifice', sacrifice);
+}
+
+/* ============================ AUTOPLAY (simulated drag) ============================ */
+function squareCenter(sq) {
+  const boardEl = document.querySelector('wc-chess-board');
+  if (!boardEl) return null;
+  const rect = boardEl.getBoundingClientRect();
+  const { r, f } = sqToRC(sq);
+  const flipped = S.bottomColor === 'b';
+  const col = flipped ? 7 - f : f;
+  const row = flipped ? 7 - r : r;
+  return {
+    x: rect.left + (col + 0.5) * rect.width / 8,
+    y: rect.top + (row + 0.5) * rect.height / 8,
+  };
+}
+function firePointer(type, x, y, el, buttons) {
+  const target = el || document.elementFromPoint(x, y) || document.querySelector('wc-chess-board');
+  if (!target) return;
+  const proto = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+  // `buttons` matters: during a drag Chess.com ignores moves that report no
+  // held button (buttons===0), which made synthetic drags fall apart half-way
+  // — the piece was "grabbed" but the drop never completed. Callers pass 1
+  // for the move phase of a drag; press/release use 1/0 respectively.
+  const btn = (buttons != null) ? buttons
+    : (type.endsWith('down') ? 1 : 0);
+  const ev = new proto(type, {
+    bubbles: true, composed: true, cancelable: true, view: window,
+    clientX: x, clientY: y,
+    pointerId: 1, isPrimary: true, pointerType: 'mouse',
+    button: 0, buttons: btn,
+  });
+  target.dispatchEvent(ev);
+}
+// The DOM piece element sitting on a square (or null if empty). Autoplay
+// events are dispatched ONTO these elements directly: aiming at coordinates
+// via elementFromPoint lets our own panel (or any overlay) swallow the
+// event when it covers part of the board — piece-aimed events always reach
+// the board's handlers through bubbling.
+function pieceElementAt(sq) {
+  const boardEl = document.querySelector('wc-chess-board');
+  if (!boardEl || !sq) return null;
+  const { r, f } = sqToRC(sq);
+  const keys = ['square-' + sq, 'square-' + (f + 1) + (8 - r)];
+  for (const el of boardEl.querySelectorAll('.piece')) {
+    for (const cls of el.classList) if (keys.includes(cls)) return el;
+  }
+  return null;
+}
+// The board's square element for an empty square (if the board renders one).
+function squareElementAt(sq) {
+  const boardEl = document.querySelector('wc-chess-board');
+  if (!boardEl || !sq) return null;
+  const { r, f } = sqToRC(sq);
+  const num = '' + (f + 1) + (8 - r);
+  const candidates = boardEl.querySelectorAll('.square-' + sq + ', .square-' + num + ', [data-square="' + sq + '"]');
+  for (const el of candidates) if (!el.classList.contains('piece')) return el;
+  return candidates[0] || null;
+}
+// Resolve the BEST target for a square **fresh every time it is needed**.
+// This matters: selecting/dragging a piece makes Chess.com re-render the
+// board, replacing piece DOM nodes. A destination element captured before the
+// source press is therefore often detached by the time we release on it — the
+// event then goes nowhere and the move silently never happens (the classic
+// "piece gets selected but never moves" autoplay failure). Always re-query.
+function targetAt(sq) {
+  const boardEl = document.querySelector('wc-chess-board');
+  const piece = pieceElementAt(sq);       // a real piece: events bubble to the board
+  if (piece) return piece;
+  const sqEl = squareElementAt(sq);       // explicit empty-square element
+  if (sqEl) return sqEl;
+  const c = squareCenter(sq);             // whatever is actually under that point
+  if (c) {
+    const hit = document.elementFromPoint(c.x, c.y);
+    if (hit && !(hit.closest && hit.closest('#cc-panel'))) return hit;
+  }
+  return boardEl;
+}
+function fireAt(el, type, x, y, buttons) {
+  if (el) firePointer(type, x, y, el, buttons);
+}
+function fireTypes(el, types, x, y, buttons) {
+  for (const t of types) fireAt(el, t, x, y, buttons);
+}
+
+// Snapshot of the board's current piece DOM elements. Promotion-picker
+// pieces are NEW elements created after the pawn reaches the last rank, so
+// anything in this set is a real board piece and must never be "clicked as
+// the picker" (the old code clicked the board's own queen/knight when no
+// picker was open — that was the promotion bug).
+function existingBoardPieces() {
+  const set = new Set();
+  const boardEl = document.querySelector('wc-chess-board');
+  if (boardEl) boardEl.querySelectorAll('.piece').forEach(el => set.add(el));
+  return set;
+}
+
+// Which event families to send. Chess.com's board accepts pointer events, but
+// synthetic pointers cannot be captured, so some board builds bail out of
+// their pointer path when setPointerCapture() throws. That is why autoplay
+// tries pointer, mouse and "both" variants instead of assuming one.
+const INPUT_KINDS = {
+  both: { down: ['pointerdown', 'mousedown'], move: ['pointermove', 'mousemove'], up: ['pointerup', 'mouseup'] },
+  mouse: { down: ['mousedown'], move: ['mousemove'], up: ['mouseup'] },
+  pointer: { down: ['pointerdown'], move: ['pointermove'], up: ['pointerup'] },
+};
+
+// Simulated drag. CASTLING: drop the king ONTO its rook (the gesture
+// Chess.com recognises as castling) — dragging the king to g1/c1 instead
+// just moves the king and leaves the rook behind.
+// `kind` selects the event family (see INPUT_KINDS). Every element is resolved
+// FRESH at the moment it is used (see targetAt) because the board re-renders
+// piece nodes as soon as a drag/selection starts.
+async function dragMove(uci, kind) {
+  const from = uci.slice(0, 2), to = uci.slice(2, 4);
+  const castle = castleRookMove(S.board, uci);
+  const dropSq = castle ? castle.rookFrom : to;
+  const a = squareCenter(from), b = squareCenter(dropSq);
+  if (!a || !b) return false;
+  const prePieces = uci[4] ? existingBoardPieces() : null;
+  const boardEl = document.querySelector('wc-chess-board');
+  const k = INPUT_KINDS[kind] || INPUT_KINDS.both;
+
+  const src = targetAt(from);
+  if (!src) return false;
+  fireTypes(src, ['pointerover', 'mouseover'], a.x, a.y, 0);
+  fireTypes(src, k.down, a.x, a.y, 1);
+  await sleep(60); // let the drag "grab" register before moving
+  // A tiny move inside the source square crosses Chess.com's drag threshold.
+  fireTypes(boardEl, k.move, a.x + 3, a.y, 1);
+  await sleep(25);
+  for (const t of [0.3, 0.55, 0.8, 1]) {
+    const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
+    fireTypes(boardEl, k.move, x, y, 1);
+    await sleep(35);
+  }
+  const drop = targetAt(dropSq); // re-resolve: the source press re-rendered pieces
+  fireTypes(drop, k.up, b.x, b.y, 0);
+  // Promotion? Chess.com opens a picker; click the requested piece.
+  if (uci[4]) await tryPromotionPicker(uci, prePieces);
+  return true;
+}
+
+// Click-to-move fallback (Chess.com accepts click-from, click-to as well as
+// drags — and click-click is far more reliable for synthetic events).
+// CASTLING: click the king, then click its ROOK (Chess.com castles on
+// king-then-rook clicks; king-then-g1 does not move the rook).
+async function clickMove(uci, kind) {
+  const from = uci.slice(0, 2), to = uci.slice(2, 4);
+  const castle = castleRookMove(S.board, uci);
+  const secondSq = castle ? castle.rookFrom : to;
+  const a = squareCenter(from), b = squareCenter(secondSq);
+  if (!a || !b) return false;
+  const prePieces = uci[4] ? existingBoardPieces() : null;
+  const k = INPUT_KINDS[kind] || INPUT_KINDS.both;
+  // Resolve (and dispatch to) each target immediately before using it — the
+  // first click makes Chess.com re-render, which detaches the old nodes.
+  for (const [sq, p] of [[from, a], [secondSq, b]]) {
+    const el = targetAt(sq);
+    if (!el) continue;
+    fireTypes(el, ['pointerover', 'mouseover'], p.x, p.y, 0);
+    fireTypes(el, k.down, p.x, p.y, 1);
+    await sleep(70);
+    fireTypes(el, k.up, p.x, p.y, 0);
+    try {
+      el.dispatchEvent(new MouseEvent('click', {
+        bubbles: true, composed: true, cancelable: true, view: window,
+        clientX: p.x, clientY: p.y, button: 0,
+      }));
+    } catch (e) {}
+    await sleep(140); // selection/picker needs a beat to register
+  }
+  if (uci[4]) await tryPromotionPicker(uci, prePieces);
+  return true;
+}
+
+// Pick the promotion piece in Chess.com's picker.
+// Safety rules (the old version violated all of them):
+//  - NEVER click a piece that already existed on the board before the move
+//    (`prePieces`) — picker pieces are freshly created elements.
+//  - Prefer pieces inside a promotion container; otherwise require the
+//    candidate to sit in the promotion file column on the board.
+//  - After clicking, VERIFY the resulting position is the promoted one
+//    before reporting success; if the click did nothing, keep searching
+//    while the picker is open instead of giving up.
+//  - If no picker ever appears (the pawn drop itself didn't register),
+//    return false and let the caller retry with the other input method —
+//    clicking random board pieces is how the old code "bugged out".
+async function tryPromotionPicker(uci, prePieces, expectedFen) {
+  const want = (S.sideToMove === 'w' ? 'w' : 'b') + uci[4];
+  const dest = squareCenter(uci.slice(2, 4));
+  const boardEl = document.querySelector('wc-chess-board');
+  const sqSize = boardEl ? boardEl.getBoundingClientRect().width / 8 : 0;
+  const promoSel = '[class*="promot"], [class*="Promotion"], [class*="promo"]';
+  for (let i = 0; i < 40; i++) {
+    await sleep(75);
+    const found = new Set();
+    const consider = (el) => { if (el) found.add(el); };
+    document.querySelectorAll('[class*="promot"] .piece.' + want + ', [class*="promo"] .piece.' + want)
+      .forEach(consider);
+    document.querySelectorAll('.piece.' + want).forEach(el => {
+      consider(el.classList && el.classList.contains('piece') ? el : el.querySelector('.piece.' + want));
+    });
+    document.querySelectorAll('[data-piece-type="' + uci[4] + '"]').forEach(el => {
+      consider(el.classList && el.classList.contains('piece') ? el : el.querySelector('.piece.' + want));
+    });
+    let best = null, bestScore = Infinity;
+    for (const target of found) {
+      if (prePieces && prePieces.has(target)) continue; // a real board piece — never click it
+      const r = target.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      const inPromo = !!target.closest(promoSel);
+      const inBoard = !!target.closest('wc-chess-board');
+      // Picker sits on the promotion file; a same-type piece elsewhere on
+      // the board (e.g. your existing queen) is not in that column.
+      const inPromoFile = dest && sqSize && Math.abs(cx - dest.x) <= sqSize * 0.8;
+      if (!inPromo && inBoard && !inPromoFile) continue;
+      if (!inPromo && !inBoard && !inPromoFile) continue;
+      let score = dest ? Math.hypot(cx - dest.x, cy - dest.y) : 0;
+      if (inPromo) score -= 10000;
+      if (inBoard) score += 5000;
+      if (score < bestScore) { bestScore = score; best = { el: target, cx, cy }; }
+    }
+    if (!best) continue; // picker not open yet — keep waiting, click nothing
+    firePointer('pointerdown', best.cx, best.cy, best.el);
+    firePointer('mousedown', best.cx, best.cy, best.el);
+    await sleep(40);
+    firePointer('pointerup', best.cx, best.cy, best.el);
+    firePointer('mouseup', best.cx, best.cy, best.el);
+    best.el.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: best.cx, clientY: best.cy }));
+    // Verify the promotion actually happened (or that the board changed at
+    // all when no expected FEN was supplied).
+    for (let v = 0; v < 10; v++) {
+      await sleep(90);
+      const now = getFenString();
+      if (expectedFen ? now === expectedFen : now !== (S.fenPart || '')) return true;
+      if (now !== S.fenPart && !expectedFen) return true;
+    }
+    // Click had no effect — picker may still be open; loop and try again
+    // (possibly a different candidate element now that state may have moved).
+  }
+  return false;
+}
+
+// A bestmove is only playable on the CURRENT position if the from-square holds
+// a piece of the side to move. This rejects a stale engine result that arrives
+// after the board already changed (would otherwise make autoplay grab/click
+// the wrong piece).
+function moveLooksPlayable(uci) {
+  if (!S.board || !uci || uci.length < 4) return false;
+  const { r, f } = sqToRC(uci.slice(0, 2));
+  const p = S.board[r] && S.board[r][f];
+  if (!p) return false;
+  const isWhite = p === p.toUpperCase();
+  return isWhite === (S.sideToMove === 'w');
+}
+
+// Wait for the board to reach the exact expected position.
+//  'played' — the move landed exactly as planned
+//  'wrong'  — the position settled somewhere else (never pile more input on)
+//  'none'   — nothing happened (try the next input method)
+async function waitBoardOutcome(startFen, expectedFen, timeoutMs) {
+  let lastFen = null, stable = 0;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(90);
+    const nowFen = getFenString();
+    if (expectedFen && nowFen === expectedFen) return 'played';
+    if (nowFen === startFen) { lastFen = null; stable = 0; continue; }
+    if (nowFen === lastFen) stable++; else { stable = 0; lastFen = nowFen; }
+  }
+  // Only call it "wrong" once the board has settled somewhere that is not the
+  // expected position — a transient animation frame must not abort the move.
+  if (lastFen && lastFen !== startFen && stable >= 2) return 'wrong';
+  return 'none';
+}
+
+// Instance methods Chess.com's board can need; each is tried in turn until
+// one actually produces the expected position. "none" => try the next one.
+const AUTOPLAY_STRATEGIES = [
+  ['drag', 'both'],
+  ['click', 'mouse'],
+  ['drag', 'mouse'],
+  ['click', 'both'],
+  ['drag', 'pointer'],
+];
+
+function cancelSelection() {
+  try {
+    document.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true,
+    }));
+  } catch (e) {}
+}
+
+async function playBestMove(uci) {
+  if (S.playing || !uci) return;
+  S.playing = true;
+  S.playingSince = Date.now();
+  const startFen = S.fenPart;
+  const key = startFen + '|' + uci;
+  S.lastAutoplayedKey = key;
+  const ap = document.getElementById('cc-autoplay-status');
+  let played = false;
+  let wrongResult = false; // board changed, but not to the expected position
+  try {
+    // The EXACT position this move must produce. Verified after every attempt:
+    // "board changed somehow" is not success — a king-only "castle" (rook left
+    // behind) or an un-promoted pawn on the 8th rank must trigger a retry with
+    // another input method, not be reported as played.
+    const expectedFen = expectedFenAfter(S.board, uci);
+    const castle = castleRookMove(S.board, uci);
+    if (ap) ap.textContent = castle ? 'Castling…'
+      : uci[4] ? 'Promoting to ' + uci[4].toUpperCase() + '…'
+      : 'Playing ' + uci.slice(0, 2) + '→' + uci.slice(2, 4) + '…';
+    console.log('[ChessCheat] Autoplay:', uci, castle ? '(castle)' : '', uci[4] ? '(promote=' + uci[4] + ')' : '');
+    let outcome = 'none';
+    for (let i = 0; i < AUTOPLAY_STRATEGIES.length; i++) {
+      // Never fire more input once the board has left the start position —
+      // the previous attempt (or the site) already applied something.
+      const before = getFenString();
+      if (before !== startFen) {
+        const settled = await waitBoardOutcome(startFen, expectedFen, 900);
+        outcome = settled === 'played' ? 'played' : 'wrong';
+        break;
+      }
+      if (i > 0) cancelSelection();
+      const [how, kind] = AUTOPLAY_STRATEGIES[i];
+      console.log('[ChessCheat] Autoplay attempt ' + (i + 1) + '/' + AUTOPLAY_STRATEGIES.length + ':', how, kind);
+      if (how === 'drag') await dragMove(uci, kind);
+      else await clickMove(uci, kind);
+      outcome = await waitBoardOutcome(startFen, expectedFen, i === 0 ? 1400 : 1100);
+      if (outcome !== 'none') break;
+      await sleep(120); // let the board settle before the next method
+    }
+    played = outcome === 'played';
+    wrongResult = outcome === 'wrong';
+    if (!played) {
+      // If the move never applied, make sure no half-finished selection is
+      // left grabbing the piece when the retry starts.
+      cancelSelection();
+    }
+  } catch (e) {
+    console.warn('[ChessCheat] autoplay move failed', e);
+  } finally {
+    // ALWAYS release the playing lock — an exception above must never freeze
+    // autoplay permanently (it would look exactly like "the bot stopped
+    // playing after the opponent moved" until the page is refreshed).
+    S.playing = false;
+    S.playingSince = 0;
+    if (!played) {
+      // Board never changed (or changed wrongly): release the key so
+      // maybeAutoplay can retry later (with backoff via lastAutoplayFailAt),
+      // instead of deadlocking. tick() picks up whatever position resulted.
+      S.lastAutoplayedKey = null;
+      S.lastAutoplayFailAt = Date.now();
+      if (ap) ap.textContent = wrongResult
+        ? 'Move landed differently than planned — re-analysing…'
+        : 'Move did not register — retrying…';
+    } else {
+      S.lastAutoplayFailAt = 0;
+      if (ap) ap.textContent = 'On — watching for your turn';
+    }
+  }
+}
+
+function maybeAutoplay() {
+  if (!autoplayEnabled || !hackRunning || S.playing) return;
+  if (!isYourTurn()) return;
+  // Puzzle/Rush: never move on a GUESSED turn. If the bot is about to move
+  // first, a drag now would grab the bot's piece (or nothing) and can burn a
+  // Puzzle Rush attempt. Wait for a proven turn: observed move diff, the
+  // in-check inference, or the stable-position grace period in tick().
+  if (S.mode !== 'game' && !S.turnConfirmed) return;
+  const settleMs = S.mode === 'puzzle-rush' ? 200 : 300;
+  if (Date.now() - S.lastChangeAt < settleMs) return; // let animations settle
+  // The analysis is what tells us which move to play. If it is missing or
+  // belongs to an earlier position (search interrupted by the opponent's move,
+  // bestmove lost, engine just reloaded), ask for it again instead of waiting
+  // forever — this is the Beast-mode "opponent moved, bot never replies" net.
+  if (!S.analysis || S.analysis.fenPart !== S.fenPart) {
+    if (!S.searching && !S.startTimer) {
+      console.log('[ChessCheat] Your turn but analysis is stale/missing — requesting it');
+      requestAnalysis();
+    }
+    return;
+  }
+  if (Date.now() - S.lastAutoplayFailAt < 1500 && S.lastAutoplayFailAt) return; // retry backoff
+  const uci = S.analysis.bestMove;
+  // Defensive: never start a drag/click for a move that cannot exist on the
+  // current board (a stale analysis would grab the wrong piece).
+  if (!moveLooksPlayable(uci)) {
+    if (!S.searching && !S.startTimer) {
+      console.log('[ChessCheat] Analysis move is not playable on this board — re-analysing');
+      requestAnalysis();
+    }
+    return;
+  }
+  const key = S.fenPart + '|' + uci;
+  if (!uci || S.lastAutoplayedKey === key || S.playScheduledFor === key) return;
+  S.playScheduledFor = key;
+  console.log('[ChessCheat] Autoplay scheduled:', uci, '(' + S.mode + ')');
+  // Puzzle Rush rewards speed; normal games get a human-ish pause.
+  const delay = S.mode === 'puzzle-rush' ? 150 : S.mode === 'puzzle' ? 250 : 800;
+  setTimeout(() => {
+    S.playScheduledFor = null;
+    if (autoplayEnabled && hackRunning && isYourTurn() &&
+        (S.mode === 'game' || S.turnConfirmed) && S.fenPart && S.analysis &&
+        S.analysis.fenPart === S.fenPart && !S.playing) {
+      playBestMove(S.analysis.bestMove);
+    }
+  }, delay);
+}
+
+/* ============================ ENGINE ============================ */
+function effectiveDepth() {
+  // Beast mode: the 60-depth cap in buildGoCommand() is time-limited anyway;
+  // report 40 so explanations/analytics treat it as a deep search.
+  if (beastModeEnabled) return 40;
+  // Fast mode: depth 30 is only a cap — buildGoCommand() time-limits the
+  // search, so this never actually searches to 30 in a normal position.
+  if (fastModeEnabled) return 30;
+  // Balanced mode: puzzles (esp. Puzzle Rush) need the exact tactical move.
+  if (S.mode !== 'game' && autoplayEnabled) return Math.max(globalDepth, 13);
+  if (S.mode !== 'game') return Math.max(globalDepth, 12);
+  return globalDepth;
+}
+
+function handleEngineMessage(event) {
+  const data = String(event.data || '');
+  if (data.startsWith('info') && data.includes('score')) {
+    if (!S.searching) return;
+    const cp = data.match(/score cp (-?\d+)/);
+    const mate = data.match(/score mate (-?\d+)/);
+    const pvMatch = data.match(/\bpv ((?:[a-h][1-8][a-h][1-8][qrbn]?\s*)+)/);
+    let scoreWhite = null;
+    if (cp) { const v = parseInt(cp[1], 10) / 100; scoreWhite = S.sideToMove === 'w' ? { cp: v } : { cp: -v }; }
+    if (mate) { const v = parseInt(mate[1], 10); scoreWhite = S.sideToMove === 'w' ? { mate: v } : { mate: -v }; }
+    if (scoreWhite) updateEvalBar(scoreWhite);
+    S.livePv = pvMatch ? pvMatch[1].trim().split(/\s+/) : [];
+    S.liveScore = scoreWhite;
+    // Live depth readout: proves the engine is really at full strength/deep
+    // search rather than showing a stale "Analyzing…".
+    const liveDepth = parseInt((data.match(/\bdepth (\d+)/) || [])[1] || '0', 10);
+    if (liveDepth) {
+      S.liveDepth = liveDepth;
+      const dl = document.getElementById('cc-live-depth');
+      if (dl) dl.textContent = 'depth ' + liveDepth + (scoreWhite ? ' · ' + formatScoreWhite(scoreWhite) : '');
+    }
+    // Time-limited modes (Fast/Beast) early exit: a proven mate at a
+    // reasonable depth won't change with more searching — stop now and play
+    // it (saves the whole budget, seconds in Beast mode).
+    if ((fastModeEnabled || beastModeEnabled) && !S.fastStopped && scoreWhite && scoreWhite.mate != null) {
+      const mateForMover = S.sideToMove === 'w' ? scoreWhite.mate : -scoreWhite.mate;
+      const depthNum = parseInt((data.match(/\bdepth (\d+)/) || [])[1] || '0', 10);
+      if (mateForMover > 0 && depthNum >= 10) {
+        S.fastStopped = true;
+        engine.postMessage('stop');
+      }
+    }
+  } else if (data.startsWith('bestmove')) {
+    // A bestmove always means the engine is idle again. If a new search was
+    // queued while this one was running, this bestmove is the stop-reply for
+    // the OLD search — discard it and start the queued search now (safe:
+    // position/go are never sent while the engine is searching).
+    const wasPending = S.pendingAnalysis;
+    S.searching = false;
+    S.stopRequested = false;
+    S.pendingAnalysis = false;
+    clearTimeout(S.stopWatchdog);
+    clearTimeout(S.aliveWatchdog);
+    clearTimeout(S.searchWatchdog);
+    if (wasPending) {
+      // A position change queued a fresh search. If the board changed only an
+      // instant ago it may still be animating (a fast opponent/premove), so
+      // let tick()'s settle debounce start the search instead of racing it
+      // with an immediate position/go burst — that burst would be aborted a
+      // moment later and, in Beast mode, waste a whole engine restart.
+      if (S.needsAnalysis && Date.now() - S.lastChangeAt < 400) return;
+      requestAnalysis();
+      return;
+    }
+    const bestMove = data.split(' ')[1];
+    if (!bestMove || bestMove === '(none)' || bestMove === '0000') return;
+    // The side to move changed under this search (e.g. a clock/move-list turn
+    // resync): the result belongs to the wrong side even though the board
+    // squares match. Re-analyse for the real side.
+    if (searchIsStale()) {
+      console.warn('[ChessCheat] Discarding stale-side bestmove', bestMove, '— re-analysing');
+      requestAnalysis();
+      return;
+    }
+    // The DOM may already show a newer position while the 150ms tick loop has
+    // not noticed it yet. Never finish with a move for the old board.
+    const liveFen = getFenString();
+    if (S.fenPart && liveFen && liveFen !== S.fenPart) {
+      console.warn('[ChessCheat] Board changed during search — discarding result (tick will re-analyse)');
+      return;
+    }
+    if (!moveLooksPlayable(bestMove)) {
+      // The board changed while this search was running, but the tick loop had
+      // not queued a new search yet — this result belongs to the old position.
+      console.warn('[ChessCheat] Discarding stale bestmove', bestMove, '— re-analysing current board');
+      requestAnalysis();
+      return;
+    }
+    finishAnalysis(bestMove);
+  }
+}
+
+// Engine candidates, best first:
+//  1. Bundled Stockfish Wasm (engine/stockfish-loader.js) — native-speed
+//     WebAssembly, typically several times faster than asm.js, so it reaches
+//     far greater depth in the same time. Needs no network.
+//  2. Chess.com's OWN Stockfish 19 builds under /r2/assets-chess-engine/. The
+//     old /bundles/app/js/vendor/jschessengine/... paths now return an HTML
+//     fallback page (a worker built from them silently dies — that was the
+//     "Stockfish engine failed to load" cause). Single-threaded + "lite" 
+//     variants first: content scripts cannot use SharedArrayBuffer, so the
+//     threaded builds fail in-page, and NNUE-lite starts fastest.
+//  3. Legacy /bundles/ paths as a last resort (harmless if they 404).
+function engineCandidateUrls() {
+  const urls = [];
+  const addBundledLoader = () => {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getURL)
+        urls.push({ url: chrome.runtime.getURL('engine/stockfish-loader.js'), timeout: 9000 });
+    } catch (e) {}
+  };
+  const addBundledSf19 = () => {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getURL)
+        urls.push({ url: chrome.runtime.getURL('engine/sf19-lite.js'), timeout: 9000, tier: 'sf19' });
+    } catch (e) {}
+  };
+  if (beastModeEnabled) {
+    // BEAST candidates (raced in parallel by initEngine, early exit):
+    //  - SF19 tier: the bundled Stockfish 19 NNUE (hosted via the engine-host
+    //    iframe — content scripts cannot construct extension-URL workers),
+    //    plus Chess.com's SF19 *lite-single* builds (same-origin with the
+    //    page, constructed directly).
+    //  - Fallback tier: the bundled classical loader (hosted), then
+    //    Chess.com's 19-single and 19-asm builds — these only run if every
+    //    SF19 candidate failed (e.g. the host iframe is blocked by the
+    //    page's frame-src CSP). A weaker engine that completes searches is
+    //    infinitely better than none: with no engine at all there are no
+    //    highlights and no autoplay moves, which was the bug.
+    addBundledSf19();
+    const origin = (typeof location !== 'undefined' && location.origin) || '';
+    const sf = origin + '/r2/assets-chess-engine/Stockfish/';
+    urls.push({ url: sf + 'stockfish-19-lite-single-d82b9d9.js', timeout: 7000, tier: 'sf19' });
+    urls.push({ url: sf + 'stockfish-18-lite-single-a7c6773.js', timeout: 7000, tier: 'sf19' });
+    addBundledLoader();
+    urls.push({ url: sf + 'stockfish-19-single-39d1a77.js', timeout: 7000 });
+    urls.push({ url: sf + 'stockfish-19-asm-4e998e9.js', timeout: 9000 });
+    urls.push({ url: origin + '/bundles/app/js/vendor/jschessengine/stockfish.asm.1abfa10c.js', timeout: 5000 });
+    return urls;
+  }
+  addBundledLoader();
+  // Absolute URLs: a bare path resolves against the page in most contexts,
+  // but be explicit so it works regardless of initiator base.
+  const origin = (typeof location !== 'undefined' && location.origin) || '';
+  const sf = origin + '/r2/assets-chess-engine/Stockfish/';
+  urls.push({ url: sf + 'stockfish-19-lite-single-d82b9d9.js', timeout: 7000 });
+  urls.push({ url: sf + 'stockfish-19-single-39d1a77.js', timeout: 7000 });
+  urls.push({ url: sf + 'stockfish-19-asm-4e998e9.js', timeout: 9000 });
+  urls.push({ url: sf + 'stockfish-18-lite-single-a7c6773.js', timeout: 7000 });
+  urls.push({ url: origin + '/bundles/app/js/vendor/jschessengine/stockfish.asm.1abfa10c.js', timeout: 5000 });
+  urls.push({ url: origin + '/bundles/app/js/vendor/jschessengine/stockfish.js', timeout: 5000 });
+  return urls;
+}
+
+function sendEngineOptions(w) {
+  // Maximum Elo / full strength, always. Options are sent ONCE per worker per
+  // mode: re-sending `Hash` on every move makes Stockfish reallocate/clear
+  // the transposition table each search (with Beast's large hash that is a
+  // long, silent stall — exactly the "stuck at analyzing" symptom).
+  const key = beastModeEnabled ? 'beast' : 'normal';
+  if (w && w.__ccOptKey === key) { w.postMessage('isready'); return; }
+  if (w) { try { w.__ccOptKey = key; } catch (e) {} }
+  //  - UCI_LimitStrength false  => engine ignores any Elo cap entirely
+  //  - UCI_Elo at the top of the range (engines clamp to their own max)
+  //  - Skill Level 20           => no skill weakening either
+  // Larger hash = deeper searches before collisions (Beast mode gets 256 MB;
+  // more than enough for a 5-second search and safely within Wasm memory);
+  // 1 thread keeps it deterministic and avoids thread-pool fragility.
+  w.postMessage('setoption name UCI_LimitStrength value false');
+  w.postMessage('setoption name UCI_Elo value 3500');
+  w.postMessage('setoption name Skill Level value 20');
+  w.postMessage('setoption name Hash value ' + (beastModeEnabled ? 256 : 128));
+  w.postMessage('setoption name Threads value 1');
+  w.postMessage('setoption name MultiPV value 1');
+  w.postMessage('isready');
+}
+
+// ---- Bundled-engine hosting (why Beast mode could never start) -------------
+// A content script CANNOT construct a Worker from a chrome-extension:// URL:
+// the document behind a content script is the web page, so the worker would
+// be cross-origin and Chrome throws ("cannot be accessed from origin") —
+// web_accessible_resources does not lift this. Every bundled engine hence
+// failed instantly in the real browser (Node/vm tests can't see this), which
+// is why Beast mode never produced a search, a highlight, or an autoplay
+// move, while Fast mode survived on Chess.com's own same-origin workers.
+// Fix: embed engine-host.html (a normal extension page) in a hidden iframe;
+// THERE the origin is chrome-extension://, bundled workers are same-origin
+// and legal, and UCI lines are relayed over postMessage. Chess.com https://
+// workers are same-origin with the page and are still constructed directly.
+const engineHost = {
+  iframe: null, ready: false, readyWaiters: [],
+  workers: new Map(), nextId: 1, listenerInstalled: false,
+};
+
+function ensureEngineHost() {
+  if (engineHost.ready) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return; settled = true;
+      engineHost.readyWaiters = engineHost.readyWaiters.filter(w => w !== done);
+      resolve(ok);
+    };
+    engineHost.readyWaiters.push(done);
+    if (!engineHost.iframe) {
+      try {
+        const f = document.createElement('iframe');
+        f.style.display = 'none';
+        f.setAttribute('aria-hidden', 'true');
+        f.src = chrome.runtime.getURL('engine-host.html');
+        (document.documentElement || document.body).appendChild(f);
+        engineHost.iframe = f;
+      } catch (e) { done(false); return; }
+    }
+    setTimeout(() => done(false), 8000); // frame-src/CSP blocked → fail soft
+  });
+}
+
+function installEngineHostListener() {
+  if (engineHost.listenerInstalled) return;
+  engineHost.listenerInstalled = true;
+  window.addEventListener('message', (e) => {
+    const f = engineHost.iframe;
+    if (!f || e.source !== f.contentWindow) return;
+    const d = e.data;
+    if (!d || d.__ccEngineHost !== 1) return;
+    if (d.action === 'ready') {
+      engineHost.ready = true;
+      engineHost.readyWaiters.splice(0).forEach(w => { try { w(true); } catch (err) {} });
+      return;
+    }
+    const rec = engineHost.workers.get(d.id);
+    if (!rec) return;
+    if (d.action === 'created') {
+      rec.created = true;
+      rec.queue.splice(0).forEach(m => hostSend(d.id, m));
+    } else if (d.action === 'msg') {
+      if (rec.worker.onmessage) {
+        try { rec.worker.onmessage({ data: d.data }); }
+        catch (err) { console.warn('[ChessCheat] engine message handler error', err); }
+      }
+    } else if (d.action === 'error') {
+      if (rec.worker.onerror) {
+        try { rec.worker.onerror({ message: d.message }); } catch (err) {}
+      }
+    }
+  });
+}
+
+function hostPost(msg) {
+  const f = engineHost.iframe;
+  if (f && f.contentWindow) f.contentWindow.postMessage(Object.assign({ __ccEngineHost: 1 }, msg), '*');
+}
+function hostSend(id, data) { hostPost({ action: 'send', id, data: String(data) }); }
+
+function createHostedWorker(url) {
+  installEngineHostListener();
+  const id = engineHost.nextId++;
+  const worker = {
+    onmessage: null,
+    onerror: null,
+    postMessage(data) {
+      const rec = engineHost.workers.get(id);
+      if (!rec || rec.dead) return;
+      if (!rec.created) { rec.queue.push(String(data)); return; }
+      hostSend(id, data);
+    },
+    terminate() {
+      const rec = engineHost.workers.get(id);
+      if (rec) rec.dead = true;
+      engineHost.workers.delete(id);
+      hostPost({ action: 'terminate', id });
+    },
+  };
+  engineHost.workers.set(id, { worker, created: false, dead: false, queue: [] });
+  ensureEngineHost().then(ok => {
+    const rec = engineHost.workers.get(id);
+    if (!rec || rec.dead) return;
+    if (!ok) {
+      rec.dead = true;
+      if (worker.onerror) { try { worker.onerror({ message: 'engine host page failed to load' }); } catch (e) {} }
+      return;
+    }
+    hostPost({ action: 'create', id, url });
+  });
+  return worker;
+}
+
+function createEngineWorker(url) {
+  if (typeof url === 'string' && url.indexOf('chrome-extension://') === 0)
+    return createHostedWorker(url);
+  return new Worker(url);
+}
+
+// Try one worker URL with a UCI handshake. Resolves {worker,url} on the
+// first sign the engine is alive — 'uciok' is enough (options are then sent
+// fire-and-forget; waiting for 'readyok' as well was one way a perfectly
+// good worker got rejected). Fails fast on worker/script errors and on the
+// bundled loader's 'engineerror' report. Resolves null otherwise.
+function tryEngineCandidate(url, timeoutMs) {
+  return new Promise((resolve) => {
+    let w;
+    try { w = createEngineWorker(url); } catch (e) {
+      S.engineLastError = 'Worker construct failed for ' + url + ': ' + (e && e.message);
+      resolve(null); return;
+    }
+    let done = false;
+    const finish = (ok, why) => {
+      if (done) return; done = true;
+      clearTimeout(timer);
+      if (!ok) {
+        S.engineLastError = (why || 'timeout') + ' (' + url + ')';
+        try { w.terminate(); } catch (e) {}
+        resolve(null);
+      } else resolve({ worker: w, url });
+    };
+    const timer = setTimeout(() => finish(false, 'handshake timeout after ' + timeoutMs + 'ms'), timeoutMs);
+    w.onerror = (event) => finish(false, 'worker error: ' + ((event && event.message) || url));
+    w.onmessage = (event) => {
+      const data = String(event.data || '');
+      if (data.startsWith('engineerror')) {
+        finish(false, data.slice(0, 160));
+      } else if (data.startsWith('uciok')) {
+        sendEngineOptions(w); // includes isready; readyok arrives async, ignored
+        finish(true);
+      } else if (data.startsWith('readyok')) {
+        finish(true);
+      }
+    };
+    w.postMessage('uci');
+  });
+}
+
+async function initEngine() {
+  if (engine) { try { engine.terminate(); } catch (e) {} engine = null; }
+  // A brand-new worker has no pending 'stop' reply and no search in flight.
+  S.searching = false;
+  S.stopRequested = false;
+  S.pendingAnalysis = false;
+  S.fastStopped = false;
+  clearTimeout(S.startTimer);
+  S.startTimer = null;
+  clearTimeout(S.stopWatchdog);
+  clearTimeout(S.aliveWatchdog);
+  clearTimeout(S.searchWatchdog);
+  const candidates = engineCandidateUrls();
+
+  // Race candidates IN PARALLEL with early exit (both modes): the first
+  // worker to answer the UCI handshake wins immediately and the rest are
+  // abandoned. Beast previously loaded candidates SEQUENTIALLY to prefer
+  // the bundled SF19 — but a candidate that hangs instead of erroring
+  // burned its full timeout (up to 12s) before the next was even tried,
+  // and every watchdog reload repeated the whole chain. With Beast
+  // searches routinely interrupted by opponent moves, those reloads are
+  // frequent; the parallel race bounds engine start to ~1s in practice
+  // (candidates are local) and degrades gracefully. Beast races its
+  // SF19-tier candidates first so the smaller classical loader cannot win
+  // on handshake speed and silently downgrade Beast mode; the classical
+  // loader is only tried if every SF19 candidate fails.
+  const raceCandidates = (list) => new Promise((resolve) => {
+    let pending = list.length;
+    let found = null;
+    if (!pending) { resolve(null); return; }
+    list.forEach((c) => {
+      tryEngineCandidate(c.url, c.timeout).then(hit => {
+        if (!hit) console.warn('[ChessCheat] Engine candidate failed:', c.url, '|', S.engineLastError || '');
+        if (found) { if (hit) { try { hit.worker.terminate(); } catch (e) {} } return; }
+        if (hit) { found = { hit, url: c.url }; resolve(found); return; }
+        if (--pending === 0) resolve(null);
+      });
+    });
+  });
+  let engineReady = null;
+  if (beastModeEnabled) {
+    engineReady = await raceCandidates(candidates.filter(c => c.tier === 'sf19'));
+    if (!engineReady) engineReady = await raceCandidates(candidates.filter(c => c.tier !== 'sf19'));
+  } else {
+    engineReady = await raceCandidates(candidates);
+  }
+  if (engineReady) {
+    engine = engineReady.hit.worker;
+    engine.onmessage = handleEngineMessage;
+    console.log('[ChessCheat] Engine ready:', engineReady.url);
+    if (beastModeEnabled) console.log('[ChessCheat] Beast mode engine loaded (Stockfish 19 NNUE preferred)');
+    return true;
+  }
+
+  // 2) Last-resort fallback: the ORIGINAL loading behaviour — construct
+  //    Chess.com's worker and just use it (no handshake required). This is
+  //    what the extension did before the bundled engine existed, so if any
+  //    candidate URL loads at all, analysis works exactly as it used to.
+  for (const cand of candidates) {
+    if (!/chess\.com|jschessengine|\/bundles\/|\/r2\/assets-chess-engine\//.test(cand.url)) continue;
+    try {
+      const w = createEngineWorker(cand.url);
+      engine = w;
+      engine.onmessage = handleEngineMessage;
+      w.postMessage('uci');
+      sendEngineOptions(w);
+      console.warn('[ChessCheat] Engine handshake failed everywhere; using plain worker fallback:', cand.url);
+      return true;
+    } catch (e) {
+      S.engineLastError = 'fallback construct failed for ' + cand.url + ': ' + (e && e.message);
+    }
+  }
+
+  console.error('[ChessCheat] No Stockfish worker could be started. Last error:', S.engineLastError || '(none)');
+  return false;
+}
+
+// Ask for analysis of the current position. The SF19 engine is ASYNCIFY-based:
+// it CRASHES (wasm 'unreachable') if `position`/`isready` is sent while a
+// search is still running — OR in the same instant its bestmove is emitted,
+// before its async state machine has unwound. So:
+//  1. while a search is in flight we only send `stop`, remember that a new
+//     search is pending, and start it once the engine has actually stopped;
+//  2. every search start is deferred by one short macrotask (SCHEDULE_MS), so
+//     the engine is always completely idle before it receives the command
+//     burst. This is what keeps Beast mode alive move after move — without it
+//     the first search of a position worked and every later one killed the
+//     worker, so the bot never got a move to play.
+const ENGINE_SCHEDULE_MS = 80;
+
+// True when the engine result currently in flight was computed for a position
+// (or side to move) that is no longer on the board. Board-only FENs do not
+// include the turn, so both are needed.
+function searchIsStale() {
+  if (!S.searchFenPart) return false;
+  return S.searchFenPart !== S.fenPart || S.searchSide !== S.sideToMove;
+}
+
+// Abort the search currently in flight (if any); its `bestmove` reply is then
+// swallowed instead of graded. Called the moment the board changes: an SF19
+// movetime search can keep running for seconds (5s in Beast mode), and left
+// alone it holds the single engine worker hostage until it finishes on its own
+// — so the bot's own search could not even start until then. That was the
+// Beast-mode "autoplay replies far too late / never plays" bug; Fast mode's
+// 0.7s budget hid it. Never send a new position while the engine is still
+// searching: wait for the stop's bestmove first.
+function abortSearch() {
+  if (!S.searching || S.stopRequested) return;
+  S.pendingAnalysis = true; // discard the bestmove this stop produces
+  S.stopRequested = true;
+  try { engine.postMessage('stop'); } catch (e) {}
+  // If the stop is somehow ignored (or the worker died), recover quickly
+  // instead of sitting on "Analyzing…" for the full search watchdog.
+  clearTimeout(S.stopWatchdog);
+  S.stopWatchdog = setTimeout(async () => {
+    if (!S.searching || !S.stopRequested) return;
+    console.warn('[ChessCheat] Engine ignored stop — reloading engine');
+    S.searching = false; S.stopRequested = false; S.pendingAnalysis = false;
+    clearTimeout(S.searchWatchdog);
+    const ok = await initEngine();
+    if (ok && hackRunning && S.fenPart) requestAnalysis();
+  }, 2500);
+}
+
+function requestAnalysis() {
+  if (!engine || !S.fenPart) return;
+  if (S.searching) {
+    abortSearch();
+    return; // never send position/go here — wait for bestmove
+  }
+  scheduleSearch();
+}
+
+function scheduleSearch() {
+  if (S.startTimer) return; // one pending start is enough; it reads the latest FEN
+  S.startTimer = setTimeout(() => {
+    S.startTimer = null;
+    if (!engine || !S.fenPart) return;
+    if (S.searching) { S.pendingAnalysis = true; return; }
+    startSearch();
+  }, ENGINE_SCHEDULE_MS);
+}
+
+function startSearch() {
+  if (!engine || !S.fenPart) return;
+  S.seq++;
+  const mySeq = S.seq;
+  const fen = `${S.fenPart} ${S.sideToMove} - - 0 1`;
+  S.searching = true;
+  S.searchFenPart = S.fenPart;
+  S.searchSide = S.sideToMove;
+  S.stopRequested = false;
+  S.pendingAnalysis = false;
+  S.fastStopped = false;
+  clearTimeout(S.stopWatchdog);
+  S.livePv = []; S.liveScore = null; S.liveDepth = 0;
+  const depthLive = document.getElementById('cc-live-depth');
+  if (depthLive) depthLive.textContent = '';
+  // Max strength is re-issued per search, but Hash is only re-sent when the
+  // worker/mode changes (see sendEngineOptions) — reallocating a large hash
+  // table on every move is a silent multi-second stall.
+  sendEngineOptions(engine);
+  engine.postMessage('position fen ' + fen);
+  const goCmd = buildGoCommand({ fast: fastModeEnabled, beast: beastModeEnabled, mode: S.mode, autoplay: autoplayEnabled, depth: effectiveDepth() });
+  engine.postMessage(goCmd);
+  console.log('[ChessCheat] Analyzing', fen, '|', goCmd);
+
+  // Stall watchdog: a crashed/hung worker would otherwise leave the panel on
+  // "Analyzing…" forever (Beast mode's longer budget makes that fail-loudly
+  // window bigger). If no bestmove arrives, reload the engine and retry once
+  // per position; if it still fails, show the error instead of hanging.
+  clearTimeout(S.aliveWatchdog);
+  S.aliveWatchdog = setTimeout(async () => {
+    if (!S.searching || S.seq !== mySeq) return;
+    if (S.liveDepth > 0) return; // engine is clearly alive and searching
+    // A healthy Stockfish emits its first info line within milliseconds of
+    // `go`. Silence means the worker died on the command burst — reload now
+    // rather than waiting the full 20s search watchdog.
+    console.warn('[ChessCheat] Engine silent after start — reloading engine');
+    S.searching = false;
+    S.stopRequested = false;
+    S.pendingAnalysis = false;
+    clearTimeout(S.searchWatchdog);
+    const ok = await initEngine();
+    if (ok && hackRunning && S.fenPart) requestAnalysis();
+    // Beast's budget is 5s and its first info line can be delayed by NNUE
+    // init / Wasm compile on a slower machine — the margin must exceed the
+    // movetime, or the watchdog reloads the engine mid-search (the reload
+    // then re-triggers the same slow start: a reload loop where no search
+    // ever completes and autoplay never fires).
+  }, beastModeEnabled ? 9000 : 5000);
+
+  clearTimeout(S.searchWatchdog);
+  S.searchWatchdog = setTimeout(async () => {
+    if (!S.searching || S.seq !== mySeq) return;
+    console.warn('[ChessCheat] Engine produced no bestmove in time — reloading engine');
+    S.searching = false;
+    S.stopRequested = false;
+    S.pendingAnalysis = false;
+    if (S.stallCount >= 2) {
+      S.stallCount = 0;
+      const bestEl = document.getElementById('cc-best-move');
+      if (bestEl) { bestEl.textContent = 'Engine stalled — press Stop, then Start.'; bestEl.classList.remove('calculating'); }
+      return;
+    }
+    S.stallCount++;
+    const ok = await initEngine();
+    if (ok && hackRunning && S.fenPart) requestAnalysis();
+  }, beastModeEnabled ? 20000 : 10000);
+}
+
+function finishAnalysis(bestMove) {
+  clearTimeout(S.searchWatchdog);
+  clearTimeout(S.aliveWatchdog);
+  S.stallCount = 0;
+  const prevScoreWhite = S.lastAnalysis ? S.lastAnalysis.scoreWhite : null;
+  const scoreWhite = S.liveScore;
+  S.analysis = {
+    fenPart: S.fenPart, sideToMove: S.sideToMove, bestMove,
+    pv: (S.livePv && S.livePv.length ? S.livePv : [bestMove]),
+    scoreWhite, depth: effectiveDepth(),
+  };
+  const boardBefore = S.board;
+  const yourTurn = isYourTurn();
+
+  // --- main move explanation ("why we/they should play this") ---
+  const main = explainMove({
+    boardBefore, uci: bestMove, pv: S.analysis.pv,
+    scoreWhiteBefore: scoreWhite, scoreWhiteAfter: scoreWhite,
+    mover: S.sideToMove, depth: effectiveDepth(),
+  });
+  const bestEl = document.getElementById('cc-best-move');
+  if (bestEl) {
+    bestEl.textContent = bestMove.slice(0, 2) + ' → ' + bestMove.slice(2, 4) + (bestMove[4] ? '=' + bestMove[4].toUpperCase() : '');
+    bestEl.classList.remove('calculating'); bestEl.classList.add('ready');
+  }
+  setWhy('cc-why-main', main.points);
+
+  // --- predicted opponent reply (PV[1]) explained too ---
+  const replyCard = document.getElementById('cc-reply-card');
+  if (replyCard && S.analysis.pv.length > 1) {
+    const replyUci = S.analysis.pv[1];
+    const boardAfterBest = applyUci(boardBefore, bestMove);
+    const reply = explainMove({
+      boardBefore: boardAfterBest, uci: replyUci, pv: S.analysis.pv.slice(1),
+      // No post-reply eval exists yet; explain from the tactics + engine line only,
+      // rather than re-labelling the pre-move eval as the eval "after" this move.
+      scoreWhiteBefore: null, scoreWhiteAfter: null,
+      mover: oppColor(S.sideToMove), depth: effectiveDepth(),
+    });
+    document.getElementById('cc-reply-title').textContent = yourTurn
+      ? 'Opponent should reply — and why'
+      : 'Your predicted reply — and why';
+    document.getElementById('cc-reply-move').textContent =
+      replyUci.slice(0, 2) + ' → ' + replyUci.slice(2, 4);
+    setWhy('cc-why-reply', reply.points);
+    replyCard.style.display = 'block';
+  } else if (replyCard) replyCard.style.display = 'none';
+
+  // --- opponent's last move: now we know the resulting eval, judge it ---
+  // Only judge against THIS analysis if it is the position right after their
+  // move — if we already replied, this eval is two plies later and judging
+  // against it would blame/credit them for our move too.
+  if (S.oppLast && !S.oppLast.judged && S.analysis.fenPart === S.oppLast.resultFenPart) {
+    const judged = explainMove({
+      boardBefore: S.oppLast.boardBefore, uci: S.oppLast.uci, pv: [S.oppLast.uci],
+      scoreWhiteBefore: S.oppLast.beforeScore, scoreWhiteAfter: scoreWhite,
+      // bestMove here is our best reply to their move: the "punish" explanation
+      followUpUci: bestMove,
+      mover: S.oppLast.mover, depth: effectiveDepth(),
+    });
+    S.oppLast.points = judged.points;
+    S.oppLast.quality = judged.quality;
+    S.oppLast.judged = true;
+    renderOppLast();
+  }
+
+  gradeLastPlayedMove();
+  applyHighlights(bestMove);
+  S.lastAnalysis = S.analysis;
+  console.log('[ChessCheat] Analysis done:', bestMove, '| your turn:', yourTurn,
+    '| autoplay:', autoplayEnabled, '| beast:', beastModeEnabled);
+  maybeAutoplay();
+}
+
+function renderOppLast() {
+  const card = document.getElementById('cc-opp-last-card');
+  if (!card || !S.oppLast) return;
+  document.getElementById('cc-opp-last-move').textContent = S.oppLast.label;
+  const q = document.getElementById('cc-opp-last-quality');
+  q.textContent = S.oppLast.quality || '';
+  q.className = 'cc-quality' +
+    ((S.oppLast.quality || '').includes('Blunder') || (S.oppLast.quality || '').includes('Mistake') ? ' bad' :
+     (S.oppLast.quality || '').includes('Inaccuracy') ? ' mid' : '');
+  q.style.display = S.oppLast.quality ? 'inline-block' : 'none';
+  setWhy('cc-why-opp-last', S.oppLast.points);
+  card.style.display = 'block';
+  // The panel body scrolls internally — bring the opponent card into view so
+  // the explanation is actually seen, not hidden below the fold.
+  try {
+    const body = card.closest('.cc-body');
+    if (body) body.scrollTop = Math.max(0, card.offsetTop - body.offsetTop - 8);
+  } catch (e) {}
+}
+
+/* ============================ POLLING LOOP ============================ */
+function tick() {
+  const boardEl = document.querySelector('wc-chess-board');
+  if (!boardEl) return;
+  const now = Date.now();
+
+  // Safety valve: a synthetic move that somehow never resolves would leave
+  // S.playing true forever, silently disabling autoplay for the rest of the
+  // game (the classic "it only works after a refresh" symptom). Release it.
+  if (S.playing && S.playingSince && now - S.playingSince > 30000) {
+    console.warn('[ChessCheat] Autoplay lock appeared stuck — releasing it');
+    S.playing = false;
+    S.playingSince = 0;
+    S.lastAutoplayedKey = null;
+  }
+
+  // Orientation can flip between puzzles — re-read it every tick. NOTE:
+  // yourColor is (re)derived from it when a NEW position loads (below), not
+  // every tick — in Puzzle Rush the URL stays the same across puzzles, so a
+  // pathname/mode-change check (the old approach) never fired for puzzles
+  // 2..n and the solver colour/turn went stale for the whole run.
+  S.bottomColor = detectFlipped(boardEl) ? 'b' : 'w';
+  S.mode = detectMode();
+  updateBadges();
+
+  const fenPart = getFenString();
+  if (!isValidFenPart(fenPart)) return;
+
+  if (fenPart !== S.fenPart) {
+    const newBoard = parseBoard(fenPart);
+    const trans = S.board ? classifyBoardTransition(S.board, newBoard) : { type: 'new-position', changed: 64 };
+    // Premove / very fast opponent: two plies can arrive between two polls of
+    // the board. The snapshot then contains moves by BOTH colours, so the
+    // single-move diff below would report only the furthest move (usually
+    // ours) and flip the turn to the opponent — which silently stopped
+    // autoplay and analysed the wrong side. Two plies bring the turn back to
+    // the same player, so the side to move simply stays as it was.
+    if (S.mode === 'game' && S.board && detectDoublePly(S.board, newBoard)) {
+      S.preAmbiguousBoard = null; // clean two-ply read: transient chain over
+      S.turnConfirmed = true; S.turnSource = 'double-ply';
+      S.oppLast = null;
+      S.lastPlayed = null; setMoveBadge(null); // two plies: cannot grade one move
+      const card = document.getElementById('cc-opp-last-card');
+      if (card) card.style.display = 'none';
+      console.log('[ChessCheat] Double ply detected (premove/fast reply) — side to move stays', S.sideToMove);
+    } else if (trans.type === 'move') {
+      S.preAmbiguousBoard = null; // clean diff: transient chain (if any) resolved
+      const diff = trans.diff;
+      S.sideToMove = oppColor(diff.mover); // THE reliable turn update
+      S.turnConfirmed = true; S.turnSource = 'diff';
+      console.log('[ChessCheat] Move detected:', diff.uci, 'by', diff.mover, '→ side to move', S.sideToMove);
+      // Remember the move so the on-board quality badge can be graded as soon
+      // as the engine finishes the position that this move created. The
+      // pre-move eval is only valid if the last completed analysis was of
+      // THIS position (S.fenPart, not yet updated).
+      const prevAnalysis = (S.lastAnalysis && S.lastAnalysis.fenPart === S.fenPart)
+        ? S.lastAnalysis : null;
+      const beforeScore = prevAnalysis ? prevAnalysis.scoreWhite : null;
+      // The old badge described the position before this move — hide it while
+      // the new position is analysed; the fresh badge replaces it once graded.
+      setMoveBadge(null);
+      S.lastPlayed = {
+        uci: diff.uci, mover: diff.mover, boardBefore: S.board,
+        beforeScore, wasBest: !!(prevAnalysis && prevAnalysis.bestMove === diff.uci),
+        resultFen: fenPart, graded: false,
+      };
+      if (diff.mover !== S.yourColor) {
+        // Opponent (or puzzle bot) just moved: explain WHY they played it.
+        const provisional = explainMove({
+          boardBefore: S.board, uci: diff.uci, pv: [diff.uci],
+          scoreWhiteBefore: beforeScore,
+          scoreWhiteAfter: null, mover: diff.mover, depth: effectiveDepth(),
+        });
+        S.oppLast = {
+          uci: diff.uci, label: provisional.label, mover: diff.mover,
+          boardBefore: S.board, points: provisional.points,
+          quality: 'Analysing why they played it…',
+          beforeScore, judged: false, resultFenPart: fenPart,
+        };
+        renderOppLast();
+      }
+    } else if (S.board && trans.type === 'new-position') {
+      // A brand-new position (next Puzzle Rush puzzle — same URL!, new
+      // puzzle, new game/rematch), NOT a move. Never just alternate the turn
+      // here (the old bug): re-derive everything for this position.
+      S.yourColor = S.bottomColor; // solver/player colour for THIS puzzle
+      S.preAmbiguousBoard = null;
+      S.oppLast = null;
+      S.lastPlayed = null; setMoveBadge(null); // brand-new position: no previous move here
+      const card = document.getElementById('cc-opp-last-card');
+      if (card) card.style.display = 'none';
+      if (S.mode !== 'game') {
+        const r = resolvePuzzleSide(newBoard, S.yourColor);
+        S.sideToMove = r.side; S.turnConfirmed = r.confirmed; S.turnSource = r.source;
+      } else {
+        S.sideToMove = voteInitialSide(fenPart, S.bottomColor, S.mode);
+        S.turnConfirmed = false; S.turnSource = 'vote';
+      }
+      console.log('[ChessCheat] New position (changed squares:', trans.changed,
+        ') → yourColor', S.yourColor, '| side to move', S.sideToMove,
+        '| confirmed:', S.turnConfirmed, '(' + S.turnSource + ')');
+    } else if (S.board) {
+      // Ambiguous small change (mid-animation snapshot, odd diff). In games
+      // these are usually TRANSIENTS of a single move being animated (piece
+      // between squares: vanish, then land) — flipping the side on each one
+      // (the old alternation heuristic) flips twice per ply and strands the
+      // extension searching the wrong side forever ("plays one move then
+      // stops"). Instead: keep the side, remember the last clean board, and
+      // downgrade confirmation — once the board settles, tick() re-diffs
+      // against that clean board and adopts the real move.
+      if (S.mode !== 'game') {
+        S.yourColor = S.bottomColor;
+        const r = resolvePuzzleSide(newBoard, S.yourColor);
+        S.sideToMove = r.side; S.turnConfirmed = r.confirmed; S.turnSource = 'ambiguous-' + r.source;
+      } else {
+        if (!S.preAmbiguousBoard) S.preAmbiguousBoard = S.board;
+        S.turnConfirmed = false; S.turnSource = 'ambiguous';
+      }
+      S.oppLast = null;
+      S.lastPlayed = null; setMoveBadge(null); // ambiguous change: cannot grade it
+      const card = document.getElementById('cc-opp-last-card');
+      if (card) card.style.display = 'none'; // don't leave a stale card on screen
+    }
+    S.prevFenPart = S.fenPart;
+    S.fenPart = fenPart;
+    S.board = newBoard;
+    S.lastChangeAt = now;
+    // The position changed while the engine may still be searching the old one.
+    // Stop it now: an SF19 movetime search would otherwise keep the single
+    // worker busy for the rest of its budget (up to 5s in Beast mode) and the
+    // fresh position could not be analysed until it finished — the reason
+    // Beast autoplay lagged behind or never answered. The stop's bestmove is
+    // discarded; this position is analysed below once it settles.
+    abortSearch();
+    S.analysis = null;
+    S.evalScore = null;
+    renderEvalRail();
+    S.stallCount = 0;
+    S.lastAutoplayedKey = null;
+    S.playScheduledFor = null;
+    S.lastAutoplayFailAt = 0;
+    clearHighlights();
+    const bestEl = document.getElementById('cc-best-move');
+    if (bestEl) { bestEl.textContent = 'Analyzing...'; bestEl.classList.add('calculating'); bestEl.classList.remove('ready'); }
+    const arrow = document.getElementById('cc-arrow-indicator');
+    if (arrow) arrow.style.display = 'none';
+    setWhy('cc-why-main', []);
+    updateBadges();
+    // Start analysis only AFTER the position settles (see the debounce check
+    // below). Launching a search on every intermediate animation/fast-move
+    // frame kept stopping the engine so no search ever completed.
+    S.needsAnalysis = true;
+    return;
+  }
+
+  // Debounce analysis until the board has stopped changing. A premoving or
+  // very fast opponent can produce two board changes between polls; with the
+  // old "analyse immediately on every change" logic the engine was stopped
+  // over and over (especially brutal in Beast mode's 5s searches) and the bot
+  // appeared to just stop working.
+  const stabilizeMs = S.mode === 'puzzle-rush' ? 120 : S.mode === 'puzzle' ? 160 : 220;
+  if (S.needsAnalysis && !S.searching && !S.startTimer && S.board &&
+      now - S.lastChangeAt >= stabilizeMs) {
+    S.needsAnalysis = false;
+    if (!S.analysis || S.analysis.fenPart !== S.fenPart) requestAnalysis();
+  }
+
+  // Puzzle/Rush grace-period confirmation: a fresh puzzle position whose
+  // turn is only GUESSED (bot may move first — canned bot moves/solution
+  // replies on chess.com start essentially immediately). If the board has
+  // sat unchanged for >1s with no move from either colour, the bot is not
+  // going to move first, so the solver-to-move assumption is safe to confirm
+  // (this is what lets autoplay play the FIRST move of most Rush puzzles,
+  // while the in-check/diff paths cover bot-first puzzles instantly).
+  if (S.mode !== 'game' && !S.turnConfirmed && S.board && now - S.lastChangeAt > 1000) {
+    const r = resolvePuzzleSide(S.board, S.yourColor);
+    const sideChanged = r.side !== S.sideToMove;
+    S.sideToMove = r.side;
+    S.turnConfirmed = true; S.turnSource = 'grace+' + r.source;
+    console.log('[ChessCheat] Turn confirmed by stable-position grace:', S.sideToMove, '(' + S.turnSource + ')');
+    if (sideChanged) { S.analysis = null; updateBadges(); requestAnalysis(); }
+    // else: the analysis already run for the guessed side is valid — keep it.
+  }
+
+  // Settled after an animation-transient chain: re-diff the settled board
+  // against the last CLEAN board. The per-snapshot diffs along the way were
+  // ambiguous (piece between squares), but clean-to-clean is a normal move
+  // diff — adopt it like any observed move. This is what stops the
+  // "plays one move, then searches the wrong side forever" failure: without
+  // it, the kept side after a transient is simply wrong half the time.
+  if (S.mode === 'game' && S.preAmbiguousBoard && S.board && now - S.lastChangeAt > 500) {
+    const settledDiff = diffBoards(S.preAmbiguousBoard, S.board);
+    const cleanBoard = S.preAmbiguousBoard;
+    S.preAmbiguousBoard = null;
+    if (settledDiff) {
+      S.sideToMove = oppColor(settledDiff.mover);
+      S.turnConfirmed = true; S.turnSource = 'diff';
+      console.log('[ChessCheat] Settled move recovered:', settledDiff.uci, 'by', settledDiff.mover,
+        '→ side to move', S.sideToMove);
+      S.lastPlayed = {
+        uci: settledDiff.uci, mover: settledDiff.mover, boardBefore: cleanBoard,
+        beforeScore: null, wasBest: false, resultFen: S.fenPart, graded: false,
+      };
+      S.analysis = null;
+      S.needsAnalysis = true;
+      updateBadges();
+    }
+  }
+
+  // Position stable: reconcile once in a while with the running clock (or,
+  // only when no clock signal exists, move-list parity) — guards against a
+  // missed/ambiguous/combined diff in normal games (e.g. an opponent
+  // premove landing two plies at once, or a turn left wrong by animation
+  // transients). Move-list parity alone is easy to mis-count
+  // (duplicate/responsive DOM, annotations), so the clock wins whenever it
+  // speaks, and two hard rules apply:
+  //  - a side set by an OBSERVED move diff is authoritative;
+  //  - never resync while a search is in flight/starting — Beast searches
+  //    run 5s, well inside this check's window, and flipping the side then
+  //    aborts our own analysis (Fast's 0.7s search always finished before
+  //    the window opened, which is why this only ever broke Beast mode).
+  //    Deferred is fine: the next check after the search settles applies it.
+  // Move-list parity is a last-resort fallback ONLY when no clock signal
+  // exists and the turn is unconfirmed (e.g. after animation transients):
+  // covered by !diffConfirmed + !searching above, it can no longer poison
+  // an in-flight search, but it can un-stick a wrong kept side.
+  const diffConfirmed = S.turnConfirmed && S.turnSource === 'diff';
+  if (S.mode === 'game' && !diffConfirmed && !S.searching && !S.startTimer &&
+      now - S.lastChangeAt > 1500 && now - S.clockCheckAt > 2000) {
+    S.clockCheckAt = now;
+    const clockSide = detectClockTurn(S.bottomColor);
+    const truth = clockSide || detectMoveListTurn();
+    if (truth && truth !== S.sideToMove) {
+      console.log('[ChessCheat] Turn resync:', S.sideToMove, '→', truth,
+        '(' + (clockSide ? 'clock' : 'move-list') + ')');
+      S.sideToMove = truth;
+      S.turnConfirmed = true; S.turnSource = clockSide ? 'clock' : 'move-list';
+      S.analysis = null;
+      S.needsAnalysis = true;
+      updateBadges();
+    }
+  }
+  maybeAutoplay();
+  renderHighlightBoxes(); // keep the suggestion boxes glued to the board
+  renderEvalRail();       // …and the eval rail sized to the board
+  renderMoveBadge();      // …and the move-quality badge pinned to its square
+}
+
+/* ============================ START / STOP ============================ */
+async function startAnalysis() {
+  const boardEl = document.querySelector('wc-chess-board');
+  if (!boardEl) return { status: false, error: 'Chess board not found. Make sure you are on chess.com' };
+  const fenPart = getFenString();
+  if (!isValidFenPart(fenPart)) return { status: false, error: 'Could not read the board yet — wait for it to load, then try again.' };
+
+  S.mode = detectMode();
+  S.puzzlePath = location.pathname;
+  S.bottomColor = detectFlipped(boardEl) ? 'b' : 'w';
+  S.yourColor = S.bottomColor;
+  if (S.mode !== 'game') {
+    // Puzzles: do NOT assume the solver moves next (the bot often moves
+    // first). In-check inference is certain; otherwise solver is only a
+    // guess until tick() confirms it (observed bot move or grace period) —
+    // and puzzle autoplay is gated on that confirmation, so it can never
+    // drag the bot's piece on a guess.
+    const r = resolvePuzzleSide(parseBoard(fenPart), S.yourColor);
+    S.sideToMove = r.side; S.turnConfirmed = r.confirmed; S.turnSource = r.source;
+  } else {
+    S.sideToMove = voteInitialSide(fenPart, S.bottomColor, S.mode);
+    S.turnConfirmed = false; S.turnSource = 'vote';
+  }
+  S.fenPart = fenPart;
+  S.board = parseBoard(fenPart);
+  S.analysis = null; S.lastAnalysis = null; S.oppLast = null;
+  S.lastPlayed = null; setMoveBadge(null);
+  S.lastAutoplayedKey = null; S.playScheduledFor = null; S.playing = false; S.playingSince = 0; S.lastAutoplayFailAt = 0;
+  S.preAmbiguousBoard = null;
+  S.needsAnalysis = false;
+  S.lastChangeAt = Date.now(); S.clockCheckAt = 0;
+  console.log('[ChessCheat] Start — mode:', S.mode, '| bottom:', S.bottomColor,
+    '| side to move:', S.sideToMove, '| your turn:', isYourTurn(), '| FEN:', fenPart);
+
+  if (!(await initEngine())) return { status: false, error: 'Stockfish engine failed to load on this page.' + (S.engineLastError ? '\n\n' + S.engineLastError + '\n\nPlease reload the extension (chrome://extensions → Reload) and refresh this page, then try again.' : '') };
+  updateBadges();
+  requestAnalysis();
+
+  if (getPlays) clearInterval(getPlays);
+  getPlays = setInterval(tick, 150);
+  return { status: true };
+}
+
+function stopAnalysis() {
+  hackRunning = false;
+  if (getPlays) { clearInterval(getPlays); getPlays = null; }
+  S.searching = false;
+  S.stopRequested = false;
+  S.pendingAnalysis = false;
+  S.stallCount = 0;
+  clearTimeout(S.startTimer);
+  S.startTimer = null;
+  clearTimeout(S.stopWatchdog);
+  clearTimeout(S.aliveWatchdog);
+  clearTimeout(S.searchWatchdog);
+  if (engine) { try { engine.terminate(); } catch (e) {} engine = null; }
+  S.evalScore = null;
+  renderEvalRail();
+  clearHighlights();
+  clearMoveBadge();
+  console.log('[ChessCheat] Analysis stopped');
+}
+
+/* ============================ PANEL WIRING ============================ */
+function setupPanelDrag(panel) {
+  const header = panel.querySelector('.cc-header');
+  if (!header) return;
+  let drag = null;
+  header.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const rect = panel.getBoundingClientRect();
+    drag = { startX: event.clientX, startY: event.clientY, startLeft: rect.left, startTop: rect.top, transition: panel.style.transition };
+    panel.style.transition = 'none';
+    panel.style.left = rect.left + 'px'; panel.style.top = rect.top + 'px';
+    panel.style.right = 'auto'; panel.style.bottom = 'auto';
+    try { header.setPointerCapture(event.pointerId); } catch (e) {}
+  });
+  header.addEventListener('pointermove', (event) => {
+    if (!drag) return;
+    panel.style.left = Math.max(0, Math.min(window.innerWidth - panel.offsetWidth, drag.startLeft + event.clientX - drag.startX)) + 'px';
+    panel.style.top = Math.max(0, Math.min(window.innerHeight - panel.offsetHeight, drag.startTop + event.clientY - drag.startY)) + 'px';
+  });
+  const end = () => { if (!drag) return; panel.style.transition = drag.transition; drag = null; };
+  header.addEventListener('pointerup', end);
+  header.addEventListener('pointercancel', end);
+}
+
+function initialize() {
+  injectStyles();
+  const existing = document.getElementById('cc-panel');
+  if (existing) existing.remove();
+  const panel = document.createElement('div');
+  panel.id = 'cc-panel';
+  panel.className = 'cc-panel';
+  panel.innerHTML = createPanelHTML();
+  const mainBody = document.querySelector('.board-layout-main');
+  mainBody ? mainBody.prepend(panel) : document.body.appendChild(panel);
+  setupPanelDrag(panel);
+
+  // Fixed-position highlights must follow the board when the window is
+  // resized/scrolled (or the board re-lays-out) — not only when analysis
+  // finishes.
+  window.addEventListener('resize', () => { renderHighlightBoxes(); renderEvalRail(); renderMoveBadge(); });
+  window.addEventListener('scroll', () => { renderHighlightBoxes(); renderEvalRail(); renderMoveBadge(); }, true);
+  ensureEvalRail();
+
+  const toggleBtn = document.getElementById('cc-toggle-btn');
+  const slider = document.getElementById('cc-depth-slider');
+  const depthDisplay = document.getElementById('cc-depth-display');
+  const fill = document.getElementById('cc-slider-fill');
+  const autoplayToggle = document.getElementById('cc-autoplay-toggle');
+  const autoplayStatus = document.getElementById('cc-autoplay-status');
+  const fastToggle = document.getElementById('cc-fast-toggle');
+  const fastStatus = document.getElementById('cc-fast-status');
+  const beastToggle = document.getElementById('cc-beast-toggle');
+  const beastStatus = document.getElementById('cc-beast-status');
+  const badgesToggle = document.getElementById('cc-move-badges-toggle');
+  const badgesStatus = document.getElementById('cc-move-badges-status');
+  const evalBarToggle = document.getElementById('cc-evalbar-toggle');
+  const evalBarStatus = document.getElementById('cc-evalbar-status');
+  const depthControl = document.getElementById('cc-depth-control');
+  const engineLabel = document.getElementById('cc-engine-label');
+
+  function syncFastUI() {
+    if (fastToggle) fastToggle.checked = fastModeEnabled;
+    if (fastStatus) fastStatus.textContent = fastModeEnabled
+      ? 'On — quick, full-strength search'
+      : 'Off — fixed depth';
+    if (beastToggle) beastToggle.checked = beastModeEnabled;
+    if (beastStatus) beastStatus.textContent = beastModeEnabled
+      ? (S.mode === 'puzzle-rush'
+        ? 'On — SF19 NNUE, 2.5s/move'
+        : 'On — SF19 NNUE, 5s/move')
+      : 'Off — use Fast or depth';
+    // NOTE: the slider is NEVER disabled. In Fast/Beast mode it is only
+    // dimmed; dragging it switches those modes off (see slider handler), so
+    // it can never feel "stuck" — the previous disabled+pointer-events:none
+    // combo is exactly what made it immovable.
+    if (depthControl) depthControl.classList.toggle('cc-disabled', fastModeEnabled || beastModeEnabled);
+    if (depthDisplay) depthDisplay.textContent =
+      beastModeEnabled ? 'Beast' : fastModeEnabled ? 'Fast' : String(globalDepth);
+    if (engineLabel) engineLabel.textContent = beastModeEnabled
+      ? 'Stockfish 19 NNUE · Beast mode (max Elo)'
+      : fastModeEnabled
+        ? 'Stockfish · Fast mode (max Elo, time-limited)'
+        : 'Stockfish · max Elo · depth ' + globalDepth;
+  }
+
+  toggleBtn.addEventListener('click', async () => {
+    if (hackRunning) {
+      stopAnalysis();
+      updateUIState(false);
+    } else {
+      toggleBtn.disabled = true;
+      toggleBtn.innerHTML = '<span>Starting…</span>';
+      const result = await startAnalysis();
+      if (result.status) { hackRunning = true; updateUIState(true); }
+      else alert(result.error);
+      toggleBtn.disabled = false;
+    }
+  });
+
+  if (fastToggle) fastToggle.addEventListener('change', (e) => {
+    fastModeEnabled = e.target.checked;
+    if (fastModeEnabled) beastModeEnabled = false; // Fast and Beast are exclusive
+    saveSettings();
+    syncFastUI();
+    if (hackRunning && S.fenPart) requestAnalysis(); // re-analyse with new budget
+  });
+
+  if (beastToggle) beastToggle.addEventListener('change', async (e) => {
+    beastModeEnabled = e.target.checked;
+    if (beastModeEnabled) fastModeEnabled = false; // Beast supersedes Fast
+    saveSettings();
+    syncFastUI();
+    if (!hackRunning || !S.fenPart) return;
+    if (beastModeEnabled) {
+      // Swap to the strongest engine we have (bundled Stockfish 19 NNUE)
+      // before analysing — the previous worker may be the older classical one.
+      if (beastStatus) beastStatus.textContent = 'On — loading Stockfish 19 NNUE…';
+      const ok = await initEngine();
+      if (ok) requestAnalysis();
+      else if (beastStatus) beastStatus.textContent = 'Engine reload failed — press Stop, then Start';
+    } else {
+      requestAnalysis(); // keep current engine; just re-search at the new budget
+    }
+  });
+
+  slider.addEventListener('input', (e) => {
+    // Manually choosing a depth means "search to this depth" — that IS
+    // Balanced mode, so dragging the slider turns Fast/Beast mode off (and
+    // the toggles in syncFastUI reflect it). Elo stays at max either way.
+    if (fastModeEnabled) fastModeEnabled = false;
+    if (beastModeEnabled) beastModeEnabled = false;
+    globalDepth = parseInt(e.target.value, 10);
+    depthDisplay.textContent = globalDepth;
+    fill.style.width = (globalDepth / 40 * 100) + '%';
+    saveSettings();
+    syncFastUI();
+    if (hackRunning && S.fenPart) requestAnalysis(); // re-analyse at new depth
+  });
+
+  autoplayToggle.addEventListener('change', (e) => {
+    autoplayEnabled = e.target.checked;
+    saveSettings();
+    autoplayStatus.textContent = autoplayEnabled
+      ? (hackRunning ? 'On — watching for your turn' : 'On — will move for you once analysis starts')
+      : 'Off';
+    if (autoplayEnabled) maybeAutoplay();
+  });
+
+  if (badgesToggle) badgesToggle.addEventListener('change', (e) => {
+    moveBadgesEnabled = e.target.checked;
+    saveSettings();
+    if (badgesStatus) badgesStatus.textContent = moveBadgesEnabled
+      ? 'On — brilliant, best, blunder… on the piece'
+      : 'Off';
+    if (moveBadgesEnabled) renderMoveBadge();
+    else clearMoveBadge();
+  });
+
+  if (evalBarToggle) evalBarToggle.addEventListener('change', (e) => {
+    evalBarEnabled = e.target.checked;
+    saveSettings();
+    if (evalBarStatus) evalBarStatus.textContent = evalBarEnabled
+      ? 'On — evaluation beside the board'
+      : 'Off';
+    renderEvalRail();
+  });
+
+  syncFastUI();
+  updateBadges();
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initialize);
+else initialize();
