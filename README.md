@@ -16,9 +16,11 @@ It grew into games, puzzles and Puzzle Rush support, move-quality badges, an eva
 
 - Shows Stockfish's suggested move in a floating panel, with a short plain-English explanation of why (captures, checks, pins, forks, hanging pieces, castling, promotions, and so on).
 - Explains the move the opponent just played, and grades it from Best down to Blunder.
-- Puts a small badge on the square a piece just landed on: `!!` brilliant, `★` best, `✓` excellent/good, `?!` inaccuracy, `?` mistake, `??` blunder. You can turn badges off in the panel.
+- Grades the move that just landed using Chess.com's published **Expected Points** table (`Best`, `Excellent`, `Good`, `Inaccuracy`, `Mistake`, `Blunder`), plus their special classes — `Book` for known opening moves, `Great` for the only good move, and `Brilliant` for a sound piece sacrifice that isn't already winning. A small badge appears on the square the piece landed on (`!!` brilliant, `!` great, `★` best, `✓` excellent/good, `?!` inaccuracy, `?` mistake, `??` blunder, 📖 book). You can turn badges off in the panel.
+  The grade comes from the same engine search that chose the move (best-vs-played in one MultiPV search), not from two different searches, so it doesn't flip around between games. It's engine-based, not Chess.com's server analysis, so it's the same *model* rather than a guaranteed identical verdict on every move.
 - Draws a little eval bar next to the board. Also toggleable.
 - Can play the move itself with **Autoplay** — it drags (or clicks) the piece, handles castling and promotions, then checks that the board ended up exactly where Stockfish expected. If a move doesn't register, it tries another input method instead of pretending it worked.
+- **Rank push** (on by default): when a game finishes, it clicks **New Game** (or **New Bot** against the computer) so the next game in the same mode starts right away, and if Chess.com reloads the page for the new game, analysis resumes by itself instead of dropping back to "Start Analysis". Toggle it off in the panel if you'd rather click through the results screen yourself.
 
 When it's the opponent's turn the headline just says **“Waiting for opponent…”** and nothing is highlighted. Their move belongs in the “opponent just played” card once they've actually played it — the big suggestion slot is only for your moves. The predicted-reply card still shows your likely next move from the engine line.
 
@@ -28,6 +30,7 @@ The engine always runs at full strength (no Elo or skill cap). The modes mostly 
 
 - **Beast mode** — the bundled Stockfish 19 NNUE build, about 5 seconds per move in games (2.5s in Puzzle Rush). This is the one from the screenshot, and it's meant for long games against the strongest bot.
 - **Fast mode** — same idea, much quicker: roughly 0.7s per move in games. Good when you don't want to wait around.
+- **Human mode** — experimental. Instead of always playing the engine's favourite move, it samples from the engine's candidate moves the way a player at the Elo you pick (400–2400) tends to: mostly good moves, sometimes a human-looking mistake, worse the lower the rating. It also thinks for a variable amount of time before moving — quick on recaptures, longer in complicated positions, never instantly, much faster when its own clock is running low compared to the opponent's, and roughly matching the opponent's pace move-to-move so the clocks stay close like in a real game. The research behind it is in `research/human-mode-research.md`, and `npm run test:human` statistically checks that each Elo actually behaves like its band.
 - **Depth mode** — just search to the depth on the slider. Dragging the slider switches Fast/Beast off.
 
 Beast and Fast switch each other off. Settings (including badges and the eval bar) are remembered between sessions.
@@ -36,7 +39,7 @@ Beast and Fast switch each other off. Settings (including badges and the eval ba
 
 ### Easiest way: the release ZIP
 
-1. Go to the [Releases page](https://github.com/rahulcvwebsitehosting/chesscheat-pro/releases) and download **`ChessCheat-Pro-v4.3.0.zip`** from the latest release.
+1. Go to the [Releases page](https://github.com/rahulcvwebsitehosting/chesscheat-pro/releases) and download **`ChessCheat-Pro-v4.4.0.zip`** from the latest release.
 2. Unzip it somewhere you'll find it again (for example a new folder on your Desktop). On Windows: right-click the ZIP → **Extract All**. On macOS: double-click it.
 3. Open `chrome://extensions` in Chrome (or `edge://extensions` in Edge) and switch on **Developer mode** (top-right toggle).
 4. Click **Load unpacked** and select the extracted folder — the one that has `manifest.json` at the top level. (Don't pick the ZIP file itself; Chrome needs the unzipped folder.)

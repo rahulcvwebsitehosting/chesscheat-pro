@@ -6,8 +6,8 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, gradeMoveBadge};')();
-const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, gradeMoveBadge } = api;
+const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel};')();
+const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel } = api;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -227,31 +227,182 @@ b = parseBoard('4k3/8/3p4/4n3/8/3N4/8/4K3');
 check('equal knight trade is not a sacrifice',
   moveSacrificesMaterial(b, 'd3e5', ['d6e5']) === 0,
   moveSacrificesMaterial(b, 'd3e5', ['d6e5']));
+// Captures ELSEWHERE in the PV are not a sacrifice of the moved piece:
+// after 1.e4 e5 2.Nf3, black's ...d6 while White plays Nxe5 is just a pawn move.
+b = applyUci(applyUci(applyUci(start, 'e2e4'), 'e7e5'), 'g1f3');
+check('pawn move with PV capture elsewhere is not a sacrifice',
+  moveSacrificesMaterial(b, 'd7d6', ['f3e5']) === 0,
+  moveSacrificesMaterial(b, 'd7d6', ['f3e5']));
 
-// 27. Move-quality badges: grading from the eval before/after the move.
-let gb = gradeMoveBadge({ scoreBefore: { cp: 0.5 }, scoreAfter: { cp: 0.5 }, mover: 'w', sacrifice: 0 });
-check('stable eval => Best', gb && gb.kind === 'best' && gb.symbol === '★', JSON.stringify(gb));
-gb = gradeMoveBadge({ scoreBefore: { cp: 0.5 }, scoreAfter: { cp: -0.3 }, mover: 'w', sacrifice: 0, wasBest: true });
-check('engine top choice with eval jitter => still Best', gb && gb.kind === 'best', JSON.stringify(gb));
-gb = gradeMoveBadge({ scoreBefore: { cp: 0.5 }, scoreAfter: { cp: -2.5 }, mover: 'w', sacrifice: 0, wasBest: true });
-check('wasBest does not excuse a real 3-pawn drop', gb && gb.kind === 'mistake', JSON.stringify(gb));
-gb = gradeMoveBadge({ scoreBefore: { cp: 0.2 }, scoreAfter: { cp: 0.4 }, mover: 'w', sacrifice: 9 });
-check('sound queen sacrifice => Brilliant (!!)', gb && gb.kind === 'brilliant' && gb.symbol === '!!', JSON.stringify(gb));
-gb = gradeMoveBadge({ scoreBefore: { cp: 8 }, scoreAfter: { cp: 8 }, mover: 'w', sacrifice: 9 });
-check('sacrifice while already +8 is only Best', gb && gb.kind === 'best', JSON.stringify(gb));
-gb = gradeMoveBadge({ scoreBefore: { cp: 0.2 }, scoreAfter: { cp: -1.5 }, mover: 'w', sacrifice: 0 });
-check('1.7 pawn drop => Inaccuracy', gb && gb.kind === 'inaccuracy' && gb.symbol === '?!', JSON.stringify(gb));
-gb = gradeMoveBadge({ scoreBefore: { cp: 0.2 }, scoreAfter: { cp: -2.8 }, mover: 'w', sacrifice: 0 });
-check('3 pawn drop => Mistake', gb && gb.kind === 'mistake' && gb.symbol === '?', JSON.stringify(gb));
-gb = gradeMoveBadge({ scoreBefore: { cp: 0.2 }, scoreAfter: { cp: -6 }, mover: 'w', sacrifice: 0 });
-check('6 pawn drop => Blunder', gb && gb.kind === 'blunder' && gb.symbol === '??', JSON.stringify(gb));
+// 27. Move classification: Chess.com's published Expected Points table.
+let cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, playedScoreWhite: { cp: 0.5 }, playedIsBest: true, sacrifice: 0 });
+check('engine top move => Best (★)', cm && cm.kind === 'best' && cm.symbol === '★', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, playedScoreWhite: { cp: 0.5 }, playedIsBest: false, sacrifice: 0 });
+check('equal-eval non-top move => Excellent (not Best)', cm && cm.kind === 'excellent', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, playedScoreWhite: { cp: 0.3 }, playedIsBest: false, sacrifice: 0 });
+check('~0.018 EP loss => Excellent', cm && cm.kind === 'excellent', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, playedScoreWhite: { cp: 0 }, playedIsBest: false, sacrifice: 0 });
+check('~0.046 EP loss => Good', cm && cm.kind === 'good', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, playedScoreWhite: { cp: -0.5 }, playedIsBest: false, sacrifice: 0 });
+check('~0.09 EP loss => Inaccuracy', cm && cm.kind === 'inaccuracy', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, playedScoreWhite: { cp: -1.5 }, playedIsBest: false, sacrifice: 0 });
+check('~0.18 EP loss => Mistake', cm && cm.kind === 'mistake', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, playedScoreWhite: { cp: -3 }, playedIsBest: false, sacrifice: 0 });
+check('~0.28 EP loss => Blunder', cm && cm.kind === 'blunder', JSON.stringify(cm));
+// The same cp loss counts for less in an already-decided position (EP model).
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 6 }, playedScoreWhite: { cp: 4.3 }, playedIsBest: false, sacrifice: 0 });
+check('1.7 pawn drop while +6 ahead => only Inaccuracy', cm && cm.kind === 'inaccuracy', JSON.stringify(cm));
 // Scores are White-POV: Black gaining a pawn (1.0 -> 0.0) lost nothing.
-gb = gradeMoveBadge({ scoreBefore: { cp: 1.0 }, scoreAfter: { cp: 0.0 }, mover: 'b', sacrifice: 0 });
-check('Black move graded from Black POV', gb && gb.kind === 'best', JSON.stringify(gb));
-gb = gradeMoveBadge({ scoreBefore: null, scoreAfter: { cp: 0 }, mover: 'w', sacrifice: 0 });
-check('missing pre-move eval => no badge', gb === null);
-gb = gradeMoveBadge({ scoreBefore: { mate: 2 }, scoreAfter: { mate: 1 }, mover: 'w', sacrifice: 0 });
-check('keeping the mate => Best', gb && gb.kind === 'best', JSON.stringify(gb));
+cm = classifyMove({ mover: 'b', bestScoreWhite: { cp: 1.0 }, playedScoreWhite: { cp: 0.0 }, playedIsBest: true, sacrifice: 0 });
+check('Black move graded from Black POV', cm && cm.kind === 'best', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: null, playedScoreWhite: { cp: 0 }, playedIsBest: false, sacrifice: 0 });
+check('missing eval => no badge', cm === null);
+// Expected Points model (Chess.com-aligned): same cp loss counts less when
+// the position is already decided.
+check('expectedPoints: equal = 50%, +1 pawn ≈ 59%',
+  Math.abs(expectedPoints({ cp: 0 }, 'w') - 0.5) < 0.002 &&
+  Math.abs(expectedPoints({ cp: 1 }, 'w') - 0.591) < 0.002 &&
+  Math.abs(expectedPoints({ cp: 1 }, 'b') - 0.409) < 0.002);
+
+// Brilliant: best/nearly best + a real piece sacrifice, not already winning.
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.2 }, playedScoreWhite: { cp: 0.3 }, playedIsBest: true, sacrifice: 3, rating: 1200 });
+check('sound piece sacrifice => Brilliant (!!)', cm && cm.kind === 'brilliant' && cm.symbol === '!!', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 8 }, playedScoreWhite: { cp: 8 }, playedIsBest: true, sacrifice: 9, rating: 1200 });
+check('sacrifice while already completely winning => Best', cm && cm.kind === 'best', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.2 }, playedScoreWhite: { cp: -1.6 }, playedIsBest: true, sacrifice: 3, rating: 1200 });
+check('sacrifice leaving a bad position => not Brilliant', cm && cm.kind !== 'brilliant', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.2 }, playedScoreWhite: { cp: 0.1 }, playedIsBest: true, sacrifice: 0, enPrise: true, rating: 1200 });
+check('en-prise sacrifice with flat eval => Brilliant', cm && cm.kind === 'brilliant', JSON.stringify(cm));
+
+// Great: the only good move (every alternative gives up real EP).
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, secondScoreWhite: { cp: -1.2 }, playedScoreWhite: { cp: 0.5 }, playedIsBest: true, sacrifice: 0, rating: 1200 });
+check('only good move => Great (!)', cm && cm.kind === 'great' && cm.symbol === '!', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, secondScoreWhite: { cp: -0.8 }, playedScoreWhite: { cp: 0.5 }, playedIsBest: true, sacrifice: 0, rating: 1200 });
+check('moderately better move => Best, not Great', cm && cm.kind === 'best', JSON.stringify(cm));
+cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, secondScoreWhite: { cp: 0.4 }, playedScoreWhite: { cp: 0.5 }, playedIsBest: true, sacrifice: 0, rating: 1200 });
+check('several near-equal moves => Best, not Great', cm && cm.kind === 'best', JSON.stringify(cm));
+
+// Book: only when the game was observed from move 1.
+check('opening book recognises 1.e4 e5', isBookMove(['e2e4', 'e7e5']));
+check('opening book rejects a non-book continuation', !isBookMove(['e2e4', 'e7e5', 'g1f3', 'c7c5']));
+check('empty history is never Book', !isBookMove([]));
+cm = classifyMove({ book: true, mover: 'w' });
+check('book move => Book', cm && cm.kind === 'book' && cm.label === 'Book', JSON.stringify(cm));
+
+// Every book line must be legal from the start position.
+let bookLegal = true, bookBad = '';
+for (const line of OPENING_BOOK_LINES) {
+  let bd = parseBoard(START);
+  for (const uci of line.split(' ')) {
+    const before = boardToFenPart(bd);
+    bd = applyUci(bd, uci);
+    if (boardToFenPart(bd) === before) { bookLegal = false; bookBad = line + ' @ ' + uci; break; }
+  }
+  if (!bookLegal) break;
+}
+check('every opening-book line is legal from the start', bookLegal, bookBad);
+// Human think time + Elo expectancy.
+check('humanExpectedScore: equal 0.5, -400 ≈ 0.091, +400 ≈ 0.909',
+  Math.abs(humanExpectedScore(1200, 1200) - 0.5) < 0.002 &&
+  Math.abs(humanExpectedScore(1200, 1600) - 0.0909) < 0.002 &&
+  Math.abs(humanExpectedScore(1600, 1200) - 0.9091) < 0.002);
+const halfRng = () => 0.5;
+const zeroRng = () => 0;
+check('humanThinkDelay: never instant (floor 160ms even for rush recapture)',
+  humanThinkDelayMs({ elo: 600, mode: 'puzzle-rush', complexity: 0, isRecapture: true, rng: zeroRng }) >= 160);
+check('humanThinkDelay: rises with complexity',
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 1, rng: halfRng }) >
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0, rng: halfRng }));
+check('humanThinkDelay: recapture faster than quiet move',
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, isRecapture: true, rng: halfRng }) <
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, rng: halfRng }));
+check('humanThinkDelay: Puzzle Rush faster than game',
+  humanThinkDelayMs({ elo: 1400, mode: 'puzzle-rush', complexity: 0.5, rng: halfRng }) <
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, rng: halfRng }));
+check('humanThinkDelay: much less time than opponent => much faster',
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, myTimeMs: 10000, oppTimeMs: 300000, rng: halfRng }) <
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, rng: halfRng }));
+check('humanThinkDelay: ahead on the clock => slower (can afford to think)',
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, myTimeMs: 600000, oppTimeMs: 60000, rng: halfRng }) >=
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, rng: halfRng }));
+check('humanThinkDelay: scramble floor is 80ms, still never instant',
+  humanThinkDelayMs({ elo: 1400, mode: 'puzzle-rush', complexity: 0, isRecapture: true, myTimeMs: 8000, oppTimeMs: 600000, rng: zeroRng }) >= 80);
+check('humanThinkDelay: slow opponent pace => slower thinking',
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, oppPaceMs: 4000, rng: halfRng }) >
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, oppPaceMs: 600, rng: halfRng }));
+check('humanThinkDelay: banked clock time gets spent (ahead => slower)',
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, oppPaceMs: 4000, myTimeMs: 600000, oppTimeMs: 300000, rng: halfRng }) >
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, oppPaceMs: 4000, rng: halfRng }));
+check('humanThinkDelay: behind on clock + slow pace still hurries',
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, oppPaceMs: 4000, myTimeMs: 60000, oppTimeMs: 300000, rng: halfRng }) <
+  humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, oppPaceMs: 4000, rng: halfRng }));
+
+// --- Rank push: new-game label priority (same mode first) ---
+check('rankPush: New Game beats Rematch',
+  pickNewGameLabel(['Rematch', 'New Game']) === 1);
+check('rankPush: New Bot beats Rematch (bot games)',
+  pickNewGameLabel(['New Bot', 'Rematch']) === 0);
+check('rankPush: New Game beats New Bot',
+  pickNewGameLabel(['New Bot', 'New Game']) === 1);
+check('rankPush: Play Again beats Rematch',
+  pickNewGameLabel(['Rematch', 'Play Again']) === 1);
+check('rankPush: no suitable label => -1',
+  pickNewGameLabel(['Sign Up', 'Log In', 'Close']) === -1 && pickNewGameLabel([]) === -1);
+check('rankPush: suffixed label matches by prefix',
+  pickNewGameLabel(['Close', 'New Game (10+5)']) === 1);
+check('rankPush: bare Next is not trusted by prefix',
+  pickNewGameLabel(['Next Move']) === -1);
+
+// --- Human mode: band params, legal generator, pick model ---
+const hp600 = humanBandParams(600), hp1000 = humanBandParams(1000), hp2200 = humanBandParams(2200);
+check('human params: temperature falls as Elo rises',
+  hp600.temperatureCp > hp1000.temperatureCp && hp1000.temperatureCp > hp2200.temperatureCp,
+  JSON.stringify([hp600.temperatureCp, hp1000.temperatureCp, hp2200.temperatureCp]));
+check('human params: collapse probability falls as Elo rises',
+  hp600.collapseProb > hp1000.collapseProb && hp1000.collapseProb > hp2200.collapseProb);
+check('human params: Elo clamped to 300..2600',
+  humanBandParams(50).elo === 300 && humanBandParams(9999).elo === 2600);
+check('legalMoves: start position has 20 white moves', legalMoves(start, 'w').length === 20,
+  legalMoves(start, 'w').join(','));
+check('legalMoves: promotion position has 9 moves (4 promo + 5 king)',
+  legalMoves(parseBoard('4k3/P7/8/8/8/8/8/4K3'), 'w').length === 9,
+  legalMoves(parseBoard('4k3/P7/8/8/8/8/8/4K3'), 'w').join(','));
+check('legalMoves: pinned knight cannot move (only 4 king moves)',
+  legalMoves(parseBoard('4r3/8/8/8/8/8/4N3/4K3'), 'w').length === 4,
+  legalMoves(parseBoard('4r3/8/8/8/8/8/4N3/4K3'), 'w').join(','));
+check('human go command: depth 24, 1s budget (700ms rush)',
+  buildGoCommand({ human: true, mode: 'game' }) === 'go depth 24 movetime 1000' &&
+  buildGoCommand({ human: true, mode: 'puzzle-rush' }) === 'go depth 24 movetime 700');
+check('beast still wins over human when both set',
+  buildGoCommand({ human: true, beast: true, mode: 'game' }).startsWith('go depth 60'));
+
+const seqRng = (vals) => { let i = 0; return () => vals[Math.min(i++, vals.length - 1)]; };
+const candSet = [
+  { uci: 'e2e4', scoreWhite: { cp: 0.2 } },
+  { uci: 'd2d4', scoreWhite: { cp: -0.3 } },
+  { uci: 'g1f3', scoreWhite: { cp: -1.8 } },
+  { uci: 'b1c3', scoreWhite: { cp: -5.8 } },
+];
+let pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 1800, rng: seqRng([0.99, 0.0]), collapseProb: 0 });
+check('humanPick: roll near 0 picks the engine best move', pick && pick.uci === 'e2e4' && pick.lossCp === 0, JSON.stringify(pick));
+pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 600, rng: seqRng([0.99, 0.999]), collapseProb: 0 });
+check('humanPick: roll near 1 picks the worst candidate', pick && pick.uci === 'b1c3' && pick.lossCp === 600, JSON.stringify(pick));
+pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 600, rng: seqRng([0.0, 0.5]), collapseProb: 1 });
+check('humanPick: collapse picks a legal move outside the candidates',
+  pick && pick.collapsed === true && !candSet.some(c => c.uci === pick.uci) && legalMoves(start, 'w').includes(pick.uci),
+  JSON.stringify(pick));
+check('humanPick: no candidates => null',
+  humanPickMove({ boardBefore: start, side: 'w', candidates: [], elo: 1200 }) === null);
+// Capture prior: equal scores, capture wins the roll at low Elo but not at high Elo.
+const capBoard = parseBoard('4k3/8/8/3p4/4P3/8/8/4K3');
+const capCands = [
+  { uci: 'e4d5', scoreWhite: { cp: 0.1 } }, // capture
+  { uci: 'e1d1', scoreWhite: { cp: 0.1 } }, // quiet, equal eval
+];
+const pickLow = humanPickMove({ boardBefore: capBoard, side: 'w', candidates: capCands, elo: 600, rng: seqRng([0.99, 0.55]), collapseProb: 0 });
+const pickHigh = humanPickMove({ boardBefore: capBoard, side: 'w', candidates: capCands, elo: 2400, rng: seqRng([0.99, 0.55]), collapseProb: 0 });
+check('humanPick: low Elo favours the capture, high Elo follows eval order',
+  pickLow.uci === 'e4d5' && pickHigh.uci === 'e1d1', JSON.stringify([pickLow, pickHigh]));
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL TESTS PASSED');
 process.exit(failures ? 1 : 0);

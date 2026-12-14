@@ -1,0 +1,237 @@
+// Human Mode acceptance harness (the testing phase for Human Mode).
+//
+// Simulates the pure move-choice model (humanPickMove) over a fixed engine
+// candidate set and checks that, per Elo band, the resulting move quality
+// matches the research targets in research/human-mode-research.md §7.3:
+//   - mean centipawn loss falls as Elo rises
+//   - top-engine-move rate rises as Elo rises
+//   - blunder tail (>=300cp loss or a "collapse" pick) shrinks toward ~0
+//     but stays realistically present at low Elo (humans at 600 average
+//     ~1.66 decisive blunders/game; at 1500+ still ~0.9/game)
+//
+// Run: npm run test:human
+const fs = require('fs');
+const path = require('path');
+
+const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
+const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
+if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
+const api = new Function(m[1] + '\nreturn {parseBoard, humanPickMove, humanBandParams, humanThinkDelayMs, humanExpectedScore};')();
+const { parseBoard, humanPickMove, humanBandParams, humanThinkDelayMs, humanExpectedScore } = api;
+
+// Deterministic PRNG (mulberry32) so the acceptance numbers are reproducible.
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const start = parseBoard('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR');
+// Fixed candidate set with known losses (cp) relative to the engine best:
+// 0 / 15 / 40 / 90 / 200 / 450 — a typical spread for a middlegame MultiPV list.
+const LOSSES = [0, 15, 40, 90, 200, 450];
+const UCIS = ['e2e4', 'd2d4', 'c2c4', 'g1f3', 'b1c3', 'a2a3'];
+const BEST_CP = 0.2;
+const candidates = UCIS.map((uci, i) => ({ uci, scoreWhite: { cp: BEST_CP - LOSSES[i] / 100 } }));
+
+const BANDS = [600, 1000, 1400, 1800, 2200];
+const N = 6000;
+
+// Acceptance ranges (generous around the §7.3 targets for this fixed
+// candidate set; the strict checks are monotonicity + tail behaviour).
+const EXPECT = {
+  600: { meanLoss: [40, 140], topRate: [0.12, 0.45], tailMin: 0.03 },
+  1000: { meanLoss: [25, 100] },
+  1400: { meanLoss: [15, 75] },
+  1800: { meanLoss: [8, 50] },
+  2200: { meanLoss: [3, 32], topRate: [0.40, 0.80], tailMax: 0.01 },
+};
+
+let failures = 0;
+function check(name, cond, extra) {
+  console.log((cond ? 'PASS' : 'FAIL') + '  ' + name + (cond ? '' : '  -> ' + (extra || '')));
+  if (!cond) failures++;
+}
+
+console.log('Human Mode acceptance harness — ' + N + ' simulated decisions per band');
+console.log('elo    meanCPL   topRate  tail>=300cp  collapseRate');
+const results = {};
+for (const elo of BANDS) {
+  const rng = mulberry32(elo * 7919);
+  let lossSum = 0, top = 0, tail = 0, collapses = 0;
+  for (let i = 0; i < N; i++) {
+    const pick = humanPickMove({
+      boardBefore: start, side: 'w', candidates, elo, rng, complexity: 0.5,
+    });
+    if (!pick) continue;
+    const loss = pick.collapsed ? 400 : (pick.lossCp || 0);
+    lossSum += loss;
+    if (!pick.collapsed && loss === 0) top++;
+    if (pick.collapsed) collapses++;
+    if (pick.collapsed || loss >= 300) tail++;
+  }
+  const r = {
+    meanLoss: lossSum / N,
+    topRate: top / N,
+    tailRate: tail / N,
+    collapseRate: collapses / N,
+    params: humanBandParams(elo),
+  };
+  results[elo] = r;
+  console.log(
+    String(elo).padEnd(4) + '  ' +
+    r.meanLoss.toFixed(1).padStart(8) + '  ' +
+    r.topRate.toFixed(3).padStart(8) + '  ' +
+    r.tailRate.toFixed(4).padStart(10) + '  ' +
+    r.collapseRate.toFixed(4).padStart(11));
+}
+
+for (let i = 1; i < BANDS.length; i++) {
+  const a = results[BANDS[i - 1]], b = results[BANDS[i]];
+  check('mean CPL decreases ' + BANDS[i - 1] + ' -> ' + BANDS[i], b.meanLoss < a.meanLoss,
+    a.meanLoss.toFixed(1) + ' vs ' + b.meanLoss.toFixed(1));
+  check('top-move rate rises ' + BANDS[i - 1] + ' -> ' + BANDS[i], b.topRate > a.topRate,
+    a.topRate.toFixed(3) + ' vs ' + b.topRate.toFixed(3));
+}
+for (const elo of BANDS) {
+  const r = results[elo], ex = EXPECT[elo];
+  check('elo ' + elo + ' mean CPL in [' + ex.meanLoss[0] + ',' + ex.meanLoss[1] + ']',
+    r.meanLoss >= ex.meanLoss[0] && r.meanLoss <= ex.meanLoss[1], r.meanLoss.toFixed(1));
+  if (ex.topRate) check('elo ' + elo + ' top-rate in [' + ex.topRate[0] + ',' + ex.topRate[1] + ']',
+    r.topRate >= ex.topRate[0] && r.topRate <= ex.topRate[1], r.topRate.toFixed(3));
+}
+check('elo 600 tail rate >= ' + EXPECT[600].tailMin + ' (beginners collapse ~1.6x/game)',
+  results[600].tailRate >= EXPECT[600].tailMin, results[600].tailRate.toFixed(4));
+check('elo 2200 tail rate <= ' + EXPECT[2200].tailMax + ' (strong players rarely collapse)',
+  results[2200].tailRate <= EXPECT[2200].tailMax, results[2200].tailRate.toFixed(4));
+check('elo 2200 top-rate clearly above elo 600',
+  results[2200].topRate > results[600].topRate + 0.15,
+  results[600].topRate.toFixed(3) + ' vs ' + results[2200].topRate.toFixed(3));
+
+// --- Think-time behaviour: variable, never instant, longer when complex ---
+console.log('\nThink-time distribution (game mode, sampled complexity/move types):');
+const thinkStats = {};
+for (const elo of BANDS) {
+  const rng = mulberry32(elo * 104729);
+  const delays = [];
+  for (let i = 0; i < 4000; i++) {
+    const r = rng();
+    delays.push(humanThinkDelayMs({
+      elo, mode: 'game', complexity: rng(),
+      isCapture: r < 0.25, isCheck: r >= 0.25 && r < 0.35, isRecapture: r >= 0.35 && r < 0.45,
+      rng,
+    }));
+  }
+  delays.sort((a, b) => a - b);
+  const mean = delays.reduce((s, d) => s + d, 0) / delays.length;
+  const sd = Math.sqrt(delays.reduce((s, d) => s + (d - mean) * (d - mean), 0) / delays.length);
+  thinkStats[elo] = { mean, sd, min: delays[0], median: delays[delays.length >> 1], p95: delays[Math.floor(delays.length * 0.95)] };
+  const t = thinkStats[elo];
+  console.log(elo + ': mean ' + Math.round(t.mean) + 'ms  sd ' + Math.round(t.sd) +
+    '  min ' + t.min + 'ms  median ' + t.median + 'ms  p95 ' + t.p95 + 'ms');
+}
+for (const elo of BANDS) {
+  const t = thinkStats[elo];
+  check('think elo ' + elo + ': never instant (min >= 160ms)', t.min >= 160, t.min + 'ms');
+  check('think elo ' + elo + ': real variance (sd > 150ms)', t.sd > 150, Math.round(t.sd) + 'ms');
+  check('think elo ' + elo + ': occasional long thinks (p95 > 1.5x median)', t.p95 > t.median * 1.5,
+    t.p95 + ' vs ' + t.median);
+}
+check('think: mean rises with Elo (600 < 2200)', thinkStats[2200].mean > thinkStats[600].mean,
+  Math.round(thinkStats[600].mean) + ' vs ' + Math.round(thinkStats[2200].mean));
+
+// Clock-aware think times: paired samples (same seed per scenario) at 1400 Elo.
+function sampleDelayMean(myMs, oppMs, oppPaceMs) {
+  const rng = mulberry32(555);
+  let sum = 0, min = Infinity;
+  const n = 4000;
+  for (let i = 0; i < n; i++) {
+    const d = humanThinkDelayMs({
+      elo: 1400, mode: 'game', complexity: rng(), isCapture: rng() < 0.25,
+      myTimeMs: myMs, oppTimeMs: oppMs, oppPaceMs, rng,
+    });
+    sum += d; if (d < min) min = d;
+  }
+  return { mean: sum / n, min };
+}
+const delayAhead = sampleDelayMean(600000, 60000);
+const delayEqual = sampleDelayMean(300000, 300000);
+const delayBehind = sampleDelayMean(60000, 300000);
+const delayScramble = sampleDelayMean(12000, 300000);
+console.log('Clock scenarios @1400 (mean think): ahead ' + Math.round(delayAhead.mean) +
+  'ms | equal ' + Math.round(delayEqual.mean) + 'ms | behind ' + Math.round(delayBehind.mean) +
+  'ms | scramble ' + Math.round(delayScramble.mean) + 'ms (min ' + delayScramble.min + 'ms)');
+check('clock: behind on time thinks much faster than equal clocks', delayBehind.mean < delayEqual.mean * 0.75,
+  Math.round(delayBehind.mean) + ' vs ' + Math.round(delayEqual.mean));
+check('clock: scramble (<15s) is fastest of all', delayScramble.mean < delayBehind.mean,
+  Math.round(delayScramble.mean) + ' vs ' + Math.round(delayBehind.mean));
+check('clock: ahead on time thinks longer than equal clocks', delayAhead.mean > delayEqual.mean,
+  Math.round(delayAhead.mean) + ' vs ' + Math.round(delayEqual.mean));
+check('clock: scramble minimum still >= 80ms (hurried, not instant)', delayScramble.min >= 80, delayScramble.min + 'ms');
+
+// Pace matching: our think time should track the opponent's average pace.
+const paceFast = sampleDelayMean(300000, 300000, 700);
+const paceSlow = sampleDelayMean(300000, 300000, 4000);
+const paceAhead = sampleDelayMean(600000, 300000, 2000);
+const paceEven = sampleDelayMean(300000, 300000, 2000);
+console.log('Pace scenarios @1400 (mean think): opp~0.7s ' + Math.round(paceFast.mean) +
+  'ms | opp~4s ' + Math.round(paceSlow.mean) + 'ms | banked time (600s vs 300s, pace 2s) ' +
+  Math.round(paceAhead.mean) + 'ms vs even ' + Math.round(paceEven.mean) + 'ms');
+check('pace: slow opponent => we think much longer', paceSlow.mean > paceFast.mean * 1.4,
+  Math.round(paceFast.mean) + ' vs ' + Math.round(paceSlow.mean));
+check('pace: banked clock time gets spent (ahead thinks longer)', paceAhead.mean > paceEven.mean,
+  Math.round(paceAhead.mean) + ' vs ' + Math.round(paceEven.mean));
+
+// --- Match outcomes: results must vary and follow Elo expectancy ---
+// Simplified simulation (labelled as such): each ply, the side to move loses
+// centipawns sampled from its band's pick distribution; the eval walks from 0
+// and the final sign (with a ±60cp draw band) decides the game. This checks
+// the *shape* of Human Mode results: not the same every game, ~50% vs equals,
+// and tracking the Elo expected-score curve against stronger/weaker foes.
+function simulateMatch(eloUs, eloOpp, games, seed) {
+  const rng = mulberry32(seed);
+  let wins = 0, draws = 0, losses = 0;
+  for (let g = 0; g < games; g++) {
+    let evalCp = 0; // from OUR perspective
+    for (let ply = 0; ply < 64; ply++) {
+      const ours = ply % 2 === 0;
+      const pick = humanPickMove({
+        boardBefore: start, side: 'w', candidates,
+        elo: ours ? eloUs : eloOpp, rng, complexity: rng(),
+      });
+      const loss = pick && pick.collapsed ? 400 : ((pick && pick.lossCp) || 0);
+      evalCp += ours ? -loss : loss;
+      evalCp += (rng() + rng() - 1) * 24;
+      evalCp = Math.max(-1200, Math.min(1200, evalCp));
+    }
+    if (evalCp > 60) wins++; else if (evalCp < -60) losses++; else draws++;
+  }
+  return { wins, draws, losses, score: (wins + draws * 0.5) / games };
+}
+console.log('\nSimulated matches (stylised eval-walk model, 400 games each):');
+const equalMatch = simulateMatch(1200, 1200, 400, 424242);
+const weakerMatch = simulateMatch(1200, 1600, 400, 777);
+const strongerMatch = simulateMatch(1600, 1200, 400, 888);
+for (const [label, eUs, eOpp, mm] of [['1200 vs 1200', 1200, 1200, equalMatch], ['1200 vs 1600', 1200, 1600, weakerMatch], ['1600 vs 1200', 1600, 1200, strongerMatch]]) {
+  console.log(label + ': W ' + mm.wins + ' D ' + mm.draws + ' L ' + mm.losses +
+    '  score ' + mm.score.toFixed(3) + '  (Elo expectancy ' +
+    humanExpectedScore(eUs, eOpp).toFixed(3) + ')');
+}
+check('equal match: results vary (wins and losses both occur)',
+  equalMatch.wins > 40 && equalMatch.losses > 40, JSON.stringify(equalMatch));
+check('equal match: score near 0.5', equalMatch.score > 0.42 && equalMatch.score < 0.58, equalMatch.score.toFixed(3));
+check('vs +400 Elo: score tracks expectancy (~0.09)',
+  weakerMatch.score > 0.02 && weakerMatch.score < 0.22, weakerMatch.score.toFixed(3));
+check('vs +400 Elo: clearly worse than equal match', weakerMatch.score < equalMatch.score - 0.2,
+  weakerMatch.score.toFixed(3) + ' vs ' + equalMatch.score.toFixed(3));
+check('vs -400 Elo: score tracks expectancy (~0.91)',
+  strongerMatch.score > 0.78 && strongerMatch.score < 0.99, strongerMatch.score.toFixed(3));
+check('vs -400 Elo: clearly better than equal match', strongerMatch.score > equalMatch.score + 0.2,
+  strongerMatch.score.toFixed(3) + ' vs ' + equalMatch.score.toFixed(3));
+
+console.log(failures ? `\n${failures} FAILURE(S)` : '\nHUMAN MODE ACCEPTANCE PASSED');
+process.exit(failures ? 1 : 0);

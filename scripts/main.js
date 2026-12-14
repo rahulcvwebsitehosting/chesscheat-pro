@@ -19,6 +19,9 @@ var getPlays = null;
 var autoplayEnabled = false;
 var fastModeEnabled = true; // time-limited full-strength search (see buildGoCommand)
 var beastModeEnabled = false; // Chess.com 3200-beater: SF19 NNUE + deep search
+var humanModeEnabled = false; // play like a human at humanElo (sampled from engine candidates)
+var humanElo = 1200;          // target rating for Human mode (400–2400)
+var rankPushEnabled = true;   // auto-start the next game (same mode) after game over
 var moveBadgesEnabled = true; // on-board move-quality symbols (brilliant/best/blunder…)
 var evalBarEnabled = true; // built-in eval rail beside the board
 
@@ -29,15 +32,20 @@ try {
   autoplayEnabled = !!saved.autoplay;
   if (saved.fast != null) fastModeEnabled = !!saved.fast;
   beastModeEnabled = !!saved.beast;
+  humanModeEnabled = !!saved.human;
+  if (saved.humanElo) humanElo = Math.max(400, Math.min(2400, Math.round(saved.humanElo / 100) * 100 || 1200));
+  if (saved.rankPush != null) rankPushEnabled = !!saved.rankPush;
   if (saved.badges != null) moveBadgesEnabled = !!saved.badges;
   if (saved.evalBar != null) evalBarEnabled = !!saved.evalBar;
   if (beastModeEnabled) fastModeEnabled = false; // Beast supersedes Fast
+  if (humanModeEnabled) { fastModeEnabled = false; beastModeEnabled = false; } // Human supersedes both
 } catch (e) {}
 function saveSettings() {
   try {
     localStorage.setItem('cc-settings', JSON.stringify({
       depth: globalDepth, autoplay: autoplayEnabled, fast: fastModeEnabled,
-      beast: beastModeEnabled, badges: moveBadgesEnabled, evalBar: evalBarEnabled,
+      beast: beastModeEnabled, human: humanModeEnabled, humanElo, rankPush: rankPushEnabled,
+      badges: moveBadgesEnabled, evalBar: evalBarEnabled,
     }));
   } catch (e) {}
 }
@@ -78,8 +86,16 @@ const S = {
   moveBadge: null,        // {fenPart, sq, kind, symbol, label} last graded move
   moveBadgeSig: '',       // last rendered badge geometry
   moveBadgeKey: '',       // identity of the badge currently in the DOM
-  lastPlayed: null,       // {uci, mover, boardBefore, beforeScore, resultFen, graded}
+  lastPlayed: null,       // {uci, mover, boardBefore, candidates, book, resultFen, graded}
+  uciHistory: [],         // moves observed from the start position (opening book)
+  historyFromStart: false,// true only when uciHistory began at the start position
   liveDepth: 0,           // depth of the engine's latest info line (footer readout)
+  liveLines: {},          // MultiPV candidates of the running search: idx -> {pv, scoreWhite, depth}
+  rankPushPendingAt: 0,   // when a detected game-over button may be clicked
+  oppPaceMs: null,        // EMA of opponent think times (Human Mode pace matching)
+  oppTurnStartedAt: 0,    // when the opponent's current turn began (pace measurement)
+  rankPushKey: '',        // identity of the game-over modal last acted on (click once per game)
+  rankPushClickedAt: 0,   // last Rank Push click time (cooldown between retries)
   evalScore: null,        // latest {cp}|{mate} in White's POV (board eval rail)
   stallCount: 0,          // consecutive engine stalls for this position (watchdog)
 };
@@ -93,6 +109,7 @@ const S = {
 const PIECE_VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
 const PIECE_NAME = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
 const FILES = 'abcdefgh';
+const START_FEN_PART = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
 
 function parseBoard(fenPart) {
   const board = [];
@@ -452,8 +469,240 @@ function beastMovetimeMs(mode) {
 // Balanced: fixed depth as before. Beast wins if both flags somehow set.
 function buildGoCommand(opts) {
   if (opts && opts.beast) return 'go depth 60 movetime ' + beastMovetimeMs(opts.mode);
+  if (opts && opts.human) return 'go depth 24 movetime ' + (opts.mode === 'puzzle-rush' ? 700 : 1000);
   if (opts && opts.fast) return 'go depth 30 movetime ' + fastMovetimeMs(opts.mode);
   return 'go depth ' + ((opts && opts.depth) || 11);
+}
+
+// --- Human mode move choice (pure, unit-tested) ------------------------------
+// Research (research/human-mode-research.md): attenuated Stockfish does NOT
+// play like a human at any Skill Level — it matches human moves only ~35-40%
+// and its errors are context-free. A human at a given Elo instead usually
+// plays a good move, sometimes a near-equal alternative, and occasionally
+// collapses (hangs a piece, walks into a tactic) with a probability that
+// falls as rating rises and never reaches zero. So Human Mode searches at
+// full strength with MultiPV and then SAMPLES from the candidate lines:
+// weights fall off with centipawn loss (temperature by band), captures and
+// checks get a human prior bonus (stronger at low Elo — beginners look for
+// moves that visibly "do something"), and a small per-move collapse chance
+// (scaled by position complexity and time pressure) picks an otherwise
+// unconsidered legal move, mimicking the decisive blunders even strong
+// humans make roughly once a game.
+function humanBandParams(elo) {
+  const e = Math.max(300, Math.min(2600, Math.round(elo) || 1200));
+  // [elo, temperatureCp, collapseProb, captureBonus, checkBonus] — anchors
+  // interpolated linearly; calibrated to the research targets in
+  // research/human-mode-research.md §7.3 (accuracy/CPL/blunder-rate bands).
+  const anchors = [
+    [600, 170, 0.030, 0.9, 0.7],
+    [1000, 120, 0.018, 0.6, 0.5],
+    [1400, 85, 0.010, 0.4, 0.35],
+    [1800, 55, 0.005, 0.25, 0.25],
+    [2200, 35, 0.002, 0.12, 0.15],
+    [2600, 25, 0.001, 0.08, 0.10],
+  ];
+  let lo = anchors[0], hi = anchors[0];
+  if (e >= anchors[anchors.length - 1][0]) { lo = hi = anchors[anchors.length - 1]; }
+  else {
+    for (let i = 0; i < anchors.length - 1; i++) {
+      if (e >= anchors[i][0] && e <= anchors[i + 1][0]) { lo = anchors[i]; hi = anchors[i + 1]; break; }
+    }
+  }
+  const t = hi[0] === lo[0] ? 0 : (e - lo[0]) / (hi[0] - lo[0]);
+  const lerp = (a, b) => a + (b - a) * t;
+  return {
+    elo: e,
+    temperatureCp: lerp(lo[1], hi[1]),
+    collapseProb: lerp(lo[2], hi[2]),
+    captureBonus: lerp(lo[3], hi[3]),
+    checkBonus: lerp(lo[4], hi[4]),
+  };
+}
+
+// Legal moves for `color` from a board-only position. Castling and en
+// passant are excluded (unknowable from a board-only FEN, and rare in
+// candidate lists); promotions expand to all four pieces. Legality = own
+// king not left in check. Used for Human Mode "collapse" picks (moves a
+// human might genuinely overlook) and unit-tested against known counts.
+function legalMoves(board, color) {
+  if (!board || !color) return [];
+  const out = [];
+  const push = (from, to, promo) => out.push(from + to + (promo || ''));
+  for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
+    const p = board[r][f];
+    if (!p || pieceColor(p) !== color) continue;
+    const type = p.toLowerCase(), from = rcToSq(r, f);
+    if (type === 'p') {
+      const dir = color === 'w' ? -1 : 1;
+      const startRow = color === 'w' ? 6 : 1;
+      const lastRow = color === 'w' ? 0 : 7;
+      const oneR = r + dir;
+      const addPawn = (tr, tf) => {
+        if (tr === lastRow) { for (const pr of ['q', 'r', 'b', 'n']) push(from, rcToSq(tr, tf), pr); }
+        else push(from, rcToSq(tr, tf), '');
+      };
+      if (inBoard(oneR, f) && !board[oneR][f]) {
+        addPawn(oneR, f);
+        const twoR = r + 2 * dir;
+        if (r === startRow && !board[twoR][f]) push(from, rcToSq(twoR, f), '');
+      }
+      for (const df of [-1, 1]) {
+        const tf = f + df, tr = oneR;
+        if (!inBoard(tr, tf)) continue;
+        const tgt = board[tr][tf];
+        if (tgt && pieceColor(tgt) !== color) addPawn(tr, tf);
+      }
+    } else {
+      for (const s of attackSquares(board, r, f)) {
+        const tgt = board[s.r][s.f];
+        if (!tgt || pieceColor(tgt) !== color) push(from, rcToSq(s.r, s.f), '');
+      }
+    }
+  }
+  return out.filter(u => !isInCheck(applyUci(board, u), color));
+}
+
+// Pick a move like a human of `elo` from engine candidates
+// ([{uci, scoreWhite}]). opts: {boardBefore, side, candidates, elo, rng,
+// complexity (0..1, default 0.5), timePressure (0..1, default 0),
+// collapseProb (override, for tests)}. Returns {uci, collapsed, lossCp}
+// or null when there are no candidates.
+function humanPickMove(opts) {
+  const o = opts || {};
+  const boardBefore = o.boardBefore, side = o.side;
+  const candsIn = (o.candidates || []).filter(c => c && c.uci && c.uci.length >= 4);
+  if (!candsIn.length) return null;
+  const rng = typeof o.rng === 'function' ? o.rng : Math.random;
+  const params = humanBandParams(o.elo);
+  const pieceVal = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+  const scoreCp = (c) => { const v = scoreForColor(c.scoreWhite, side); return v == null ? 0 : v * 100; };
+  const scored = candsIn.map(c => ({ uci: c.uci, cp: scoreCp(c) }));
+  scored.sort((a, b) => b.cp - a.cp);
+  const bestCp = scored[0].cp;
+  const complexity = Math.max(0, Math.min(1, o.complexity != null ? o.complexity : 0.5));
+  const pressure = Math.max(0, Math.min(1, o.timePressure || 0));
+  let collapseP = o.collapseProb != null ? o.collapseProb
+    : params.collapseProb * (0.5 + complexity) * (1 + 2 * pressure);
+  collapseP = Math.max(0, Math.min(0.25, collapseP));
+  if (boardBefore && side && rng() < collapseP) {
+    const considered = new Set(scored.map(s => s.uci));
+    const legal = legalMoves(boardBefore, side).filter(u => !considered.has(u));
+    if (legal.length) {
+      // A human collapse is usually a *plausible* move they talked themselves
+      // into (a capture, a check, a pawn push) — not a uniformly random legal
+      // move. Weight the unconsidered legal moves by the same priors.
+      const wOf = (u) => {
+        let w = 1;
+        const T = sqToRC(u.slice(2, 4)), F = sqToRC(u.slice(0, 2));
+        const target = boardBefore[T.r] && boardBefore[T.r][T.f];
+        if (target && pieceColor(target) !== side)
+          w *= 1 + params.captureBonus * ((pieceVal[target.toLowerCase()] || 0) >= 3 ? 1 : 0.4);
+        if (isInCheck(applyUci(boardBefore, u), oppColor(side))) w *= 1 + params.checkBonus;
+        const mover = boardBefore[F.r] && boardBefore[F.r][F.f];
+        if (mover && mover.toLowerCase() === 'p') w *= 1 + 0.35 * (1 - params.elo / 2600);
+        return w;
+      };
+      let wSum = 0;
+      const ws = legal.map(u => { const w = wOf(u); wSum += w; return w; });
+      let roll = rng() * wSum;
+      for (let i = 0; i < legal.length; i++) {
+        roll -= ws[i];
+        if (roll <= 0) return { uci: legal[i], collapsed: true, lossCp: null };
+      }
+      return { uci: legal[legal.length - 1], collapsed: true, lossCp: null };
+    }
+  }
+  const temp = Math.max(5, params.temperatureCp * (1 + 0.6 * complexity + 0.8 * pressure));
+  const weights = scored.map(s => {
+    let prior = 1;
+    if (boardBefore) {
+      const T = sqToRC(s.uci.slice(2, 4));
+      const target = boardBefore[T.r] && boardBefore[T.r][T.f];
+      if (target && pieceColor(target) !== side)
+        prior *= 1 + params.captureBonus * ((pieceVal[target.toLowerCase()] || 0) >= 3 ? 1 : 0.4);
+      if (isInCheck(applyUci(boardBefore, s.uci), oppColor(side))) prior *= 1 + params.checkBonus;
+    }
+    const loss = Math.max(0, Math.min(1200, bestCp - s.cp));
+    return { uci: s.uci, loss, w: Math.exp(-loss / temp) * prior };
+  });
+  let sum = 0;
+  weights.forEach(w => { sum += w.w; });
+  let roll = rng() * sum;
+  for (const w of weights) {
+    roll -= w.w;
+    if (roll <= 0) return { uci: w.uci, collapsed: false, lossCp: w.loss };
+  }
+  const last = weights[weights.length - 1];
+  return { uci: last.uci, collapsed: false, lossCp: last.loss };
+}
+
+// How long a human of this Elo "thinks" before playing a move. Humans never
+// move instantly (except premoves, which we don't simulate): recaptures and
+// forced captures are quick, quiet/critical positions take longer, stronger
+// players think longer on average, and there is always jitter plus an
+// occasional long think. Puzzle Rush scales everything down. Clock-aware:
+// running low on time (absolutely, or relative to the opponent) speeds a
+// human up sharply and suppresses long thinks; being ahead on the clock
+// buys longer thinks. opts {elo, mode, complexity (0..1), isCapture,
+// isCheck, isRecapture, myTimeMs, oppTimeMs, rng}. Returns milliseconds;
+// the floor is 160ms (80ms only in a genuine scramble, <15s left) — slower
+// than that still isn't instant, and faster reads as a bot.
+function humanThinkDelayMs(opts) {
+  const o = opts || {};
+  const params = humanBandParams(o.elo);
+  const rng = typeof o.rng === 'function' ? o.rng : Math.random;
+  const complexity = Math.max(0, Math.min(1, o.complexity != null ? o.complexity : 0.5));
+  const modeScale = o.mode === 'puzzle-rush' ? 0.45 : o.mode === 'puzzle' ? 0.8 : 1;
+  const base = 500 + (params.elo - 300) / 2300 * 1100; // ~0.5s @300 … ~1.6s @2600
+  let delay = base * (0.55 + complexity * 1.5) * modeScale;
+  if (o.isRecapture) delay *= 0.35;
+  else if (o.isCapture || o.isCheck) delay *= 0.7;
+  // Clock pressure: absolute remaining time first, then relative to opponent.
+  let clockFactor = 1;
+  const myMs = o.myTimeMs != null ? o.myTimeMs : null;
+  const oppMs = o.oppTimeMs != null ? o.oppTimeMs : null;
+  if (myMs != null) {
+    if (myMs < 15000) clockFactor = 0.30;
+    else if (myMs < 60000) clockFactor = 0.55;
+    else if (myMs < 180000) clockFactor = 0.8;
+    if (oppMs != null && oppMs > 0) {
+      const ratio = myMs / oppMs;
+      if (ratio < 0.5) clockFactor *= 0.55;
+      else if (ratio < 0.8) clockFactor *= 0.8;
+      else if (ratio > 2) clockFactor *= 1.25;
+      else if (ratio > 1.3) clockFactor *= 1.1;
+    }
+  }
+  delay *= clockFactor;
+  delay *= 0.55 + (rng() + rng()) * 0.55; // bell-ish jitter centred near 1.1
+  if (clockFactor >= 0.6 && rng() < 0.05 + complexity * 0.10) delay *= 2 + rng() * 2.5; // occasional long think
+  // Pace matching: humans roughly keep up with the opponent's tempo — if the
+  // opponent averages 800ms/move we don't spend 3s, and if they think for 4s
+  // we don't blitz every move either. Blend 70% toward their average pace
+  // (EMA measured by the caller), then correct for clock drift: a big time
+  // surplus gets spent a little each move so the clocks don't drift apart.
+  if (o.oppPaceMs != null && o.oppPaceMs > 0) {
+    let paceDelay = delay * 0.3 + o.oppPaceMs * 0.7;
+    if (myMs != null && oppMs != null) {
+      const gap = myMs - oppMs;
+      if (gap > 30000) paceDelay += Math.min(2500, gap * 0.02);
+      else if (gap < -30000) paceDelay *= 0.8;
+    }
+    delay = paceDelay;
+  }
+  const cap = o.mode === 'puzzle-rush' ? 2600 : o.mode === 'puzzle' ? 6000 : 9000;
+  const floorMs = (myMs != null && myMs < 15000) ? 80 : 160;
+  return Math.round(Math.max(floorMs, Math.min(cap, delay)));
+}
+
+// Elo expected score (0..1) of a player rated `elo` against `oppElo` — the
+// long-run average result (win=1, draw=0.5) the Elo system predicts. Human
+// Mode's per-band mistake rates are calibrated so this is roughly what its
+// results average out to against equal/stronger/weaker opposition, with
+// normal game-to-game variance around it (never the same result twice).
+function humanExpectedScore(elo, oppElo) {
+  const diff = (oppElo || 0) - (elo || 0);
+  return 1 / (1 + Math.pow(10, diff / 400));
 }
 
 function moveLabel(boardBefore, uci) {
@@ -742,13 +991,23 @@ function explainMove(opts) {
   return { points, quality: classifyLoss(cpLoss), cpLoss, label };
 }
 
-// ---- Move-quality badges (on-board symbols) --------------------------------
-// Chess.com's move classification, approximated from the engine data we
-// already have: the eval before the move (from the completed search of that
-// position), the eval after it, and the engineered line after the move.
-// `brilliant` additionally needs a real material sacrifice — defined as the
-// mover ending up at least a pawn down within the next few plies of the
-// engine line while still standing fine (the classic sound sacrifice).
+// ---- Move classification (Chess.com Expected Points model) ------------------
+// Chess.com publishes its exact cutoffs ("How are moves classified?", support
+// article 8572705): evals become expected points (winning chance), and a move
+// is graded by the expected points it gave up:
+//   Best 0.00–0.00 | Excellent 0.00–0.02 | Good 0.02–0.05 |
+//   Inaccuracy 0.05–0.10 | Mistake 0.10–0.20 | Blunder 0.20–1.00
+// "Best" means the engine's TOP move only. A different move with the same
+// evaluation is Excellent — exactly how Chess.com's review marks it. (The old
+// code handed Best to every zero-loss move, which is why the badges looked
+// nothing like Chess.com.)
+// Special classes use their published definitions:
+//   Brilliant — best/nearly best + a real piece sacrifice + not already
+//               completely winning + not a bad position afterwards.
+//   Great     — a critical move: the only good move in the position.
+//   Book      — a known opening move.
+// The Lichess cp→win% curve converts cp → expected points; lower ratings get
+// the special classes more generously, matching Chess.com's rating rules.
 const MOVE_BADGES = {
   brilliant:  { symbol: '!!', label: 'Brilliant' },
   great:      { symbol: '!',  label: 'Great' },
@@ -761,6 +1020,69 @@ const MOVE_BADGES = {
   blunder:    { symbol: '??', label: 'Blunder' },
 };
 
+// A compact opening book of mainstream lines in UCI. Membership is checked
+// against the observed move history, so a game attached mid-play (no history)
+// never claims a move is "Book". Every line is legality-tested in
+// tests/explain.test.js, and transpositions are the one thing this misses —
+// the book only covers move-order-exact mainlines.
+const OPENING_BOOK_LINES = [
+  'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5',              // Italian
+  'e2e4 e7e5 g1f3 b8c6 f1c4 g8f6',              // Two Knights
+  'e2e4 e7e5 g1f3 b8c6 f1b5 a7a6',              // Ruy Lopez
+  'e2e4 e7e5 g1f3 b8c6 f1b5 g8f6',
+  'e2e4 e7e5 g1f3 b8c6 d2d4 e5d4',              // Scotch
+  'e2e4 e7e5 g1f3 g8f6 f3e5 d7d6',              // Petrov
+  'e2e4 e7e5 g1f3 d7d6 d2d4 g8f6',              // Philidor
+  'e2e4 e7e5 b1c3 g8f6 f2f4 d7d5',              // Vienna
+  'e2e4 e7e5 f2f4 e5f4 g1f3 g7g5',              // King's Gambit
+  'e2e4 e7e5 d2d4 e5d4 c2c3 d4c3',              // Center Game
+  'e2e4 e7e5 g1f3 b8c6 b1c3 g8f6',              // Four Knights
+  'e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4',         // Open Sicilian
+  'e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4',
+  'e2e4 c7c5 b1c3 b8c6 g1f3 g7g6',              // Closed Sicilian
+  'e2e4 c7c5 c2c3 d7d5 e4d5 d8d5',              // Alapin
+  'e2e4 e7e6 d2d4 d7d5 b1c3 g8f6',              // French
+  'e2e4 e7e6 d2d4 d7d5 e4e5 c7c5',
+  'e2e4 c7c6 d2d4 d7d5 b1c3 d5e4',              // Caro-Kann
+  'e2e4 c7c6 d2d4 d7d5 e4e5 c8f5',
+  'e2e4 d7d5 e4d5 d8d5 b1c3 d5a5',              // Scandinavian
+  'e2e4 d7d6 d2d4 g8f6 b1c3 g7g6',              // Pirc
+  'e2e4 g8f6 e4e5 f6d5 d2d4 d7d6',              // Alekhine
+  'e2e4 g7g6 d2d4 f8g7 b1c3 d7d6',              // Modern
+  'd2d4 d7d5 c2c4 e7e6 b1c3 g8f6',              // Queen's Gambit Declined
+  'd2d4 d7d5 c2c4 c7c6 g1f3 g8f6',              // Slav
+  'd2d4 d7d5 c2c4 d5c4 g1f3 g8f6',              // Queen's Gambit Accepted
+  'd2d4 d7d5 g1f3 g8f6 c1f4 c7c5',              // London
+  'd2d4 d7d5 c1f4 g8f6 e2e3 c7c5',
+  'd2d4 g8f6 c2c4 g7g6 b1c3 f8g7',              // King's Indian
+  'd2d4 g8f6 c2c4 e7e6 b1c3 f8b4',              // Nimzo-Indian
+  'd2d4 g8f6 c2c4 e7e6 g1f3 b7b6',              // Queen's Indian
+  'd2d4 g8f6 c2c4 e7e6 g2g3 d7d5',              // Catalan
+  'd2d4 g8f6 c2c4 g7g6 b1c3 d7d5',              // Grünfeld
+  'd2d4 g8f6 c2c4 c7c5 d4d5 e7e6',              // Benoni
+  'd2d4 f7f5 g2g3 g8f6 f1g2 e7e6',              // Dutch
+  'c2c4 e7e5 b1c3 g8f6 g1f3 b8c6',              // English
+  'c2c4 g8f6 b1c3 e7e6 g1f3 d7d5',
+  'g1f3 d7d5 c2c4 e7e6 b2b3 g8f6',              // Réti
+  'g1f3 g8f6 c2c4 g7g6 b1c3 f8g7',
+  'd2d4 d7d5 e2e4 d5e4 b1c3 g8f6',              // Blackmar-Diemer
+  'b1c3 d7d5 e2e4 d5e4 c3e4',                   // Dunst
+  'e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5c6 d7c6',    // Ruy exchange
+  'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4 c5b4',    // Evans Gambit
+];
+const OPENING_BOOK = (() => {
+  const set = new Set();
+  for (const line of OPENING_BOOK_LINES) {
+    const moves = line.trim().split(/\s+/);
+    for (let i = 1; i <= moves.length; i++) set.add(moves.slice(0, i).join(' '));
+  }
+  return set;
+})();
+function isBookMove(history) {
+  if (!history || !history.length || history.length > 20) return false;
+  return OPENING_BOOK.has(history.join(' '));
+}
+
 function materialFor(board, color) {
   if (!board) return 0;
   let total = 0;
@@ -772,66 +1094,125 @@ function materialFor(board, color) {
   return total;
 }
 
-// How much material (in pawns) the mover gives up across the move itself and
-// the first few engine-line replies. 0 = no sacrifice. A queen trade or an
-// equal exchange nets 0; a true sacrifice nets >= 1.
+// How much material the mover gives up by playing `uci`: net material balance
+// change at the moment the MOVED PIECE is captured in the engine line (or 0
+// if it survives the PV window). Tracking only the moved piece matters — the
+// old whole-balance dip counted unrelated captures elsewhere in the PV,
+// which branded normal moves (e.g. ...d6 while Nxe5 happens) as sacrifices.
+// An equal trade nets ~0; a true sacrifice nets >= 1.
 function moveSacrificesMaterial(boardBefore, uci, pvAfter) {
   if (!boardBefore || !uci || uci.length < 4) return 0;
   const from = sqToRC(uci.slice(0, 2));
   const piece = boardBefore[from.r][from.f];
   const mover = pieceColor(piece);
   if (!mover) return 0;
-  // Material BALANCE from the mover's point of view (capturing an enemy piece
-  // must count). A pure "own pieces" count would call an equal trade where the
-  // mover captures first a sacrifice.
   const balanceFor = (bd) => {
     const b = materialFor(bd, 'w') - materialFor(bd, 'b');
     return mover === 'w' ? b : -b;
   };
-  const start = balanceFor(boardBefore);
+  const startBalance = balanceFor(boardBefore);
   let board = applyUci(boardBefore, uci);
-  let low = balanceFor(board);
-  for (const m of (pvAfter || []).slice(0, 4)) {
+  let trackedSq = uci.slice(2, 4);
+  for (const m of (pvAfter || []).slice(0, 6)) {
     if (!m || m.length < 4) break;
-    const f = sqToRC(m.slice(0, 2));
+    const f = sqToRC(m.slice(0, 2)), t = sqToRC(m.slice(2, 4));
     if (!board[f.r][f.f]) break; // unusable PV entry — stop
+    const isTrackedCapture = rcToSq(t.r, t.f) === trackedSq &&
+      pieceColor(board[f.r][f.f]) !== mover;
     board = applyUci(board, m);
-    low = Math.min(low, balanceFor(board));
+    if (isTrackedCapture) return Math.max(0, startBalance - balanceFor(board));
+    if (rcToSq(f.r, f.f) === trackedSq) trackedSq = m.slice(2, 4); // tracked piece moved on
   }
-  return Math.max(0, start - low);
+  return 0;
 }
 
-// Grade a played move. Returns { kind, symbol, label, cpLoss } or null when
-// there is not enough engine data to judge it.
-function gradeMoveBadge(opts) {
-  const { scoreBefore, scoreAfter, mover, sacrifice, wasBest } = opts || {};
-  const beforePov = scoreForColor(scoreBefore, mover);
-  const afterPov = scoreForColor(scoreAfter, mover);
-  if (beforePov == null || afterPov == null) return null;
-  const cpLoss = Math.max(0, beforePov - afterPov);
-  const sac = sacrifice || 0;
+// Winning chance (0..1) of a position from `color`'s point of view, via the
+// Lichess cp→win% curve (mate scores saturate at the clamp). Chess.com's own
+// EP model also factors ratings in; win% is the closest public proxy.
+function expectedPoints(score, color) {
+  const v = scoreForColor(score, color); // pawns (mate scores pre-transformed)
+  if (v == null) return null;
+  const cp = Math.max(-1500, Math.min(1500, v * 100));
+  return 1 / (1 + Math.exp(-0.00368208 * cp));
+}
+
+// Rank Push: button labels that start the next game in the SAME mode, in
+// priority order. "New Game" (ranked queue, same time control) and the bot
+// equivalents come first; "Rematch" (same opponent) is the last resort.
+// Pure: unit-tested against label lists harvested from the game-over modal.
+const NEW_GAME_LABELS = ['new game', 'next bot', 'new bot', 'play again', 'next puzzle', 'rematch'];
+function pickNewGameLabel(texts) {
+  if (!texts || !texts.length) return -1;
+  const norm = texts.map(t => String(t || '').replace(/\s+/g, ' ').trim().toLowerCase());
+  for (const want of NEW_GAME_LABELS) {
+    const i = norm.indexOf(want);
+    if (i >= 0) return i;
+  }
+  // Fallback: label variants like "New Game (10+5)" — prefix match, but never
+  // for bare "next" (too generic to trust outside a game-over modal).
+  for (const want of NEW_GAME_LABELS) {
+    if (want.length <= 4) continue;
+    const i = norm.findIndex(t => t.startsWith(want));
+    if (i >= 0) return i;
+  }
+  return -1;
+}
+
+// Classify a played move from ONE engine search (the same-search data the
+// open-source tools use). opts:
+//   { book, mover, bestScoreWhite, playedScoreWhite, secondScoreWhite,
+//     playedIsBest, sacrifice, enPrise, rating }
+// Returns { kind, symbol, label, cpLoss, epLoss } or null when the data is
+// insufficient (caller shows no badge rather than a made-up one).
+function classifyMove(opts) {
+  opts = opts || {};
+  const mover = opts.mover;
+  const styleOf = (kind) => ({
+    kind, symbol: MOVE_BADGES[kind].symbol, label: MOVE_BADGES[kind].label,
+  });
+  if (opts.book) return Object.assign(styleOf('book'), { cpLoss: 0, epLoss: 0 });
+  const bestEp = expectedPoints(opts.bestScoreWhite, mover);
+  const playedEp = expectedPoints(opts.playedScoreWhite, mover);
+  if (bestEp == null || playedEp == null) return null;
+  const epLoss = Math.max(0, bestEp - playedEp);
+  const bestPov = scoreForColor(opts.bestScoreWhite, mover);
+  const playedPov = scoreForColor(opts.playedScoreWhite, mover);
+  const cpLoss = (bestPov == null || playedPov == null)
+    ? null : Math.max(0, bestPov - playedPov);
+  const rating = opts.rating == null ? 1200 : (Number(opts.rating) || 1200);
+  const nearlyBest = !!opts.playedIsBest || epLoss <= 0.02;
+  const sacrifice = opts.sacrifice || 0;
+  const isSacrifice = sacrifice >= 2 || !!opts.enPrise;
+  // Chess.com: a Brilliant move must not come from a position that is already
+  // completely winning even without it, and must not leave you worse. Lower
+  // ratings are treated more generously, like Chess.com does.
+  const completelyWinning = bestEp >= (rating < 1200 ? 0.95 : rating < 1800 ? 0.92 : 0.89);
+  const badAfter = playedEp < 0.45;
   let kind;
-  // `wasBest`: the mover played exactly the engine's top choice (true for
-  // autoplay). Small eval jitter between two independent searches must not
-  // demote the engine's own move from Best to Excellent.
-  if ((wasBest && cpLoss <= 1.0) || cpLoss <= 0.15) {
-    // A sound sacrifice that keeps the mover fine is "brilliant". Requiring
-    // the pre-move eval to be within reach stops a random sac in an already
-    // +8 position from being celebrated.
-    kind = (sac >= 1 && afterPov >= -0.6 && beforePov <= 4.5) ? 'brilliant' : 'best';
-  } else if (cpLoss <= 0.5) {
+  if (nearlyBest && isSacrifice && !completelyWinning && !badAfter) {
+    kind = 'brilliant';
+  } else if (nearlyBest && opts.secondScoreWhite != null) {
+    // Great = critical: every alternative gives up real expected points. The
+    // bar is deliberately high — a merely clear best move is "Best", not
+    // "Great" (Chess.com reserves Great for game-changing, only-move moments).
+    const secondEp = expectedPoints(opts.secondScoreWhite, mover);
+    const gap = secondEp == null ? 0 : bestEp - secondEp;
+    const need = rating < 1000 ? 0.12 : rating < 1600 ? 0.15 : rating < 2200 ? 0.18 : 0.22;
+    kind = gap >= need ? 'great' : (opts.playedIsBest ? 'best' : 'excellent');
+  } else if (opts.playedIsBest) {
+    kind = 'best';
+  } else if (epLoss <= 0.02) {
     kind = 'excellent';
-  } else if (cpLoss <= 1.0) {
+  } else if (epLoss <= 0.05) {
     kind = 'good';
-  } else if (cpLoss <= 2.0) {
+  } else if (epLoss <= 0.10) {
     kind = 'inaccuracy';
-  } else if (cpLoss <= 4.0) {
+  } else if (epLoss <= 0.20) {
     kind = 'mistake';
   } else {
     kind = 'blunder';
   }
-  const style = MOVE_BADGES[kind];
-  return { kind, symbol: style.symbol, label: style.label, cpLoss };
+  return Object.assign(styleOf(kind), { cpLoss, epLoss });
 }
 // ==== PURE-CHESS-END ====
 
@@ -1200,6 +1581,37 @@ function detectClockTurn(bottomColor) {
   return null;
 }
 
+// Parse a Chess.com clock readout ("9:41", "0:07.3", "1:02:03") to ms.
+function parseClockMs(text) {
+  if (!text) return null;
+  const tok = String(text).match(/\d+:\d{2}(?::\d{2})?(?:\.\d)?/);
+  if (!tok) return null;
+  let tenths = 0;
+  let body = tok[0];
+  const dot = body.match(/\.(\d)$/);
+  if (dot) { tenths = parseInt(dot[1], 10) * 100; body = body.slice(0, -2); }
+  const parts = body.split(':').map(Number);
+  if (parts.some(isNaN)) return null;
+  if (parts.length === 3) return ((parts[0] * 60 + parts[1]) * 60 + parts[2]) * 1000 + tenths;
+  if (parts.length === 2) return (parts[0] * 60 + parts[1]) * 1000 + tenths;
+  return null;
+}
+
+// Remaining time for both sides (top clock = opponent, bottom = us, matching
+// detectClockTurn's geometry). Either value may be null when unreadable —
+// e.g. puzzles/Rush have no paired clocks, in which case Human Mode simply
+// falls back to the mode-based think times.
+function readClocks() {
+  const clocks = Array.from(document.querySelectorAll('[class*="clock"]'))
+    .filter(el => /\d+:\d+/.test(el.textContent || '') && el.getBoundingClientRect().height > 0)
+    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+  if (clocks.length < 2) return { mineMs: null, oppMs: null };
+  return {
+    oppMs: parseClockMs(clocks[0].textContent),
+    mineMs: parseClockMs(clocks[clocks.length - 1].textContent),
+  };
+}
+
 // Parity of the move list: odd number of half-moves played => Black to move.
 function detectMoveListTurn() {
   const containers = document.querySelectorAll(
@@ -1291,6 +1703,25 @@ function createPanelHTML() {
 
       <div class="cc-autoplay">
         <span class="cc-ap-text">
+          <span class="cc-ap-label">Human mode</span>
+          <span class="cc-ap-status" id="cc-human-status">${humanModeEnabled ? 'On — plays like ~' + humanElo : 'Off'}</span>
+        </span>
+        <label class="cc-switch" title="Pick moves the way a player at the chosen Elo would — sampled from the engine's candidate moves, mistakes included">
+          <input type="checkbox" id="cc-human-toggle" ${humanModeEnabled ? 'checked' : ''}>
+          <span class="track"></span>
+        </label>
+      </div>
+
+      <div class="cc-autoplay" id="cc-human-elo-row">
+        <span class="cc-ap-text">
+          <span class="cc-ap-label">Human Elo</span>
+          <span class="cc-ap-status" id="cc-human-elo-status">~${humanElo}</span>
+        </span>
+        <input type="range" id="cc-human-elo" min="400" max="2400" step="100" value="${humanElo}" title="Target playing strength for Human mode" style="width:132px;accent-color:#81b64c">
+      </div>
+
+      <div class="cc-autoplay">
+        <span class="cc-ap-text">
           <span class="cc-ap-label">Autoplay</span>
           <span class="cc-ap-status" id="cc-autoplay-status">${autoplayEnabled ? 'On — will move for you' : 'Off'}</span>
         </span>
@@ -1300,14 +1731,25 @@ function createPanelHTML() {
         </label>
       </div>
 
+      <div class="cc-autoplay">
+        <span class="cc-ap-text">
+          <span class="cc-ap-label">Rank push</span>
+          <span class="cc-ap-status" id="cc-rankpush-status">${rankPushEnabled ? 'On — new game in the same mode after each game' : 'Off'}</span>
+        </span>
+        <label class="cc-switch" title="After a game ends, automatically start the next game in the same mode (New Game / New Bot)">
+          <input type="checkbox" id="cc-rankpush-toggle" ${rankPushEnabled ? 'checked' : ''}>
+          <span class="track"></span>
+        </label>
+      </div>
+
       <div class="cc-group-title">Board display</div>
 
       <div class="cc-autoplay">
         <span class="cc-ap-text">
           <span class="cc-ap-label">Move badges</span>
-          <span class="cc-ap-status" id="cc-move-badges-status">${moveBadgesEnabled ? 'On — brilliant, best, blunder… on the piece' : 'Off'}</span>
+          <span class="cc-ap-status" id="cc-move-badges-status">${moveBadgesEnabled ? 'On — Chess.com-style grades on the moved piece' : 'Off'}</span>
         </span>
-        <label class="cc-switch" title="Show a symbol on the piece that just moved (!! brilliant, ★ best, ?! inaccuracy, ?? blunder…)">
+        <label class="cc-switch" title="Grade the move that just landed using Chess.com's published classification (Best, Excellent, Good, Inaccuracy, Mistake, Blunder, plus Book/Brilliant/Great)">
           <input type="checkbox" id="cc-move-badges-toggle" ${moveBadgesEnabled ? 'checked' : ''}>
           <span class="track"></span>
         </label>
@@ -1631,27 +2073,98 @@ function renderMoveBadge() {
   document.documentElement.appendChild(el);
 }
 
-// Grade the move that produced the CURRENT position, once the engine has
-// finished analysing that position. Needs the eval of the position BEFORE the
-// move (captured by tick when the move was detected) and the eval after it.
-function gradeLastPlayedMove() {
-  const lp = S.lastPlayed;
-  if (!lp || lp.graded || !S.analysis || S.analysis.fenPart !== lp.resultFen) return;
+// Material context for a played move: what the moved piece gives up in the
+// engine's own line, plus the en-prise case where the opponent simply declines
+// the sacrifice (so the PV never captures it).
+function moveSacrificeInfo(lp, continuation) {
+  const sacrifice = moveSacrificesMaterial(lp.boardBefore, lp.uci, continuation || []);
+  const boardAfter = applyUci(lp.boardBefore, lp.uci);
+  const destRC = sqToRC(lp.uci.slice(2, 4));
+  const movedPiece = boardAfter[destRC.r][destRC.f];
+  const capturedPiece = lp.boardBefore[destRC.r][destRC.f];
+  const capturedValue = capturedPiece ? (PIECE_VALUE[capturedPiece.toLowerCase()] || 0) : 0;
+  const movedValue = movedPiece ? (PIECE_VALUE[movedPiece.toLowerCase()] || 0) : 0;
+  // Only a CHEAPER attacker turning the move into a real piece sacrifice
+  // counts; equal-value attacks are ordinary trades, not sacrifices.
+  const attackerValues = attackedBy(boardAfter, destRC.r, destRC.f, oppColor(lp.mover))
+    .map(p => PIECE_VALUE[p.toLowerCase()] || 0);
+  const defenders = attackedBy(boardAfter, destRC.r, destRC.f, lp.mover).length;
+  const maxAttackerValue = attackerValues.length ? Math.max.apply(null, attackerValues) : 0;
+  const enPrise = movedValue >= 3 && (movedValue - capturedValue) >= 2 &&
+    maxAttackerValue > 0 && maxAttackerValue <= movedValue - 2 &&
+    (defenders === 0 || maxAttackerValue === 1);
+  return { sacrifice, enPrise };
+}
+
+function showGradedBadge(lp, badge, extra) {
   lp.graded = true;
-  const scoreBefore = lp.beforeScore;
-  const scoreAfter = S.analysis.scoreWhite;
-  if (scoreBefore == null || scoreAfter == null) return;
-  const sacrifice = moveSacrificesMaterial(lp.boardBefore, lp.uci, S.analysis.pv || []);
-  const badge = gradeMoveBadge({
-    scoreBefore, scoreAfter, mover: lp.mover, sacrifice, wasBest: !!lp.wasBest,
-  });
-  if (!badge) return;
   setMoveBadge({
     fenPart: lp.resultFen, sq: lp.uci.slice(2, 4),
     kind: badge.kind, symbol: badge.symbol, label: badge.label,
   });
   console.log('[ChessCheat] Badge:', badge.label, '(' + badge.symbol + ') at', lp.uci.slice(2, 4),
-    '| cpLoss', badge.cpLoss, '| sacrifice', sacrifice);
+    '| cpLoss', badge.cpLoss, '| epLoss', badge.epLoss != null ? badge.epLoss.toFixed(3) : '?',
+    '| sacrifice', extra.sacrifice, '| enPrise', extra.enPrise,
+    '| sameSearch', extra.sameSearch,
+    '| depth', extra.sameSearch ? (lp.beforeDepth || 0) : (S.analysis && S.analysis.depth) || 0);
+}
+
+// Grade a move from the MultiPV search of the position it was played in — one
+// search, best-vs-played, exactly like the open-source analysers. This runs at
+// move-detection time, so even a fast opponent move gets a stable label before
+// their next move replaces it (the old code waited for the NEXT search to
+// finish, which is why opponent badges were often missing or random).
+function gradeSameSearch(lp) {
+  if (!lp || lp.graded) return false;
+  if (lp.book) {
+    const bb = classifyMove({ book: true, mover: lp.mover });
+    if (bb) { showGradedBadge(lp, bb, { sacrifice: 0, enPrise: false, sameSearch: true }); return true; }
+  }
+  const cands = lp.candidates;
+  // Depth gate: below this the MultiPV ordering itself is noise.
+  if (!cands || !cands.length || (lp.beforeDepth || 0) < 12) return false;
+  const hitIdx = cands.findIndex(c => c && c.uci === lp.uci);
+  if (hitIdx < 0) return false;
+  const hit = cands[hitIdx];
+  if (!hit || hit.scoreWhite == null) return false;
+  const bestScoreWhite = (cands[0] && cands[0].scoreWhite != null)
+    ? cands[0].scoreWhite : lp.beforeScore;
+  if (bestScoreWhite == null) return false;
+  const info = moveSacrificeInfo(lp,
+    (hit.pv && hit.pv.length) ? hit.pv.slice(1) : []);
+  const badge = classifyMove({
+    mover: lp.mover, bestScoreWhite, playedScoreWhite: hit.scoreWhite,
+    secondScoreWhite: cands[1] ? cands[1].scoreWhite : null,
+    playedIsBest: hitIdx === 0 || !!lp.wasBest,
+    sacrifice: info.sacrifice, enPrise: info.enPrise,
+    rating: humanModeEnabled ? humanElo : 1200,
+  });
+  if (!badge) return false;
+  showGradedBadge(lp, badge, { sacrifice: info.sacrifice, enPrise: info.enPrise, sameSearch: true });
+  return true;
+}
+
+// Cross-search fallback: the played move was outside the pre-move MultiPV
+// window, so compare the two searches' evals. Only when BOTH are deep — shallow
+// pairs were the source of the "random" labels. No badge beats a wrong badge.
+function gradeLastPlayedMove() {
+  const lp = S.lastPlayed;
+  if (!lp || lp.graded || !S.analysis || S.analysis.fenPart !== lp.resultFen) return;
+  if (gradeSameSearch(lp)) return;
+  const beforeDepth = lp.beforeDepth || 0;
+  const afterDepth = S.analysis.depth || 0;
+  if (beforeDepth < 16 || afterDepth < 16) return;
+  if (lp.beforeScore == null || S.analysis.scoreWhite == null) return;
+  const info = moveSacrificeInfo(lp, S.analysis.pv || []);
+  const badge = classifyMove({
+    mover: lp.mover, bestScoreWhite: lp.beforeScore,
+    playedScoreWhite: S.analysis.scoreWhite,
+    secondScoreWhite: null, playedIsBest: !!lp.wasBest,
+    sacrifice: info.sacrifice, enPrise: info.enPrise,
+    rating: humanModeEnabled ? humanElo : 1200,
+  });
+  if (!badge) return;
+  showGradedBadge(lp, badge, { sacrifice: info.sacrifice, enPrise: info.enPrise, sameSearch: false });
 }
 
 /* ============================ AUTOPLAY (simulated drag) ============================ */
@@ -2049,6 +2562,24 @@ async function playBestMove(uci) {
   }
 }
 
+// Track the opponent's pace: when WE just moved their clock starts; when
+// their move lands, the interval (minus typical animation/poll lag) feeds an
+// EMA. Human Mode blends its think delay toward this pace so the two clocks
+// stay comparable instead of drifting apart (e.g. us sitting on 8:00 while
+// the opponent is down to 5:00 — that never happens between two humans).
+function noteOpponentPace(mover, now) {
+  if (mover === S.yourColor) { S.oppTurnStartedAt = now; return; }
+  if (S.oppTurnStartedAt) {
+    const sample = now - S.oppTurnStartedAt;
+    if (sample >= 250 && sample <= 180000) {
+      const adjusted = Math.max(300, sample - 350);
+      S.oppPaceMs = S.oppPaceMs == null ? adjusted
+        : Math.round(S.oppPaceMs * 0.65 + adjusted * 0.35);
+    }
+    S.oppTurnStartedAt = 0;
+  }
+}
+
 function maybeAutoplay() {
   if (!autoplayEnabled || !hackRunning || S.playing) return;
   if (!isYourTurn()) return;
@@ -2085,8 +2616,37 @@ function maybeAutoplay() {
   if (!uci || S.lastAutoplayedKey === key || S.playScheduledFor === key) return;
   S.playScheduledFor = key;
   console.log('[ChessCheat] Autoplay scheduled:', uci, '(' + S.mode + ')');
-  // Puzzle Rush rewards speed; normal games get a human-ish pause.
-  const delay = S.mode === 'puzzle-rush' ? 150 : S.mode === 'puzzle' ? 250 : 800;
+  let delay = S.mode === 'puzzle-rush' ? 150 : S.mode === 'puzzle' ? 250 : 800;
+  if (humanModeEnabled) {
+    // Human think time: varies with the position and the move, never instant.
+    // Complexity = how many engine candidates are near-equal (more choices
+    // = more thinking); captures/recaptures are spotted faster.
+    let complexity = 0.5;
+    if (S.liveLines) {
+      const cps = Object.values(S.liveLines)
+        .map(l => { const v = scoreForColor(l.scoreWhite, S.sideToMove); return v == null ? null : v * 100; })
+        .filter(v => v != null);
+      if (cps.length > 1) {
+        const bestCp = Math.max(...cps);
+        complexity = Math.min(1, Math.max(0, (cps.filter(cp => Math.abs(bestCp - cp) <= 50).length - 1) / 5));
+      }
+    }
+    const toSq = sqToRC(uci.slice(2, 4));
+    const target = S.board && S.board[toSq.r] ? S.board[toSq.r][toSq.f] : null;
+    const isCapture = !!target && pieceColor(target) !== S.sideToMove;
+    const isCheck = S.board ? isInCheck(applyUci(S.board, uci), oppColor(S.sideToMove)) : false;
+    const isRecapture = isCapture && !!(S.oppLast && S.oppLast.uci && S.oppLast.uci.slice(2, 4) === uci.slice(2, 4));
+    const clocksNow = readClocks();
+    delay = humanThinkDelayMs({
+      elo: humanElo, mode: S.mode, complexity, isCapture, isCheck, isRecapture,
+      myTimeMs: clocksNow.mineMs, oppTimeMs: clocksNow.oppMs,
+      oppPaceMs: S.mode === 'game' ? S.oppPaceMs : null,
+    });
+    console.log('[ChessCheat] Human mode: thinking ' + delay + 'ms before ' + uci + ' (complexity ' + complexity.toFixed(2) + ')' +
+      (clocksNow.mineMs != null ? ' | clock mine ' + Math.round(clocksNow.mineMs / 1000) + 's opp ' +
+        (clocksNow.oppMs != null ? Math.round(clocksNow.oppMs / 1000) + 's' : '?') : '') +
+      (S.mode === 'game' && S.oppPaceMs != null ? ' | opp pace ~' + Math.round(S.oppPaceMs / 100) / 10 + 's/move' : ''));
+  }
   setTimeout(() => {
     S.playScheduledFor = null;
     if (autoplayEnabled && hackRunning && isYourTurn() &&
@@ -2095,6 +2655,110 @@ function maybeAutoplay() {
       playBestMove(S.analysis.bestMove);
     }
   }, delay);
+}
+
+/* ============================ RANK PUSH ============================ */
+// After a game ends, automatically start the next game in the SAME mode:
+// "New Game" keeps the rated time control/category, "New Bot" continues the
+// bot ladder, "Rematch" is the last resort. Only buttons inside a visible
+// game-over/modal container are considered (the page nav also has a
+// "New Game" button — that one must never be clicked). One click per
+// game-over modal, with a short human beat first and a retry cooldown.
+function rankPushButtonOk(el) {
+  if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+  // Never our own panel, never site navigation (the nav has its own
+  // "New Game" entry — clicking that is not continuing this game mode).
+  if (el.closest && (el.closest('#cc-panel') || el.closest('nav, header, footer'))) return false;
+  const r = el.getBoundingClientRect();
+  return !!(r.width && r.height);
+}
+
+function gameOverModalButtons() {
+  const out = [];
+  const seen = new Set();
+  document.querySelectorAll('[class*="game-over"], [data-testid*="game-over"], [class*="gameOver"], [role="dialog"], [class*="modal"]')
+    .forEach(box => {
+      const br = box.getBoundingClientRect ? box.getBoundingClientRect() : null;
+      if (!br || !br.width || !br.height) return;
+      box.querySelectorAll('button, [role="button"], a').forEach(el => {
+        if (seen.has(el) || !rankPushButtonOk(el)) return;
+        seen.add(el);
+        out.push(el);
+      });
+    });
+  return out;
+}
+
+// Chess.com's end screen isn't always a modal: rated games can show a result
+// popover/panel instead. Find a visible result headline ("You Won",
+// "Checkmate", …), then climb to the smallest nearby container that also
+// holds a new-game button. Bounded and nav/panel-excluded, so this can't
+// wander off and click unrelated page buttons.
+function resultContextButtons() {
+  const out = [];
+  const seen = new Set();
+  const RESULT_RE = /you (won|lost|beat|drew|resigned)|checkmate|stalemate|game over|draw by|time forfeit|abandoned/i;
+  document.querySelectorAll('div, span, h1, h2, h3, [class*="result"], [class*="game-over"]').forEach(h => {
+    const t = (h.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!t || t.length > 120 || !RESULT_RE.test(t)) return;
+    const hr = h.getBoundingClientRect();
+    if (!hr.width || !hr.height) return;
+    let anc = h;
+    for (let lvl = 0; lvl < 6 && anc; lvl++) {
+      const btns = Array.from(anc.querySelectorAll('button, [role="button"], a'))
+        .filter(rankPushButtonOk);
+      if (btns.length && pickNewGameLabel(btns.map(b => b.textContent || '')) >= 0 &&
+          (anc.textContent || '').length < 6000) {
+        btns.forEach(b => { if (!seen.has(b)) { seen.add(b); out.push(b); } });
+        break;
+      }
+      anc = anc.parentElement;
+    }
+  });
+  return out;
+}
+
+function detectGameOverAction() {
+  const seen = new Set();
+  const btns = [];
+  for (const el of [...gameOverModalButtons(), ...resultContextButtons()]) {
+    if (!seen.has(el)) { seen.add(el); btns.push(el); }
+  }
+  if (!btns.length) return null;
+  const labels = btns.map(el => el.textContent || '');
+  const idx = pickNewGameLabel(labels);
+  if (idx < 0) return null;
+  const el = btns[idx];
+  const box = el.closest('[class*="game-over"], [data-testid*="game-over"], [class*="gameOver"], [role="dialog"], [class*="modal"]');
+  const key = String((box && box.textContent) || labels[idx] || '')
+    .replace(/\s+/g, ' ').trim().slice(0, 120) + '|' + labels[idx].trim().toLowerCase();
+  return { el, label: labels[idx].trim(), key };
+}
+
+function checkRankPush() {
+  // Deliberately NOT gated on hackRunning: Rank Push is on by default and
+  // should work from page load (its own interval below, not just tick()).
+  if (!rankPushEnabled || S.playing) return;
+  const now = Date.now();
+  const action = detectGameOverAction();
+  if (!action) { S.rankPushPendingAt = 0; return; }
+  if (action.key !== S.rankPushKey) { S.rankPushKey = action.key; S.rankPushPendingAt = 0; }
+  if (now - S.rankPushClickedAt < 8000 && S.rankPushClickedAt) return; // already clicked for this modal
+  if (!S.rankPushPendingAt) { S.rankPushPendingAt = now + 900; return; } // human beat first
+  if (now < S.rankPushPendingAt) return;
+  const r = action.el.getBoundingClientRect();
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  firePointer('pointerdown', cx, cy, action.el);
+  firePointer('mousedown', cx, cy, action.el);
+  firePointer('pointerup', cx, cy, action.el);
+  firePointer('mouseup', cx, cy, action.el);
+  action.el.dispatchEvent(new MouseEvent('click', {
+    bubbles: true, composed: true, cancelable: true, view: window,
+    clientX: cx, clientY: cy, button: 0,
+  }));
+  S.rankPushClickedAt = now;
+  S.rankPushPendingAt = 0;
+  console.log('[ChessCheat] Rank push: clicked "' + action.label + '" — starting the next game in the same mode');
 }
 
 /* ============================ ENGINE ============================ */
@@ -2121,16 +2785,25 @@ function handleEngineMessage(event) {
     let scoreWhite = null;
     if (cp) { const v = parseInt(cp[1], 10) / 100; scoreWhite = S.sideToMove === 'w' ? { cp: v } : { cp: -v }; }
     if (mate) { const v = parseInt(mate[1], 10); scoreWhite = S.sideToMove === 'w' ? { mate: v } : { mate: -v }; }
-    if (scoreWhite) updateEvalBar(scoreWhite);
-    S.livePv = pvMatch ? pvMatch[1].trim().split(/\s+/) : [];
-    S.liveScore = scoreWhite;
+    const mpvIdx = parseInt((data.match(/\bmultipv (\d+)/) || [])[1] || '1', 10);
+    const infoDepth = parseInt((data.match(/\bdepth (\d+)/) || [])[1] || '0', 10);
+    if (!S.liveLines) S.liveLines = {};
+    const prevLine = S.liveLines[mpvIdx];
+    if (!prevLine || infoDepth >= prevLine.depth) {
+      S.liveLines[mpvIdx] = { pv: pvMatch ? pvMatch[1].trim().split(/\s+/) : [], scoreWhite, depth: infoDepth };
+    }
+    if (mpvIdx === 1) {
+      if (scoreWhite) updateEvalBar(scoreWhite);
+      S.livePv = pvMatch ? pvMatch[1].trim().split(/\s+/) : [];
+      S.liveScore = scoreWhite;
+    }
     // Live depth readout: proves the engine is really at full strength/deep
     // search rather than showing a stale "Analyzing…".
     const liveDepth = parseInt((data.match(/\bdepth (\d+)/) || [])[1] || '0', 10);
     if (liveDepth) {
       S.liveDepth = liveDepth;
       const dl = document.getElementById('cc-live-depth');
-      if (dl) dl.textContent = 'depth ' + liveDepth + (scoreWhite ? ' · ' + formatScoreWhite(scoreWhite) : '');
+      if (dl && mpvIdx === 1) dl.textContent = 'depth ' + liveDepth + (scoreWhite ? ' · ' + formatScoreWhite(scoreWhite) : '');
     }
     // Time-limited modes (Fast/Beast) early exit: a proven mate at a
     // reasonable depth won't change with more searching — stop now and play
@@ -2156,6 +2829,37 @@ function handleEngineMessage(event) {
     clearTimeout(S.aliveWatchdog);
     clearTimeout(S.searchWatchdog);
     if (wasPending) {
+      // Snapshot the aborted search for badge grading when it got deep
+      // enough: the opponent often moves before their position's search
+      // finishes, and without this there is no stable eval to grade their
+      // move from (labels then look missing/random). Depth-gated like the
+      // grader itself.
+      if ((S.liveDepth || 0) >= 10 && S.liveLines && S.liveLines[1] && S.livePv && S.livePv.length) {
+        const partialCands = Object.values(S.liveLines)
+          .filter(l => l && l.pv && l.pv.length)
+          .map(l => ({ uci: l.pv[0], scoreWhite: l.scoreWhite, pv: l.pv }));
+        partialCands.sort((a, b) => {
+          const x = scoreForColor(a.scoreWhite, S.searchSide) || 0;
+          const y = scoreForColor(b.scoreWhite, S.searchSide) || 0;
+          return y - x;
+        });
+        const partial = {
+          fenPart: S.searchFenPart, sideToMove: S.searchSide,
+          bestMove: S.livePv[0], engineBestMove: S.livePv[0],
+          pv: S.livePv, scoreWhite: S.liveScore, depth: S.liveDepth || 0,
+          candidates: partialCands,
+        };
+        S.lastAnalysis = partial;
+        const lp0 = S.lastPlayed;
+        if (lp0 && !lp0.graded && lp0.beforeScore == null && lp0.boardBefore &&
+            boardToFenPart(lp0.boardBefore) === S.searchFenPart) {
+          lp0.beforeScore = partial.scoreWhite;
+          lp0.candidates = partial.candidates;
+          lp0.beforeDepth = partial.depth;
+          lp0.wasBest = partial.engineBestMove === lp0.uci;
+          gradeSameSearch(lp0);
+        }
+      }
       // A position change queued a fresh search. If the board changed only an
       // instant ago it may still be animating (a fast opponent/premove), so
       // let tick()'s settle debounce start the search instead of racing it
@@ -2218,7 +2922,7 @@ function engineCandidateUrls() {
         urls.push({ url: chrome.runtime.getURL('engine/sf19-lite.js'), timeout: 9000, tier: 'sf19' });
     } catch (e) {}
   };
-  if (beastModeEnabled) {
+  if (beastModeEnabled || humanModeEnabled) {
     // BEAST candidates (raced in parallel by initEngine, early exit):
     //  - SF19 tier: the bundled Stockfish 19 NNUE (hosted via the engine-host
     //    iframe — content scripts cannot construct extension-URL workers),
@@ -2260,7 +2964,7 @@ function sendEngineOptions(w) {
   // mode: re-sending `Hash` on every move makes Stockfish reallocate/clear
   // the transposition table each search (with Beast's large hash that is a
   // long, silent stall — exactly the "stuck at analyzing" symptom).
-  const key = beastModeEnabled ? 'beast' : 'normal';
+  const key = humanModeEnabled ? 'human' : beastModeEnabled ? 'beast' : 'normal';
   if (w && w.__ccOptKey === key) { w.postMessage('isready'); return; }
   if (w) { try { w.__ccOptKey = key; } catch (e) {} }
   //  - UCI_LimitStrength false  => engine ignores any Elo cap entirely
@@ -2274,7 +2978,7 @@ function sendEngineOptions(w) {
   w.postMessage('setoption name Skill Level value 20');
   w.postMessage('setoption name Hash value ' + (beastModeEnabled ? 256 : 128));
   w.postMessage('setoption name Threads value 1');
-  w.postMessage('setoption name MultiPV value 1');
+  w.postMessage('setoption name MultiPV value 6');
   w.postMessage('isready');
 }
 
@@ -2474,7 +3178,7 @@ async function initEngine() {
     });
   });
   let engineReady = null;
-  if (beastModeEnabled) {
+  if (beastModeEnabled || humanModeEnabled) {
     engineReady = await raceCandidates(candidates.filter(c => c.tier === 'sf19'));
     if (!engineReady) engineReady = await raceCandidates(candidates.filter(c => c.tier !== 'sf19'));
   } else {
@@ -2589,7 +3293,7 @@ function startSearch() {
   S.pendingAnalysis = false;
   S.fastStopped = false;
   clearTimeout(S.stopWatchdog);
-  S.livePv = []; S.liveScore = null; S.liveDepth = 0;
+  S.livePv = []; S.liveScore = null; S.liveDepth = 0; S.liveLines = {};
   const depthLive = document.getElementById('cc-live-depth');
   if (depthLive) depthLive.textContent = '';
   // If this search is for OUR turn, the headline should say Analyzing (it may
@@ -2604,7 +3308,7 @@ function startSearch() {
   // table on every move is a silent multi-second stall.
   sendEngineOptions(engine);
   engine.postMessage('position fen ' + fen);
-  const goCmd = buildGoCommand({ fast: fastModeEnabled, beast: beastModeEnabled, mode: S.mode, autoplay: autoplayEnabled, depth: effectiveDepth() });
+  const goCmd = buildGoCommand({ fast: fastModeEnabled, beast: beastModeEnabled, human: humanModeEnabled, mode: S.mode, autoplay: autoplayEnabled, depth: effectiveDepth() });
   engine.postMessage(goCmd);
   console.log('[ChessCheat] Analyzing', fen, '|', goCmd);
 
@@ -2658,10 +3362,63 @@ function finishAnalysis(bestMove) {
   S.stallCount = 0;
   const prevScoreWhite = S.lastAnalysis ? S.lastAnalysis.scoreWhite : null;
   const scoreWhite = S.liveScore;
+  const engineBestMove = bestMove;
+  let humanPick = null;
+  let pickedScoreWhite = scoreWhite;
+  // MultiPV candidate lines from this search, best-first. Stored on the
+  // analysis so the NEXT move can be graded same-search (best-vs-played from
+  // one search — the open-source/Lichess-style method, and far more stable
+  // than comparing two independent searches' evals).
+  const candLinesAll = (S.liveLines ? Object.values(S.liveLines)
+    .filter(l => l && l.pv && l.pv.length)
+    .map(l => ({ uci: l.pv[0], scoreWhite: l.scoreWhite, pv: l.pv })) : []);
+  if (candLinesAll.length && !candLinesAll.some(c => c.uci === bestMove))
+    candLinesAll.push({ uci: bestMove, scoreWhite, pv: S.livePv && S.livePv.length ? S.livePv : [bestMove] });
+  candLinesAll.sort((a, b) => {
+    const x = scoreForColor(a.scoreWhite, S.sideToMove) || 0;
+    const y = scoreForColor(b.scoreWhite, S.sideToMove) || 0;
+    return y - x;
+  });
+  if (humanModeEnabled && S.liveLines) {
+    // Sample like a human of the chosen Elo from the MultiPV candidates
+    // (see humanPickMove). The engine still searched at full strength; the
+    // pick — and therefore the explained/played move — is the human one.
+    const candLines = candLinesAll;
+    if (candLines.length > 1) {
+      const cpOf = (c) => { const v = scoreForColor(c.scoreWhite, S.sideToMove); return v == null ? null : v * 100; };
+      const cps = candLines.map(cpOf).filter(v => v != null);
+      const bestCpHere = cps.length ? Math.max(...cps) : 0;
+      const complexity = cps.length
+        ? Math.min(1, Math.max(0, (cps.filter(cp => Math.abs(bestCpHere - cp) <= 50).length - 1) / 5))
+        : 0.5;
+      // Time trouble makes humans sloppier: feed the picker's pressure term
+      // from the actual clocks when they can be read.
+      const clocksPick = readClocks();
+      let timePressure = 0;
+      if (clocksPick.mineMs != null) {
+        if (clocksPick.mineMs < 20000) timePressure = 1;
+        else if (clocksPick.mineMs < 60000) timePressure = 0.6;
+        else if (clocksPick.mineMs < 180000) timePressure = 0.3;
+        if (clocksPick.oppMs && clocksPick.mineMs < clocksPick.oppMs * 0.5)
+          timePressure = Math.max(timePressure, 0.7);
+      }
+      humanPick = humanPickMove({
+        boardBefore: S.board, side: S.sideToMove, candidates: candLines,
+        elo: humanElo, complexity, timePressure,
+      });
+      if (humanPick && humanPick.uci) {
+        bestMove = humanPick.uci;
+        const line = candLines.find(c => c.uci === bestMove);
+        if (line) { pickedScoreWhite = line.scoreWhite || scoreWhite; S.livePv = line.pv; }
+      }
+    }
+  }
   S.analysis = {
     fenPart: S.fenPart, sideToMove: S.sideToMove, bestMove,
+    engineBestMove, humanPick: humanPick ? { collapsed: !!humanPick.collapsed, lossCp: humanPick.lossCp } : null,
     pv: (S.livePv && S.livePv.length ? S.livePv : [bestMove]),
-    scoreWhite, depth: effectiveDepth(),
+    scoreWhite, depth: S.liveDepth || effectiveDepth(),
+    candidates: candLinesAll.map(c => ({ uci: c.uci, scoreWhite: c.scoreWhite, pv: c.pv })),
   };
   const boardBefore = S.board;
   const yourTurn = isYourTurn();
@@ -2669,7 +3426,7 @@ function finishAnalysis(bestMove) {
   // --- main move explanation ("why we/they should play this") ---
   const main = explainMove({
     boardBefore, uci: bestMove, pv: S.analysis.pv,
-    scoreWhiteBefore: scoreWhite, scoreWhiteAfter: scoreWhite,
+    scoreWhiteBefore: pickedScoreWhite, scoreWhiteAfter: pickedScoreWhite,
     mover: S.sideToMove, depth: effectiveDepth(),
   });
   const bestEl = document.getElementById('cc-best-move');
@@ -2733,7 +3490,8 @@ function finishAnalysis(bestMove) {
   applyHighlights(bestMove);
   S.lastAnalysis = S.analysis;
   console.log('[ChessCheat] Analysis done:', bestMove, '| your turn:', yourTurn,
-    '| autoplay:', autoplayEnabled, '| beast:', beastModeEnabled);
+    '| autoplay:', autoplayEnabled, '| beast:', beastModeEnabled,
+    humanModeEnabled ? '| human ~' + humanElo + (engineBestMove !== bestMove ? ' (engine best was ' + engineBestMove + ')' : '') : '');
   maybeAutoplay();
 }
 
@@ -2800,9 +3558,11 @@ function tick() {
     // the same player, so the side to move simply stays as it was.
     if (S.mode === 'game' && S.board && detectDoublePly(S.board, newBoard)) {
       S.preAmbiguousBoard = null; // clean two-ply read: transient chain over
+      S.oppTurnStartedAt = 0; // two plies at once: no clean pace sample
       S.turnConfirmed = true; S.turnSource = 'double-ply';
       S.oppLast = null;
       S.lastPlayed = null; setMoveBadge(null); // two plies: cannot grade one move
+      S.uciHistory = []; S.historyFromStart = false; // missed a ply: no book claims
       const card = document.getElementById('cc-opp-last-card');
       if (card) card.style.display = 'none';
       console.log('[ChessCheat] Double ply detected (premove/fast reply) — side to move stays', S.sideToMove);
@@ -2812,6 +3572,13 @@ function tick() {
       S.sideToMove = oppColor(diff.mover); // THE reliable turn update
       S.turnConfirmed = true; S.turnSource = 'diff';
       console.log('[ChessCheat] Move detected:', diff.uci, 'by', diff.mover, '→ side to move', S.sideToMove);
+      noteOpponentPace(diff.mover, now);
+      // Opening-book history: only trustworthy when this game was observed
+      // from the start position (a mid-game attach never claims "Book").
+      if (S.historyFromStart) {
+        S.uciHistory.push(diff.uci);
+        if (S.uciHistory.length > 20) S.historyFromStart = false;
+      }
       // Remember the move so the on-board quality badge can be graded as soon
       // as the engine finishes the position that this move created. The
       // pre-move eval is only valid if the last completed analysis was of
@@ -2824,9 +3591,15 @@ function tick() {
       setMoveBadge(null);
       S.lastPlayed = {
         uci: diff.uci, mover: diff.mover, boardBefore: S.board,
-        beforeScore, wasBest: !!(prevAnalysis && prevAnalysis.bestMove === diff.uci),
+        beforeScore, wasBest: !!(prevAnalysis && prevAnalysis.engineBestMove === diff.uci),
+        candidates: prevAnalysis ? (prevAnalysis.candidates || null) : null,
+        beforeDepth: prevAnalysis ? (prevAnalysis.depth || 0) : 0,
+        book: S.historyFromStart && isBookMove(S.uciHistory),
         resultFen: fenPart, graded: false,
       };
+      // Same-search grade right now (no waiting for the next search, which a
+      // fast opponent move would abort before it could finish).
+      gradeSameSearch(S.lastPlayed);
       if (diff.mover !== S.yourColor) {
         // Opponent (or puzzle bot) just moved: explain WHY they played it.
         const provisional = explainMove({
@@ -2848,6 +3621,8 @@ function tick() {
       // here (the old bug): re-derive everything for this position.
       S.yourColor = S.bottomColor; // solver/player colour for THIS puzzle
       S.preAmbiguousBoard = null;
+      S.oppPaceMs = null; S.oppTurnStartedAt = 0; // new game/puzzle: pace re-learns
+      S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
       S.oppLast = null;
       S.lastPlayed = null; setMoveBadge(null); // brand-new position: no previous move here
       const card = document.getElementById('cc-opp-last-card');
@@ -2965,10 +3740,23 @@ function tick() {
       S.turnConfirmed = true; S.turnSource = 'diff';
       console.log('[ChessCheat] Settled move recovered:', settledDiff.uci, 'by', settledDiff.mover,
         '→ side to move', S.sideToMove);
+      noteOpponentPace(settledDiff.mover, now);
+      if (S.historyFromStart) {
+        S.uciHistory.push(settledDiff.uci);
+        if (S.uciHistory.length > 20) S.historyFromStart = false;
+      }
+      const prevSettled = (S.lastAnalysis &&
+        S.lastAnalysis.fenPart === boardToFenPart(cleanBoard)) ? S.lastAnalysis : null;
       S.lastPlayed = {
         uci: settledDiff.uci, mover: settledDiff.mover, boardBefore: cleanBoard,
-        beforeScore: null, wasBest: false, resultFen: S.fenPart, graded: false,
+        beforeScore: prevSettled ? prevSettled.scoreWhite : null,
+        wasBest: !!(prevSettled && prevSettled.engineBestMove === settledDiff.uci),
+        candidates: prevSettled ? (prevSettled.candidates || null) : null,
+        beforeDepth: prevSettled ? (prevSettled.depth || 0) : 0,
+        book: S.historyFromStart && isBookMove(S.uciHistory),
+        resultFen: S.fenPart, graded: false,
       };
+      gradeSameSearch(S.lastPlayed);
       S.analysis = null;
       S.needsAnalysis = true;
       updateBadges();
@@ -3009,6 +3797,7 @@ function tick() {
     }
   }
   maybeAutoplay();
+  checkRankPush();
   renderHighlightBoxes(); // keep the suggestion boxes glued to the board
   renderEvalRail();       // …and the eval rail sized to the board
   renderMoveBadge();      // …and the move-quality badge pinned to its square
@@ -3043,6 +3832,9 @@ async function startAnalysis() {
   S.lastPlayed = null; setMoveBadge(null);
   S.lastAutoplayedKey = null; S.playScheduledFor = null; S.playing = false; S.playingSince = 0; S.lastAutoplayFailAt = 0;
   S.preAmbiguousBoard = null;
+  S.oppPaceMs = null;
+  S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
+  S.oppTurnStartedAt = isYourTurn() ? 0 : Date.now(); // opponent moves first: start timing them now
   S.needsAnalysis = false;
   S.lastChangeAt = Date.now(); S.clockCheckAt = 0;
   console.log('[ChessCheat] Start — mode:', S.mode, '| bottom:', S.bottomColor,
@@ -3054,11 +3846,16 @@ async function startAnalysis() {
 
   if (getPlays) clearInterval(getPlays);
   getPlays = setInterval(tick, 150);
+  // Remember the session: if Chess.com reloads/navigates after Rank Push
+  // clicks New Game (common in bot games), the fresh content script resumes
+  // analysis automatically instead of dropping back to "Start analysis".
+  try { localStorage.setItem('cc-session', JSON.stringify({ running: true, at: Date.now() })); } catch (e) {}
   return { status: true };
 }
 
 function stopAnalysis() {
   hackRunning = false;
+  try { localStorage.removeItem('cc-session'); } catch (e) {}
   if (getPlays) { clearInterval(getPlays); getPlays = null; }
   S.searching = false;
   S.stopRequested = false;
@@ -3131,6 +3928,13 @@ function initialize() {
   const fastStatus = document.getElementById('cc-fast-status');
   const beastToggle = document.getElementById('cc-beast-toggle');
   const beastStatus = document.getElementById('cc-beast-status');
+  const humanToggle = document.getElementById('cc-human-toggle');
+  const humanStatus = document.getElementById('cc-human-status');
+  const humanEloInput = document.getElementById('cc-human-elo');
+  const humanEloStatus = document.getElementById('cc-human-elo-status');
+  const humanEloRow = document.getElementById('cc-human-elo-row');
+  const rankPushToggle = document.getElementById('cc-rankpush-toggle');
+  const rankPushStatus = document.getElementById('cc-rankpush-status');
   const badgesToggle = document.getElementById('cc-move-badges-toggle');
   const badgesStatus = document.getElementById('cc-move-badges-status');
   const evalBarToggle = document.getElementById('cc-evalbar-toggle');
@@ -3149,18 +3953,31 @@ function initialize() {
         ? 'On — SF19 NNUE, 2.5s/move'
         : 'On — SF19 NNUE, 5s/move')
       : 'Off — use Fast or depth';
+    if (humanToggle) humanToggle.checked = humanModeEnabled;
+    if (humanStatus) humanStatus.textContent = humanModeEnabled
+      ? 'On — plays like ~' + humanElo + ', mistakes included'
+      : 'Off';
+    if (humanEloInput) humanEloInput.value = humanElo;
+    if (humanEloStatus) humanEloStatus.textContent = '~' + humanElo;
+    if (humanEloRow) humanEloRow.classList.toggle('cc-disabled', !humanModeEnabled);
+    if (rankPushToggle) rankPushToggle.checked = rankPushEnabled;
+    if (rankPushStatus) rankPushStatus.textContent = rankPushEnabled
+      ? 'On — new game in the same mode after each game'
+      : 'Off';
     // NOTE: the slider is NEVER disabled. In Fast/Beast mode it is only
     // dimmed; dragging it switches those modes off (see slider handler), so
     // it can never feel "stuck" — the previous disabled+pointer-events:none
     // combo is exactly what made it immovable.
-    if (depthControl) depthControl.classList.toggle('cc-disabled', fastModeEnabled || beastModeEnabled);
+    if (depthControl) depthControl.classList.toggle('cc-disabled', fastModeEnabled || beastModeEnabled || humanModeEnabled);
     if (depthDisplay) depthDisplay.textContent =
-      beastModeEnabled ? 'Beast' : fastModeEnabled ? 'Fast' : String(globalDepth);
-    if (engineLabel) engineLabel.textContent = beastModeEnabled
-      ? 'Stockfish 19 NNUE · Beast mode (max Elo)'
-      : fastModeEnabled
-        ? 'Stockfish · Fast mode (max Elo, time-limited)'
-        : 'Stockfish · max Elo · depth ' + globalDepth;
+      humanModeEnabled ? 'Human' : beastModeEnabled ? 'Beast' : fastModeEnabled ? 'Fast' : String(globalDepth);
+    if (engineLabel) engineLabel.textContent = humanModeEnabled
+      ? 'Stockfish · Human mode (~' + humanElo + ', sampled from top lines)'
+      : beastModeEnabled
+        ? 'Stockfish 19 NNUE · Beast mode (max Elo)'
+        : fastModeEnabled
+          ? 'Stockfish · Fast mode (max Elo, time-limited)'
+          : 'Stockfish · max Elo · depth ' + globalDepth;
   }
 
   toggleBtn.addEventListener('click', async () => {
@@ -3179,15 +3996,30 @@ function initialize() {
 
   if (fastToggle) fastToggle.addEventListener('change', (e) => {
     fastModeEnabled = e.target.checked;
-    if (fastModeEnabled) beastModeEnabled = false; // Fast and Beast are exclusive
+    if (fastModeEnabled) { beastModeEnabled = false; humanModeEnabled = false; } // modes are exclusive
     saveSettings();
     syncFastUI();
     if (hackRunning && S.fenPart) requestAnalysis(); // re-analyse with new budget
   });
 
+  if (humanToggle) humanToggle.addEventListener('change', (e) => {
+    humanModeEnabled = e.target.checked;
+    if (humanModeEnabled) { fastModeEnabled = false; beastModeEnabled = false; } // Human supersedes both
+    saveSettings();
+    syncFastUI();
+    if (hackRunning && S.fenPart) requestAnalysis(); // re-search with MultiPV candidates
+  });
+
+  if (humanEloInput) humanEloInput.addEventListener('input', (e) => {
+    humanElo = Math.max(400, Math.min(2400, parseInt(e.target.value, 10) || 1200));
+    if (humanEloStatus) humanEloStatus.textContent = '~' + humanElo;
+    if (humanStatus && humanModeEnabled) humanStatus.textContent = 'On — plays like ~' + humanElo + ', mistakes included';
+    saveSettings();
+  });
+
   if (beastToggle) beastToggle.addEventListener('change', async (e) => {
     beastModeEnabled = e.target.checked;
-    if (beastModeEnabled) fastModeEnabled = false; // Beast supersedes Fast
+    if (beastModeEnabled) { fastModeEnabled = false; humanModeEnabled = false; } // Beast supersedes Fast/Human
     saveSettings();
     syncFastUI();
     if (!hackRunning || !S.fenPart) return;
@@ -3209,6 +4041,7 @@ function initialize() {
     // the toggles in syncFastUI reflect it). Elo stays at max either way.
     if (fastModeEnabled) fastModeEnabled = false;
     if (beastModeEnabled) beastModeEnabled = false;
+    if (humanModeEnabled) humanModeEnabled = false;
     globalDepth = parseInt(e.target.value, 10);
     depthDisplay.textContent = globalDepth;
     fill.style.width = (globalDepth / 40 * 100) + '%';
@@ -3226,11 +4059,19 @@ function initialize() {
     if (autoplayEnabled) maybeAutoplay();
   });
 
+  if (rankPushToggle) rankPushToggle.addEventListener('change', (e) => {
+    rankPushEnabled = e.target.checked;
+    if (!rankPushEnabled) { S.rankPushPendingAt = 0; }
+    saveSettings();
+    syncFastUI();
+    if (rankPushEnabled) checkRankPush(); // act immediately if a game-over modal is already up
+  });
+
   if (badgesToggle) badgesToggle.addEventListener('change', (e) => {
     moveBadgesEnabled = e.target.checked;
     saveSettings();
     if (badgesStatus) badgesStatus.textContent = moveBadgesEnabled
-      ? 'On — brilliant, best, blunder… on the piece'
+      ? 'On — Chess.com-style grades on the moved piece'
       : 'Off';
     if (moveBadgesEnabled) renderMoveBadge();
     else clearMoveBadge();
@@ -3247,6 +4088,32 @@ function initialize() {
 
   syncFastUI();
   updateBadges();
+
+  // Rank Push runs on its own timer so tick() early-returns at game end
+  // (new-position handling, promotion guard, …) can't starve it.
+  setInterval(checkRankPush, 800);
+
+  // Auto-resume a remembered session (Rank Push clicks New Game → Chess.com
+  // may reload the board page → fresh content script). Without this the
+  // panel resets to "Start analysis" on the new game and Rank Push/autoplay
+  // silently stop working until the user presses Start again.
+  let sessionRunning = false;
+  try { sessionRunning = !!(JSON.parse(localStorage.getItem('cc-session') || '{}').running); } catch (e) {}
+  if (sessionRunning) {
+    const resume = (attempt) => {
+      if (hackRunning) return;
+      startAnalysis().then(result => {
+        if (result.status) {
+          hackRunning = true;
+          updateUIState(true);
+          console.log('[ChessCheat] Auto-resumed analysis after navigation');
+        } else if (attempt === 0) {
+          setTimeout(() => resume(1), 2500); // board may not be ready yet; one retry
+        }
+      }).catch(() => { if (attempt === 0) setTimeout(() => resume(1), 2500); });
+    };
+    resume(0);
+  }
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initialize);

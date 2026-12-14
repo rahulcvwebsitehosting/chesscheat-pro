@@ -1,0 +1,386 @@
+# Human-Mode Research: How Players at Different Ratings Actually Play
+
+_Compiled 13 Dec 2026 for the future Human Mode feature of ChessCheat Pro._
+_Purpose: give whoever implements Human Mode hard numbers — not vibes — for how humans at each level actually move, blunder, open, and think._
+
+> **Reading notes**
+>
+> - Ratings below are mostly **Chess.com rapid** unless marked Lichess. The two scales are not identical (Lichess runs higher, especially at beginner level), so treat bands as skill tiers, not exact conversions.
+> - "Blunder" is defined differently by every source: Chess.com Game Review classes, a 300cp loss, a ≥12% win-chance loss, a ≥20% win-chance loss, etc. Wherever a number appears, its definition is noted. **Never compare numbers across definitions directly.**
+> - Items marked **[estimate]** are my synthesis for design use, not published measurements.
+> - Bullet numbers are dramatically worse than rapid at the same rating. Almost all solid data below is rapid/blitz unless stated.
+
+---
+
+## 1. Executive summary
+
+1. **Games are decided by one collapse, not by average play.** In 3,540 engine-analysed rapid games (Chess DNA, Stockfish 17 depth 18), the average game's single worst move costs **754cp under 600 Elo and still 506cp (a rook) at 1500+**. Decisive blunders per game fall from **1.66 → 0.90** between those bands — they halve, they never vanish. Even 1500+ players average ~0.9 game-losing mistakes per game.
+2. **Accuracy rises only slowly with rating.** GM Larry Kaufman's study of Chess.com 10+0 rapid (ChessRank summary): 400 Elo ≈ **68.8%** accuracy, 1000 ≈ **75.7%**, 1600 ≈ **80.6%**, 2000 ≈ **83.9%**, 2400 ≈ **89.2%**. Rule of thumb: **~1 accuracy point ≈ 100 Elo**. White averages ~1.1 accuracy points more than Black.
+3. **Attenuated Stockfish is not human.** The Maia study (KDD 2020) found depth-limited Stockfish matches human moves only **35–40%** of the time, and *every* depth curve matches stronger humans better than weaker ones — weakening by depth just adds noise to engine chess. Maia nets trained on human games at each level exceed **50%** move-matching at their own level; Maia-2 reports **53.25%** macro move-prediction accuracy. There is a hard ceiling: the same human in the same position often plays a different move, so ~53% is near the practical limit (personalised models reach ~65%).
+4. **Stronger players do not calculate much deeper.** Think-aloud studies (Gobet 1998): average calculated line depth is ~**5.0 half-moves for masters, 4.6 experts, 3.7 for Class A (≈1800–2000), 2.9 for Class B (≈1600–1800)** — about 0.6 half-moves per 200 Elo. The longest lines anyone reaches are ~8–9 half-moves. What separates masters is *which* candidate moves they consider first and how correctly they picture the end of the line (de Groot, 1965).
+5. **Mistake *types* change with rating more than mistake *counts* do.** Hanging pieces dominate below 1600 (still in 53% of player-games at 1200–1599, Wings Chess, 50k Lichess games). Quiet positional mistakes overtake hangings by 1200–1599 per-move. Missed pins **do not decline at all** across 1,200 Elo (1.78 → 1.81 per game, 100% of players tagged at every band — Chess DNA). Loud mistakes die; quiet ones survive.
+6. **Openings are part of the skill gap.** 1.e4 share falls with rating (**66.8%** of games in the 600 band → **59.7%** at 1800, TheOpeningClub/Lichess data) while 1.d4 rises (**19.6% → 26.5%**). Half of first mistakes arrive by move 6 (400–799), move 8 (800–1199), move 11 (1200–1599) (Wings Chess).
+7. **Brilliant moves are rare for everyone.** Community-reported rates cluster around **0.1–0.4% of moves** (roughly one per 10–30 games at most levels), with outliers claiming ~2%. Chess.com's definition requires a best/near-best move that is also a non-obvious sacrifice, so brilliant frequency is mostly a function of how often a position *offers* one.
+
+**Design consequence:** Human Mode should not be "Stockfish Skill Level 5". It should be a *choice model*: pick from the engine's top moves with probabilities shaped by rating band, position complexity, and time — with mistakes that look like the mistakes each band actually makes (hangings low, quiet slips high, pins everywhere).
+
+---
+
+## 2. Move quality by rating
+
+### 2.1 Average accuracy (Chess.com Game Review / CAPS2, rapid 10+0)
+
+Source: Kaufman, *Accuracy And Ratings On Chess.com* (Aug 2023), via ChessRank's table. Approximation that fits: **Rapid accuracy ≈ Rapid Elo / 100 + 64** (below 80% accuracy it overstates rating by ~100 Elo).
+
+| Rating | Avg accuracy | | Rating | Avg accuracy |
+|---:|---:|---|---:|---:|
+| 400 | 68.8% | | 1400 | ~78% |
+| 600 | ~70% | | 1600 | 80.6% |
+| 800 | ~72% | | 1800 | ~82% |
+| 1000 | 75.7% | | 2000 | 83.9% |
+| 1200 | ~76–77% | | 2200 | ~86% |
+| | | | 2400 | 89.2% |
+
+Caveats from the same study: accuracy is inflated by decided positions (going +10 → +7 still scores ~81% per move), short book-heavy games, and forcing sequences; it collapses under time pressure. ~50 games are needed before an individual's accuracy predicts their rating within ~50 Elo. Blitz/bullet at the same rating will be lower; use rapid numbers only for rapid.
+
+### 2.2 How often do they blunder?
+
+**Decisive blunders** (≥20% win-chance loss, Chess DNA, rapid, per player per game):
+
+| Band | Blunders/game | Per 100 moves | Avg worst-move cost |
+|---|---:|---:|---:|
+| Under 600 | 1.66 | 2.69 | 754cp (~a queen) |
+| 1500+ | 0.90 | 1.21 | 506cp (a rook) |
+
+Games get longer as players improve (61.5 → 74.5 moves), so per-move rates fall faster than per-game counts.
+
+**300cp blunders in bullet** (chessanalysis.co, both sides combined per game — do not compare with the row above): sub-500 players average **13.6/game**, and the count *rises* to **18.7/game at 1400–1700** because bullet games have ~2× the moves and no time to check anything. In bullet, "blunder" mostly means "didn't see a 1-move tactic," not "threw the game."
+
+**Per-move mistake rates** (Wings Chess, 50,000 Lichess games, 400–1599, mistake = ≥12% win-chance loss, Stockfish 16 @ ~12k nodes):
+
+- Hanging a piece: **0.47 per 10 moves** at 400–799 → **0.24 per 10 moves** at 1200–1599 (but still present in 53% of player-games at 1200–1599).
+- Quiet-move mistakes (nothing piece-sized lost, position spoiled): 0.22 → **0.30 per 10 moves** — they *overtake* hangings by 1200–1599.
+- Opening slips: 44% of player-games at 400–799 → 26% at 1200–1599.
+- Total mistakes per 10 moves by opening at 1200–1599 sits in a narrow band (0.79 Ruy Lopez … 0.98 Center Game), King's Gambit the outlier at 1.10 — i.e. at that level *the player*, not the opening, drives the mistake rate.
+
+### 2.3 Estimated classification mix per band **[estimate]**
+
+No publisher prints a full Best/Excellent/Good/Inaccuracy/Mistake/Blunder distribution by rating, so the table below is a design estimate constructed to be consistent with §2.1–2.2 (accuracy level, decisive-blunder counts, hanging-piece rates, and first-mistake timing). Treat ±5–8 points as uncertainty. Percentages are shares of **one player's moves** in rapid games.
+
+| Band | Best/Great | Excellent/Good | Inaccuracy | Mistake | Decisive blunder | Brilliant (per game) |
+|---|---:|---:|---:|---:|---:|---:|
+| 400–800 | 25–35% | 30–40% | 12–18% | 8–13% | ~2–3% of moves (1.66/game) | ~0.02–0.05 |
+| 800–1200 | 35–45% | 35–42% | 10–15% | 6–10% | ~1.5–2% of moves | ~0.05–0.15 |
+| 1200–1600 | 45–55% | 32–40% | 8–12% | 4–8% | ~1.2% of moves (→0.9/game at 1500+) | ~0.1–0.25 |
+| 1600–2000 | 55–65% | 28–35% | 6–10% | 3–6% | ~0.8–1.2% of moves | ~0.15–0.35 |
+| 2000–2400 | 65–75% | 22–30% | 4–8% | 2–4% | ~0.5–1% of moves | ~0.2–0.5 |
+
+Notes:
+- "Best" here means engine-top-move class moves; humans very often play the second/third-best move in quiet positions and lose almost nothing — that is why Excellent/Good stays large at every level while accuracy climbs slowly.
+- Brilliant requires the position to offer a sound sacrifice, so its rate is capped by opportunity, not just skill. A 2000+ player reporting 2.3% of moves as brilliant (Reddit anecdote) is an outlier; the cluster of reports is 0.1–0.4% of moves ≈ 0.05–0.2 per game.
+- At 400–800 the *first* mistake typically arrives by move ~6 (median): early moves are a large share of all damage (41% of mistakes at 400–799 happen in moves 1–10, vs 20% at 1200–1599).
+
+### 2.4 The shape of a collapse
+
+Chess DNA's central finding deserves quoting because it drives Human Mode design: average centipawn loss explains 72% of rating variance, accuracy only 31%. Translation: **rating is mostly "how big is your worst moment and how often does it happen," not "how clean is your average move."** A human-feeling bot must therefore have a realistic *tail* — occasional 300–900cp collapses — not just a worse average move. Rows of uniform 50cp slips feel robotic instantly.
+
+---
+
+## 3. Mistake taxonomy by band
+
+Sources: Wings Chess (50k games), Chess DNA (158 players, 9 tagged themes, per-move normalised), ChessTriage/BlackBox summaries.
+
+### 3.1 Themes and their trajectories (per move, <600 → 1800+)
+
+| Mistake theme | Change with rating | Behaviour |
+|---|---:|---|
+| Missed forks | **−77%** | First tactical mistake to die |
+| Hanging pieces | **−68%** per move (2.0 → 0.9 per game) | Dominant below 1600; still >50% of games at 1200–1599 |
+| Opening inaccuracies | **−50%** (4.3 → 2.9 per game) | Most common tagged theme at *every* band |
+| Missed skewers | −47% | Fades like forks |
+| Missed pins | **−25% per move, 0% per game (1.78 → 1.81)** | 100% of players tagged at every band — the mistake that won't die |
+| Middlegame tactics (per game) | rises 1.6 → 2.5 | Exposure effect: stronger players reach longer, tenser middlegames |
+| Endgame technique | rises per game | Same exposure effect; beginners rarely survive to have endgame technique |
+
+### 3.2 What it looks like at each level
+
+**400–800 (beginner)**
+- Hangs a piece in ~2 of 3 games; the queen is the most commonly hung piece at 400.
+- Falls for one-move traps on repeat: after 1.e4 e5 2.Qh5, **20%** play 2...g6?? (vs 6% at 800–1199, 2% at 1200–1599) and lose the rook to Qxe5+. Scholar's-mate patterns are live ammunition here.
+- First mistake by move ~6 in ~half of games; 41% of all mistakes occur in moves 1–10.
+- Only looks at checks/captures ("moves that visibly do something"); quiet developing moves and recaptures are often missed entirely.
+- Moves the same piece repeatedly, brings the queen out early, ignores king safety and back-rank patterns.
+
+**800–1200 (novice)**
+- Hanging pieces still in 59% of games; first mistake by ~move 8.
+- Most common losses shift to *walking into* the opponent's tactic (fork, pin, mate threat) rather than simply leaving a piece en prise.
+- Opening knowledge is slogan-deep: knows the first 2–3 moves and the trap, then improvises. 30% of mistakes in moves 1–10.
+- Recapture blindness: takes a piece, doesn't check the recapture square's defenders.
+
+**1200–1600 (intermediate)**
+- Hanging pieces still appear in 53% of games, but quiet-move mistakes (0.30/10 moves) now exceed hangings (0.24/10 moves) as the typical damage.
+- Missed winning tactics become a major theme (missed material wins in ~82% of players' recent games per BlackBox data) — they don't fall for tactics as often, they fail to *find* them.
+- First mistake by ~move 11; only 20% of mistakes are in moves 1–10 — the opening is now mostly survived.
+- King-safety and pawn-structure errors replace one-move hangs: weakened kingsides, pawn pushes in front of the king, opening the centre into a lead in development.
+- Opening choice barely changes mistake rate (0.79–0.98 per 10 moves across 25 openings) — knowledge is ~6–10 moves, then pattern play.
+
+**1600–2000 (advanced)**
+- One-move hangs are mostly gone; costliest errors are missed pins/skewers (flat across all levels), misjudged exchanges, and quiet positional concessions.
+- Middlegame calculation errors: stops one move early, ghost pieces (visualisation drift), mis-evaluates the end of a line.
+- Opening preparation is real (10–20 moves in a main line) but brittle: first novelty = think for minutes, then a practical mistake.
+- Endgame technique gaps are now visible (rook endings, pawn races) because games last longer.
+
+**2000–2400 (expert/ex-master online)**
+- Accuracy ~84–89% rapid; decisive blunder still ~0.9–1.2 per 100 moves.
+- Mistakes are predominantly *evaluation* errors in complex positions (exchange sacs misjudged, wrong pawn-break timing) and time-pressure collapses rather than tactical blindness.
+- Opening prep to move 20+ in pet lines; repertoire-driven.
+
+---
+
+## 4. Openings: what people actually play
+
+### 4.1 First moves (Lichess, TheOpeningClub analysis of millions of games)
+
+| White's 1st move | 600 band | 1000 | 1400 | 1800 |
+|---|---:|---:|---:|---:|
+| 1.e4 | **66.8%** | 66.0% | 63.5% | **59.7%** |
+| 1.d4 | 19.6% | 22.4% | 24.4% | **26.5%** |
+| 1.c4 / 1.Nf3 / others | ~13.6% | ~11.6% | ~12.1% | ~13.8% |
+
+(OpeningCraft's banded table is consistent: e4 67% → 57%, d4 21% → 28%, English 2% → 4%, Nf3 ~3–4% from <1200 to 1800+.) The pattern: **beginners play e4; stronger players diversify into d4 more, but e4 never stops being the majority.**
+
+### 4.2 Replies and popular systems
+
+- **vs 1.e4:** 1...e5 is still the most played reply (~36% of e4 games at the 1000 band) despite scoring poorly (~47%). **Sicilian (1...c5)** is the most popular *named* defence (~13.9% of all games around 1600–2199). Caro-Kann (1...c6) and French (1...e6) follow; Scandinavian (1...d5) and Pirc/Modern are beginner favourites.
+- **vs 1.d4:** ...d5 and ...Nf6 dominate; the **London System** (2.Bf4) is everywhere at club level because it needs almost no memorisation. King's Indian structures appear from ~1200 up.
+- **2.Bc4 (Italian)** is the single most frequent third move for White in the 1000–1199 band — and scores *less* (53.0%) than the alternatives actually chosen less often.
+
+### 4.3 How openings score by band (Lichess 2013–2025, 6.4B-game opening book, WhyThisMove)
+
+Scores are the choosing side's points share; bands are average player rating.
+
+White choices:
+
+| Opening | 1000–1199 | 1400–1599 | 1800–1999 | 2200–2499 | 2500+ |
+|---|---:|---:|---:|---:|---:|
+| Queen's Gambit | 55.0 | 55.1 | 54.2 | 53.3 | 52.9 |
+| Scotch | 54.7 | 55.3 | 54.4 | 52.4 | 50.9 |
+| London System | 54.7 | 53.9 | 53.0 | 52.8 | 54.1 |
+| King's Gambit | 54.5 | **55.4** | 52.4 | 49.3 | 50.4 |
+| Ruy Lopez | 53.4 | 53.2 | 53.7 | 51.9 | 50.8 |
+| Italian | 53.0 | 52.6 | 52.0 | 50.7 | 51.3 |
+| English | 52.3 | 52.8 | 52.7 | 52.7 | 52.8 |
+
+Black replies to 1.e4 (Black's score): Caro-Kann 50.7 → 51.3 → 50.3 → 48.3 → 47.7 (best-scoring reply below 1600); Sicilian 50.6 → 50.8 → 49.8 → 48.5 → 47.4; French ~50 → 47.4; Scandinavian 48.6 → 49.6 → 48.2; Alekhine 47.0 → 49.4 → **51.2** → 49.2 → 48.4 (bottom at beginner, top at 1800–1999); 1...e5 stuck at ~47% despite being most played.
+
+Black replies to 1.d4: King's Indian reaches 50.1% only at 1000–1199, then slides to 46.4% at 2500+; QGA is the worst-scoring choice at club level (42.3% at 1400–1599) but hits 50.0% at 2500+; nothing else reaches 50% between 1200–2499.
+
+Takeaways for Human Mode:
+- **Trap/gambit openings overperform at low bands** (King's Gambit 55.4% at 1400–1599 → 49.3% at 2200–2499; Alekhine reverse) because opponents fall for them, not because they're sound.
+- The most-played reply (1...e5) is *not* the best-scoring — popularity is driven by what people were taught first.
+- London/Italian/Scandinavian are the club-level defaults; QGD/KID/Nimzo-style main lines grow with rating.
+
+### 4.4 Book depth
+
+- Maia's evaluation deliberately discards the first 10 ply as "memorised opening moves" across 1100–1900 — a reasonable cross-level approximation of book length.
+- First-mistake medians (move 6 / 8 / 11 by band) suggest effective book knowledge doubles roughly every rating tier: ~3 moves (<800), ~5 (800–1199), ~8–10 (1200–1599), 10–20 moves (1600+, main lines).
+- After leaving book, mistake rate jumps — Human Mode openings should be played from a weighted book for the band's depth, then switch to the choice model (§7).
+
+---
+
+## 5. How humans actually decide (cognition)
+
+- **Candidate generation is the skill.** de Groot (1965): grandmasters did not search deeper or broader than strong experts; their *first* candidate move was usually the right one. Expertise = pattern library (Chase & Simon chunks) built from feedback.
+- **Measured calculation depth is small** (Gobet 1998, think-aloud): masters 5.0, experts 4.6, Class A (~1800–2000) 3.7, Class B (~1600–1800) 2.9 half-moves on average; slope ≈ 0.6 half-moves per 200 Elo. Maximum lines: ~9 half-moves (masters) vs ~8 (everyone else). Carlsen's "sometimes 15–20" refers to forced lines where each side has one sensible move.
+- **Reliable depth < maximum depth.** Most errors in a calculated line are visualisation failures (ghost pieces, pieces left behind, lines that opened) and stopping one move early — not failures to search far.
+- **Beginners search checks and captures first** and often only those. Stronger players add quiet improving moves, prophylaxis, and opponent-threat checks ("what just changed?").
+- **Time pressure is a blunder multiplier.** GMs: ~5 blunders/1000 moves classical vs ~7/1000 rapid (Chabris & Hearst). Online, each step up in time control is worth ~1–2% accuracy at the same rating (Chess.com internal data via blog). Moves played with seconds left are where the 500cp collapses live.
+- **Move-time allocation:** think time tracks position complexity and how many candidate moves are close — humans spend long on critical decisions and blitz out book moves/recaptures. A bot that thinks a constant 800ms every move reads as a machine instantly.
+
+---
+
+## 6. What the human-like-engine literature says
+
+- **Maia (McIlroy-Young et al., KDD 2020):** AlphaZero-style nets trained per rating bin (1100–1900, Lichess). Maia 1100 already matches >50% of 1100-rated human moves, and matches its *own* level better than neighbouring levels. Depth-limited Stockfish matches only 35–40% of human moves at every level and improves monotonically with player rating — attenuated engines "play regular Stockfish chess with a lot of noise mixed in."
+- **Maia-2 (2024):** one skill-conditioned network; macro move-matching **53.25%** (Skilled ≤1600: 51.72%; Advanced 1600–2000: 54.15%; Masters: 53.87% as summarised in later work), ~2 points above Maia-1. Personalised models (trained toward one player's tendencies) reach ~65%, which is close to the consistency ceiling of humans themselves.
+- **Stockfish Skill Level / UCI_Elo:** officially implemented by having the engine *deliberately pick suboptimal moves* from its MultiPV list (Skill Level 0–20; UCI_Elo 1320–3190 maps onto fractional Skill). It produces engine-strength-shaped mistakes: e.g. randomly hanging a piece in a calm equal position at any time control — the opposite of the human error distribution in §3.
+- Practical implication: **there is no skill setting that yields human-like play.** Human Mode needs its own move-choice layer on top of a full-strength MultiPV search.
+
+---
+
+## 7. Design spec for Human Mode (derived from the data above)
+
+### 7.1 Core architecture (recommended)
+
+1. **Search full strength, MultiPV 5–10**, shortlist candidates with their evals.
+2. **Score each candidate with a human prior** before sampling:
+   - Bonus: captures and checks (big at <1200, moderate above), recaptures (near-reflex at all levels), pawn moves that open lines, developing moves in the opening, moves a typical player of this band actually plays (book frequency).
+   - Bonus: "obvious" moves — the move you spot in the first 2 seconds. Penalty: moves only visible after long calculation (quiet only-move); penalty grows as band decreases.
+   - Penalty: best-move-only moves that contradict the previous move's idea (humans keep plans; engines happily reverse).
+3. **Sample the move** from those weighted candidates so the *centipawn-loss distribution matches the band* (§7.3), not so the pick is uniformly random among errors. Most moves (60–90%) should be the engine's top choice or a near-equal alternative — humans at every level play mostly-good moves; the rating lives in the tail.
+4. **Correlate errors with context:** error probability rises with position complexity (many moves within 50cp), low time remaining, after a surprising opponent move (not in the bot's predicted candidates), and late in long games. In simple/forced positions the same bot should be near-perfect at *every* band.
+5. **Mistake-type targeting by band:** hang a piece (≤1600 likelihood high), walk into a fork/pin (800–1600), miss a pin (flat, all bands), quiet positional concession (≥1600), missed winning tactic (1200+). Never inject "random knight retreat to a random square" — that's the Stockfish-skill tell.
+6. **Trusted-depth model:** cap effective reasoning by band — eval noise ±(band parameter) applied to candidate scores, growing with the tactical depth the move requires. A 1600 bot should *find* the tactic a 2400 finds only sometimes, and mis-evaluate the end of its own lines.
+
+### 7.2 Opening behaviour per band
+
+- Weighted book: 1.e4 share ~67% (<800) → ~60% (1800) **[use §4.1]**; replies weighted by actual popularity (e5 most common despite score), not by engine preference.
+- Book depth by band (§4.4): ~6 ply (<800), ~10 ply (800–1200), ~16 ply (1200–1600), 20–30 ply (1600+).
+- Include band-appropriate trap fall-through rates (e.g. Qh5 trap: fall for 2...g6?? with p≈0.20 / 0.06 / 0.02 by band) — this is what makes low-band games *feel* like low-band games.
+
+### 7.3 Parameter targets per band **[design estimates from §2–§5]**
+
+| Parameter | 400–800 | 800–1200 | 1200–1600 | 1600–2000 | 2000–2400 |
+|---|---:|---:|---:|---:|---:|
+| Target avg accuracy (rapid) | ~70% | ~74% | ~78% | ~82% | ~86% |
+| Decisive blunders / game | ~1.6 | ~1.3 | ~1.0 | ~0.8 | ~0.6 |
+| P(top engine move) | 0.30 | 0.42 | 0.52 | 0.62 | 0.72 |
+| Median CPL | ~55cp | ~40cp | ~28cp | ~18cp | ~12cp |
+| P90 CPL (tail) | ~350cp | ~250cp | ~180cp | ~120cp | ~80cp |
+| Trusted calc depth (half-moves) | 1–2 | 2 | 2–3 | 3–4 | 4–5 |
+| Book depth (ply) | ~6 | ~10 | ~16 | ~24 | ~30 |
+| Think-time shape | fast book/recaptures, bursts, instant blunders | mostly fast, occasional long think | | | |
+| Brilliant rate / game | ~0.03 | ~0.08 | ~0.15 | ~0.25 | ~0.4 |
+
+Acceptance test idea: self-play samples per band and compare accuracy, blunders/game, and first-mistake timing against §2; sample a few hundred positions and sanity-check move overlap with the top-k (humans ~50% top-1 match at their level is the Maia-2 ceiling — target *below* that for weak bands, not above).
+
+### 7.4 Timing model (so it doesn't feel robotic)
+
+- Book moves and forced recaptures: near-instant (with small jitter).
+- Think time ∝ number of candidate moves within ~50cp and position volatility; cap by band (weak bands spend their long thinks *less* productively — longer doesn't mean deeper).
+- After making a mistake, humans often blitz the next move (tilt) or overthink — either is more human than constant timing. Keep it subtle.
+- Premoves only for recaptures/forced moves at higher bands; never premove in a way that ignores a check.
+
+### 7.5 Anti-patterns to avoid
+
+- Stockfish Skill Level / UCI_Elo as the humaniser (alien, context-free errors; Maia study).
+- Uniform random move injection (destroys the mostly-good-move bulk of human play).
+- Perfect endgame technique below 1800 (humans' endgame errors are common precisely because games last longer at high level).
+- Constant think time, always finding the only move, never repeating a position, never playing a trap it knows.
+- Mouse slips / misclicks as a feature unless explicitly requested — real misclicks exist at low levels but they read as bugs, not humanity.
+
+---
+
+## 8. Caveats and data conflicts
+
+- **Definitions dominate the numbers.** Bullet 300cp "blunders" (13.6–18.7/game, both sides) vs rapid decisive blunders (0.9–1.66/game, one side) differ by an order of magnitude purely from threshold + time control + counting both sides.
+- **Accuracy is game-context-sensitive** (decided positions inflate it). Kaufman's table is the cleanest public accuracy-by-rating source found; treat single-game accuracy as nearly meaningless.
+- **Brilliant/Great frequencies are anecdotal.** No publisher found; rates in §2.3 are reasoned estimates from Chess.com's definition (best move + sound sacrifice) and community reports (0.1–0.4% of moves typical).
+- **Opening shares** come from Lichess-scale datasets (TheOpeningClub, OpeningCraft, WhyThisMove's 6.4B-game Lichess book) — Chess.com pools differ somewhat (more d4/Nf3 at some levels) but the *shape* (e4 majority declining with rating) is consistent.
+- **Rating scales:** Lichess ≳ Chess.com, gap widest at the bottom. Band boundaries in this doc are tiers, not point conversions.
+- Template risk: several 2026-dated sources (Chess DNA, Wings Chess, WhyThisMove) are small-site analyses of large Lichess samples; internally consistent and method-stated, but not peer-reviewed. Maia/Gobet/de Groot/Kaufman are the solid anchors.
+
+---
+
+## 9. Sources
+
+1. Kaufman via ChessRank — accuracy by rating (rapid 10+0): https://chessrank.org/blog/chess-accuracy-by-rating (study: https://chess.com/blog/hissha/accuracy-and-ratings-on-chess-com)
+2. Chess DNA — *How Chess Games Are Actually Lost* (3,540 rapid games): https://chessdna.app/learn/how-chess-games-are-actually-lost.html
+3. Chess DNA — *Which Chess Mistakes Go Away as You Improve* (158 players, 9 themes): https://chessdna.app/learn/which-chess-mistakes-go-away-as-you-improve.html
+4. Wings Chess — *Beginner Chess Mistakes: 50,000 Lichess Games Analysed*: https://wingschess.com/reports/beginner-chess-mistakes
+5. McIlroy-Young et al. — *Introducing Maia* (KDD 2020): http://csslab.cs.toronto.edu/blog/2020/08/24/maia_chess_kdd/
+6. Tang et al. — *Maia-2* (arXiv 2409.20553): https://arxiv.org/abs/2409.20553
+7. Gobet (1998) think-aloud depths, summarised at https://neurochess.com/learn/how-many-moves-ahead (de Groot 1965; Charness 1981; Chabris & Hearst 2003 figures therein)
+8. WhyThisMove — *Best-scoring openings by Lichess rating* (6.4B games): https://whythismove.com/blog/which-openings-score-best-at-your-level
+9. TheOpeningClub — *The Most Popular Chess Openings* (first-move shares by band): https://theopeningclub.com/blog/most-popular-chess-openings (figures via search index; page currently 404s)
+10. OpeningCraft — *Best openings by rating (Lichess data)*: https://openingcraft.com/en/blog/best-chess-openings-for-beginners
+11. Chess.com Support — *How does Game Review classify moves?* (Expected Points model; Brilliant/Great definitions): https://support.chess.com/en/articles/8572705-how-does-game-review-work
+12. Stockfish FAQ — Skill Level / UCI_Elo behaviour: https://official-stockfish.github.io/docs/stockfish-wiki/Stockfish-FAQ.html
+13. chessanalysis.co blunder-curve / accuracy-by-rating studies (bullet, 300cp definition): https://chessanalysis.co/research/accuracy-by-rating-bullet-chess
+14. Chess.com blog — *What Chess.com's Data Tells Us About How People Really Blunder* (time-control accuracy effect)
+
+---
+
+## 10. Testing phase (implemented)
+
+Human Mode is implemented as a choice layer over full-strength MultiPV search
+(panel toggle + Elo slider 400–2400, persisted). The testing phase that gates
+it has three layers:
+
+1. **Unit tests** (`tests/explain.test.js`, part of `npm test`): band-parameter
+   monotonicity/clamping, legal-move generator counts (startpos = 20,
+   promotion position = 9, pinned knight = 0 moves), deterministic pick
+   behaviour with stubbed RNG (best/worst/collapse/capture-prior), and the
+   Human `go` command.
+2. **Monte Carlo acceptance harness** (`tests/human-stats.test.js`,
+   `npm run test:human`): 6,000 seeded decisions per band from a fixed
+   candidate set (losses 0/15/40/90/200/450cp). It asserts mean CPL falls and
+   top-move rate rises monotonically with Elo, and that the blunder tail
+   (>=300cp or a collapse pick) is >=3% at 600 but <=1% at 2200. Measured
+   output at implementation time:
+
+   | Elo | Mean CPL | Top-move rate | Tail ≥300cp | Collapse rate |
+   |---:|---:|---:|---:|---:|
+   | 600 | 75.2 | 0.233 | 6.5% | 3.2% |
+   | 1000 | 55.0 | 0.272 | 3.3% | 1.9% |
+   | 1400 | 41.0 | 0.309 | 1.4% | 0.9% |
+   | 1800 | 29.4 | 0.370 | 0.6% | 0.6% |
+   | 2200 | 19.6 | 0.430 | 0.2% | 0.2% |
+
+3. **Chrome end-to-end smoke test**: with Human Mode enabled at ~600 Elo on a
+   playable fake board, the bundled SF19 loads via the host iframe, analysis
+   completes with MultiPV candidates, the sampled move is explained/played by
+   autoplay, and the move cycle continues after the opponent's reply.
+
+Pass criteria going forward: `npm test`, `npm run test:human`, and
+`npm run check` must all pass before Human Mode changes ship; any retuning of
+band parameters must keep the harness monotonic and inside its ranges.
+
+**Think-time model (added after §10 first draft):** Human Mode now also
+delays the played move by a randomised, position-dependent think time
+(`humanThinkDelayMs`): recaptures/captures are fast, complex positions take
+longer, stronger bands think longer on average, Puzzle Rush scales down, and
+there is a hard 160ms floor so moves are never instant. Measured harness
+distribution (game mode): mean 953ms @600 rising to 2060ms @2200, sd
+811→1595ms, p95 2.5s→5.4s (occasional long thinks). Collapse picks are
+weighted toward plausible human moves (captures/checks/pawn pushes), not
+uniform random legal moves.
+
+**Result variance:** a stylised eval-walk match simulation in the harness
+(400 games per pairing; each ply loses the sampled CPL for the mover's band)
+produces varied W/D/L mixes — 1200v1200: W170 D32 L198 (score 0.465);
+1200v1600: score 0.219 vs Elo expectancy 0.091; 1600v1200: 0.806 vs 0.909.
+Directionally Elo-tracking with normal variance; the model is harsher than
+reality at the extremes, which is the safe side.
+
+**Badge grading alignment (v4.4, rewritten to Chess.com's published model):**
+move badges now use Chess.com's exact Expected Points table (Best 0.00–0.00,
+Excellent 0.00–0.02, Good 0.02–0.05, Inaccuracy 0.05–0.10, Mistake 0.10–0.20,
+Blunder 0.20–1.00 EP lost, via the Lichess cp→win% curve). **Best is only the
+engine's top move**; a different move with an equal eval is Excellent, which is
+how Chess.com's review marks it (the old zero-loss-is-Best rule is what made
+the labels look fake). Special classes follow the published definitions:
+Book from a compact legality-tested opening book (only when the game was
+observed from move 1), Great when every alternative gives up real expected
+points (the only good move; rating-scaled gap), and Brilliant for a best/
+nearly-best real piece sacrifice that is not already completely winning and
+does not leave a bad position. Grading runs at move-detection time from the
+pre-move search's MultiPV candidates (same search, no cross-search jitter),
+including a depth≥10 partial-search snapshot when the opponent moves before
+that search finishes; the cross-search fallback needs depth ≥16 on both sides
+and otherwise shows no badge rather than a wrong one. Sacrifice counting
+tracks only the moved piece and requires a cheaper attacker, so normal ...d6
+moves are not Brilliants. Chrome E2E on the fake board: 1.e4 e5 2.Nf3 → Book,
+...d6 → Good (epLoss 0.025, same-search depth 12), no false Brilliant.
+
+**Clock-aware think times (added later):** the delay model reads both clocks
+(`readClocks`) and scales thinking by absolute remaining time and by the
+ratio to the opponent's clock: ahead on time buys longer thinks, running low
+(<15s, or far behind the opponent) collapses them toward the 80ms scramble
+floor and suppresses long thinks, and the picker's time-pressure term rises
+so time-trouble moves are sloppier too. Measured harness means @1400: ahead
+2108ms, equal 1707ms, behind (60s vs 300s) 597ms, scramble (12s vs 300s)
+224ms. Chrome-verified with fake 12s-vs-300s clocks: think delays of
+216ms/80ms vs 1122–1741ms without clock pressure, sampled moves differing
+from engine best, cycle intact.
+
+**Opponent pace matching (added after that):** the extension times how long
+the opponent takes per move (turn-start → their move landing, 350ms EMA
+adjustment for animation/poll lag) and blends our think delay 70% toward
+that pace, plus spends ~2% of any banked clock surplus per move so the
+clocks don't drift apart (the "us on 8:00, opponent on 5:00" tell). Harness
+paired means @1400: opponent ~0.7s/move → our mean 1004ms; opponent ~4s →
+3314ms; with 600s banked vs opponent's 300s at matched 2s pace, our mean
+rises 1914ms → 4466ms. Chrome-verified: vs 200ms-reply opponent our second
+think was 171ms; vs 3000ms-reply opponent it was 2300ms with the measured
+`opp pace ~2.7s/move` EMA in the log.
