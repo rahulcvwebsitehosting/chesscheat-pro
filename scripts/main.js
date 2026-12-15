@@ -94,6 +94,8 @@ const S = {
   rankPushPendingAt: 0,   // when a detected game-over button may be clicked
   oppPaceMs: null,        // EMA of opponent think times (Human Mode pace matching)
   oppTurnStartedAt: 0,    // when the opponent's current turn began (pace measurement)
+  humanTilt: 0,           // 0..1 Human Mode "form": rises after a blunder (see humanFormUpdate)
+  humanStyle: null,       // per-game Human Mode personality (humanNewStyle)
   rankPushKey: '',        // identity of the game-over modal last acted on (click once per game)
   rankPushClickedAt: 0,   // last Rank Push click time (cooldown between retries)
   evalScore: null,        // latest {cp}|{mate} in White's POV (board eval rail)
@@ -477,29 +479,38 @@ function buildGoCommand(opts) {
 // --- Human mode move choice (pure, unit-tested) ------------------------------
 // Research (research/human-mode-research.md): attenuated Stockfish does NOT
 // play like a human at any Skill Level — it matches human moves only ~35-40%
-// and its errors are context-free. A human at a given Elo instead usually
-// plays a good move, sometimes a near-equal alternative, and occasionally
-// collapses (hangs a piece, walks into a tactic) with a probability that
-// falls as rating rises and never reaches zero. So Human Mode searches at
-// full strength with MultiPV and then SAMPLES from the candidate lines:
-// weights fall off with centipawn loss (temperature by band), captures and
-// checks get a human prior bonus (stronger at low Elo — beginners look for
-// moves that visibly "do something"), and a small per-move collapse chance
-// (scaled by position complexity and time pressure) picks an otherwise
-// unconsidered legal move, mimicking the decisive blunders even strong
-// humans make roughly once a game.
+// and its errors are context-free. A human at a given Elo instead USUALLY
+// plays the best/natural move, SOMETIMES a near-equal alternative, and
+// OCCASIONALLY makes a clear error (a piece hang, a missed tactic) with a
+// probability that falls as rating rises and never reaches zero. So Human
+// Mode searches at full strength with MultiPV and then samples from THREE
+// pools of the candidates — top (loss <= 10cp), near (11..60cp) and error
+// (>60cp) — weighted by human move priors (captures/checks/development/book),
+// plus a small off-candidate collapse chance for the decisive blunders. The
+// per-move mix is what makes the eval swing like a real game instead of a
+// diluted engine: strong players keep the top move ~7 times in 10, beginners
+// ~3 in 10, and the mistakes cluster after a bad move (see humanFormUpdate).
 function humanBandParams(elo) {
   const e = Math.max(300, Math.min(2600, Math.round(elo) || 1200));
-  // [elo, temperatureCp, collapseProb, captureBonus, checkBonus] — anchors
-  // interpolated linearly; calibrated to the research targets in
-  // research/human-mode-research.md §7.3 (accuracy/CPL/blunder-rate bands).
+  // [elo, temperatureCp, collapseProb, captureBonus, checkBonus, topProb,
+  //  errorProb] — anchors interpolated linearly; calibrated to the research
+  // targets in research/human-mode-research.md §7.3.
+  //
+  // topProb / errorProb are the key human-ness knobs. Real players do NOT
+  // spread their choices evenly across the top engine lines: they strongly
+  // prefer the best/natural move, sometimes play a near-equal alternative,
+  // and occasionally make a clear error. A flat softmax (the old model) makes
+  // every game look like the same diluted engine. Instead we mix three pools:
+  //   top   — the engine's best (loss <= 10cp)
+  //   near  — a plausible alternative (10..60cp)
+  //   error — a real mistake (>60cp), the source of genuine game swings
   const anchors = [
-    [600, 170, 0.030, 0.9, 0.7],
-    [1000, 120, 0.018, 0.6, 0.5],
-    [1400, 85, 0.010, 0.4, 0.35],
-    [1800, 55, 0.005, 0.25, 0.25],
-    [2200, 35, 0.002, 0.12, 0.15],
-    [2600, 25, 0.001, 0.08, 0.10],
+    [600,  48, 0.030, 0.9,  0.7,  0.30, 0.38],
+    [1000, 42, 0.018, 0.6,  0.5,  0.42, 0.33],
+    [1400, 36, 0.010, 0.4, 0.35, 0.52, 0.26],
+    [1800, 30, 0.005, 0.25, 0.25, 0.62, 0.19],
+    [2200, 24, 0.002, 0.12, 0.15, 0.72, 0.12],
+    [2600, 20, 0.001, 0.08, 0.10, 0.78, 0.08],
   ];
   let lo = anchors[0], hi = anchors[0];
   if (e >= anchors[anchors.length - 1][0]) { lo = hi = anchors[anchors.length - 1]; }
@@ -516,7 +527,162 @@ function humanBandParams(elo) {
     collapseProb: lerp(lo[2], hi[2]),
     captureBonus: lerp(lo[3], hi[3]),
     checkBonus: lerp(lo[4], hi[4]),
+    topProb: lerp(lo[5], hi[5]),
+    errorProb: lerp(lo[6], hi[6]),
   };
+}
+
+// Per-game "personality": two players at the same rating are not the same
+// player. Speed changes how fast they move all game; aggression changes how
+// much they chase captures/checks; errorBias nudges them above/below their
+// band; patience changes how often they stop and tank. Regenerated for every
+// new game so no two games feel identical, even at the same Elo.
+function humanNewStyle(rng) {
+  const r = typeof rng === 'function' ? rng : Math.random;
+  return {
+    speed: 0.78 + r() * 0.62,      // 0.78 .. 1.40
+    aggression: 0.72 + r() * 0.56, // 0.72 .. 1.28
+    errorBias: 0.82 + r() * 0.36,  // 0.82 .. 1.18
+    patience: 0.80 + r() * 0.50,   // 0.80 .. 1.30
+  };
+}
+
+// Opening variety. Human games do not all start with the same engine move:
+// 1.e4 is the most common, then 1.d4, then the English/Réti; at higher Elo the
+// spread widens. Returns {uci: weight} for the side to move, or null when the
+// observed history is not a prefix of a known mainline (mid-game attach, or an
+// opponent who left the book). Only used when the game was seen from move 1.
+const HUMAN_FIRST_MOVE_WEIGHT = {
+  e2e4: 1.00, d2d4: 0.82, c2c4: 0.42, g1f3: 0.36, b1c3: 0.12,
+};
+function humanBookWeights(history) {
+  const h = (history || []).filter(Boolean);
+  if (h.length > 16) return null;
+  if (!h.length) return Object.assign({}, HUMAN_FIRST_MOVE_WEIGHT);
+  const prefix = h.join(' ');
+  const out = {};
+  for (const line of OPENING_BOOK_LINES) {
+    if (!line.startsWith(prefix + ' ')) continue;
+    const next = line.slice(prefix.length + 1).split(/\s+/)[0];
+    if (next) out[next] = (out[next] || 0) + 1;
+  }
+  const keys = Object.keys(out);
+  if (!keys.length) return null;
+  // More mainlines sharing a move = more popular, but keep the spread small:
+  // every book move is plausible for some human.
+  for (const k of keys) out[k] = 0.7 + Math.min(1.2, out[k] * 0.25);
+  return out;
+}
+
+// How much a player of `elo` actually follows theory. Beginners know 1.e4 and
+// 1.d4 but not eight moves of a mainline; strong players stay in the book much
+// longer. Used to scale the opening book bonus (and the opening error damping).
+function humanBookTrust(elo) {
+  const e = Math.max(300, Math.min(2600, Math.round(elo) || 1200));
+  return Math.max(0.35, Math.min(1, 0.4 + 0.6 * (e - 400) / 1800));
+}
+
+// How natural a move looks to a human of `elo`, as a multiplicative prior on
+// the engine candidates. This is what stops Human Mode from playing "engine
+// moves" that no human would consider in that position: early king/queen
+// wandering, undeveloped-piece shuffling, ignoring free material, declining
+// trades when ahead, etc. Kept deliberately mild — the engine eval still has
+// the final say; the prior only breaks ties the way a person would.
+function humanMovePrior(opts) {
+  const o = opts || {};
+  const board = o.boardBefore, uci = o.uci, side = o.side;
+  if (!board || !uci || uci.length < 4) return 1;
+  const band = humanBandParams(o.elo);
+  const style = o.style || null;
+  const aggression = style ? style.aggression : 1;
+  const F = sqToRC(uci.slice(0, 2)), T = sqToRC(uci.slice(2, 4));
+  if (!F || !T) return 1;
+  const mover = board[F.r] && board[F.r][F.f];
+  if (!mover || pieceColor(mover) !== side) return 1;
+  const target = board[T.r] && board[T.r][T.f];
+  const type = mover.toLowerCase();
+  const targetType = target ? target.toLowerCase() : '';
+  const isCapture = !!target && pieceColor(target) !== side;
+  const isEp = type === 'p' && F.f !== T.f && !target;
+  const isCastle = type === 'k' && Math.abs(T.f - F.f) === 2;
+  const givesCheck = isInCheck(applyUci(board, uci), oppColor(side));
+  const moveNumber = o.moveNumber != null ? o.moveNumber : 1;
+  const opening = moveNumber <= 12;
+  let w = 1;
+
+  // Material: humans grab, especially at low Elo, and prefer recaptures.
+  if (isCapture || isEp) {
+    const val = PIECE_VALUE[targetType] || 1;
+    w *= 1 + band.captureBonus * (0.55 + 0.65 * val / 9) * aggression;
+    if (o.lastOppTo) {
+      const rec = sqToRC(o.lastOppTo);
+      if (rec && T.r === rec.r && T.f === rec.f) w *= 1.5;
+    }
+    // Ahead? Trade down. Behind? Keep pieces on and create chances.
+    if (o.materialDiff != null) {
+      if (o.materialDiff >= 1.5) w *= 1.16;
+      else if (o.materialDiff <= -1.5 && val <= (PIECE_VALUE[type] || 0)) w *= 0.8;
+    }
+  }
+  if (givesCheck) w *= 1 + band.checkBonus * (0.8 + 0.4 * aggression);
+  if (isCastle) w *= 1.55;
+  if (uci[4]) w *= 1.6; // promotion: always take it
+
+  // Opening: play a book move, develop, don't wander with king/queen/rooks.
+  // Book trust scales with rating: a 600 knows the first move or two, not a
+  // full mainline; a 2200 stays in theory much longer.
+  if (opening) {
+    const trust = humanBookTrust(band.elo);
+    if (o.bookWeights)
+      w *= o.bookWeights[uci] != null
+        ? 1 + trust * (0.6 + o.bookWeights[uci])
+        : (1 - trust * 0.45);
+    else if (o.bookMoves && o.bookMoves.length)
+      w *= o.bookMoves.indexOf(uci) >= 0 ? (1 + trust * 1.4) : (1 - trust * 0.45);
+    if ((type === 'n' || type === 'b') && (F.r === 0 || F.r === 7)) w *= 1.28;
+    if (type === 'q') w *= 0.5 + 0.4 * Math.min(1, Math.max(0, (band.elo - 400) / 2000));
+    if (type === 'k' && !isCastle) w *= 0.28;
+    if (type === 'r') w *= 0.7;
+    if (type === 'p' && (F.f === 0 || F.f === 7) && T.f === F.f && !isCapture) w *= 0.8;
+  }
+
+  // Avoid shuffling the same piece / aimless retreats.
+  if (o.lastOwnFrom && o.lastOwnFrom === uci.slice(0, 2) && !isCapture && !givesCheck) w *= 0.65;
+  if (o.lastOwnTo && o.lastOwnTo === uci.slice(2, 4) && !isCapture && !givesCheck) w *= 0.6;
+
+  // Natural square choices: knights belong near the centre, not on the rim.
+  if (type === 'n' && (T.f === 0 || T.f === 7)) w *= 0.75;
+  if ((type === 'n' || type === 'b') && T.f >= 2 && T.f <= 5 && T.r >= 2 && T.r <= 5) w *= 1.12;
+
+  // Endgame king activity: strong players walk the king in, weak ones forget.
+  if (moveNumber > 30 && type === 'k' && !isCastle)
+    w *= 0.7 + 0.5 * Math.min(1, Math.max(0, (band.elo - 600) / 1600));
+  // Clearly lost: humans look for complications (checks) rather than quiet.
+  if (o.materialDiff != null && o.materialDiff <= -3 && !isCapture && !givesCheck) w *= 0.85;
+
+  return Math.max(0.05, Math.min(4, w));
+}
+
+// Tilt / momentum. Humans do not blunder at a constant rate: one bad move
+// makes the next one likelier (frustration, clock drain, a plan that just
+// failed), and a run of good moves calms them down. A trivial pure state
+// machine so games have momentum instead of independent random errors.
+function humanFormUpdate(form, ev) {
+  const prev = (typeof form === 'number') ? form : (form && form.tilt) || 0;
+  const e = ev || {};
+  const loss = e.lossCp != null ? e.lossCp : 0;
+  let tilt = Math.max(0, Math.min(1, prev));
+  let streak = (form && form.streak) || 0;
+  if (e.collapsed || loss >= 150) {
+    tilt = Math.min(1, tilt * 0.55 + 0.5 + (e.collapsed ? 0.1 : 0));
+    streak += 1;
+  } else if (e.played) {
+    tilt = Math.max(0, tilt * 0.72 - 0.015);
+    streak = 0;
+  } else {
+    tilt = Math.max(0, tilt * 0.9); // opponent's move: a little time passes
+  }
+  return { tilt, streak };
 }
 
 // Legal moves for `color` from a board-only position. Castling and en
@@ -564,9 +730,10 @@ function legalMoves(board, color) {
 
 // Pick a move like a human of `elo` from engine candidates
 // ([{uci, scoreWhite}]). opts: {boardBefore, side, candidates, elo, rng,
-// complexity (0..1, default 0.5), timePressure (0..1, default 0),
-// collapseProb (override, for tests)}. Returns {uci, collapsed, lossCp}
-// or null when there are no candidates.
+// complexity (0..1), timePressure (0..1), tilt (0..1), style (humanNewStyle),
+// bookWeights (humanBookWeights), moveNumber, materialDiff, lastOppTo,
+// lastOwnFrom, lastOwnTo, collapseProb (override, for tests)}.
+// Returns {uci, collapsed, lossCp} or null when there are no candidates.
 function humanPickMove(opts) {
   const o = opts || {};
   const boardBefore = o.boardBefore, side = o.side;
@@ -574,29 +741,43 @@ function humanPickMove(opts) {
   if (!candsIn.length) return null;
   const rng = typeof o.rng === 'function' ? o.rng : Math.random;
   const params = humanBandParams(o.elo);
-  const pieceVal = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+  const style = Object.assign({ aggression: 1, errorBias: 1, speed: 1, patience: 1 }, o.style || {});
+  const tilt = Math.max(0, Math.min(1, o.tilt != null ? o.tilt : (o.form && o.form.tilt) || 0));
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const scoreCp = (c) => { const v = scoreForColor(c.scoreWhite, side); return v == null ? 0 : v * 100; };
-  const scored = candsIn.map(c => ({ uci: c.uci, cp: scoreCp(c) }));
+
+  // De-duplicate (the bestmove can repeat a MultiPV line) and sort best-first.
+  const seen = new Set();
+  const scored = [];
+  for (const c of candsIn) {
+    if (seen.has(c.uci)) continue;
+    seen.add(c.uci);
+    scored.push({ uci: c.uci, cp: scoreCp(c) });
+  }
   scored.sort((a, b) => b.cp - a.cp);
   const bestCp = scored[0].cp;
-  const complexity = Math.max(0, Math.min(1, o.complexity != null ? o.complexity : 0.5));
-  const pressure = Math.max(0, Math.min(1, o.timePressure || 0));
+  const complexity = clamp(o.complexity != null ? o.complexity : 0.5, 0, 1);
+  const pressure = clamp(o.timePressure || 0, 0, 1);
+
+  // A "collapse" is a move outside the engine's candidate list — the piece
+  // hang / tactical oversight every human makes once in a while. It is more
+  // likely in messy positions, in time trouble, and while tilted.
   let collapseP = o.collapseProb != null ? o.collapseProb
-    : params.collapseProb * (0.5 + complexity) * (1 + 2 * pressure);
-  collapseP = Math.max(0, Math.min(0.25, collapseP));
+    : params.collapseProb * (0.5 + complexity) * (1 + 2 * pressure) *
+      style.errorBias * (1 + 0.9 * tilt);
+  collapseP = clamp(collapseP, 0, 0.3);
   if (boardBefore && side && rng() < collapseP) {
     const considered = new Set(scored.map(s => s.uci));
     const legal = legalMoves(boardBefore, side).filter(u => !considered.has(u));
     if (legal.length) {
-      // A human collapse is usually a *plausible* move they talked themselves
-      // into (a capture, a check, a pawn push) — not a uniformly random legal
-      // move. Weight the unconsidered legal moves by the same priors.
+      // A human collapse is still a *plausible* move they talked themselves
+      // into (a capture, a check, a pawn push), not a uniform legal move.
       const wOf = (u) => {
-        let w = 1;
         const T = sqToRC(u.slice(2, 4)), F = sqToRC(u.slice(0, 2));
         const target = boardBefore[T.r] && boardBefore[T.r][T.f];
+        let w = 1;
         if (target && pieceColor(target) !== side)
-          w *= 1 + params.captureBonus * ((pieceVal[target.toLowerCase()] || 0) >= 3 ? 1 : 0.4);
+          w *= 1 + params.captureBonus * ((PIECE_VALUE[target.toLowerCase()] || 0) >= 3 ? 1 : 0.4);
         if (isInCheck(applyUci(boardBefore, u), oppColor(side))) w *= 1 + params.checkBonus;
         const mover = boardBefore[F.r] && boardBefore[F.r][F.f];
         if (mover && mover.toLowerCase() === 'p') w *= 1 + 0.35 * (1 - params.elo / 2600);
@@ -612,28 +793,72 @@ function humanPickMove(opts) {
       return { uci: legal[legal.length - 1], collapsed: true, lossCp: null };
     }
   }
-  const temp = Math.max(5, params.temperatureCp * (1 + 0.6 * complexity + 0.8 * pressure));
-  const weights = scored.map(s => {
-    let prior = 1;
-    if (boardBefore) {
-      const T = sqToRC(s.uci.slice(2, 4));
-      const target = boardBefore[T.r] && boardBefore[T.r][T.f];
-      if (target && pieceColor(target) !== side)
-        prior *= 1 + params.captureBonus * ((pieceVal[target.toLowerCase()] || 0) >= 3 ? 1 : 0.4);
-      if (isInCheck(applyUci(boardBefore, s.uci), oppColor(side))) prior *= 1 + params.checkBonus;
-    }
-    const loss = Math.max(0, Math.min(1200, bestCp - s.cp));
-    return { uci: s.uci, loss, w: Math.exp(-loss / temp) * prior };
+
+  // Classify candidates into the three human pools and attach natural-move
+  // priors. bigLosses are not "noise" — they are the real mistakes that make
+  // human games swing, so they get their own deliberate probability.
+  const priorOf = (uci) => humanMovePrior({
+    boardBefore, uci, side, elo: params.elo, style,
+    bookMoves: o.bookMoves, bookWeights: o.bookWeights, moveNumber: o.moveNumber,
+    materialDiff: o.materialDiff, lastOppTo: o.lastOppTo,
+    lastOwnFrom: o.lastOwnFrom, lastOwnTo: o.lastOwnTo,
   });
-  let sum = 0;
-  weights.forEach(w => { sum += w.w; });
-  let roll = rng() * sum;
-  for (const w of weights) {
-    roll -= w.w;
-    if (roll <= 0) return { uci: w.uci, collapsed: false, lossCp: w.loss };
+  const topPool = [], nearPool = [], errPool = [];
+  for (const s of scored) {
+    const loss = Math.max(0, bestCp - s.cp);
+    const item = { uci: s.uci, loss, prior: priorOf(s.uci) };
+    if (loss <= 10) topPool.push(item);
+    else if (loss <= 60) nearPool.push(item);
+    else errPool.push(item);
   }
-  const last = weights[weights.length - 1];
-  return { uci: last.uci, collapsed: false, lossCp: last.loss };
+
+  const pickWeighted = (arr, temp) => {
+    if (arr.length === 1) return arr[0];
+    let sum = 0;
+    const ws = arr.map(it => {
+      // Within a pool, prefer the smaller loss but let the human prior speak.
+      const w = it.prior * Math.exp(-Math.max(0, it.loss) / Math.max(1, temp));
+      sum += w;
+      return w;
+    });
+    if (sum <= 0) return arr[0];
+    let roll = rng() * sum;
+    for (let i = 0; i < arr.length; i++) {
+      roll -= ws[i];
+      if (roll <= 0) return arr[i];
+    }
+    return arr[arr.length - 1];
+  };
+
+  // Tilt shifts mass from the top pool into the error pool; a confident run
+  // does the opposite. The probabilities are renormalised below if a pool is
+  // empty (e.g. a forced position with only one legal move).
+  let topProb = clamp(params.topProb * (1 - 0.35 * tilt), 0.08, 0.92);
+  let errorProb = clamp(params.errorProb * style.errorBias * (1 + 0.8 * tilt), 0.01, 0.7);
+  // In the opening, humans follow a repertoire: more top-line picks, far fewer
+  // outright errors, and book moves (already boosted by humanMovePrior) decide
+  // which first move they play. Off-book "plausible" moves get almost no room.
+  const openingBook = !!(o.bookWeights && o.moveNumber != null && o.moveNumber <= 8);
+  const hasBookCand = !!(o.bookWeights && scored.some(s => o.bookWeights[s.uci] != null));
+  if (openingBook && hasBookCand) {
+    const trust = humanBookTrust(params.elo);
+    topProb = clamp(topProb + 0.12 * trust, 0.08, 0.92);
+    errorProb = clamp(errorProb * (1 - 0.4 * trust), 0.01, 0.7);
+    const nearHasBook = nearPool.some(it => o.bookWeights[it.uci] != null);
+    if (nearPool.length && !nearHasBook)
+      topProb = clamp(topProb + (1 - topProb - errorProb) * 0.72 * trust, 0.08, 0.92);
+  }
+  if (!errPool.length) { topProb += errorProb; errorProb = 0; }
+  else if (!nearPool.length) { topProb += (1 - topProb - errorProb) * 0.5; }
+  const nearProb = Math.max(0, 1 - topProb - errorProb);
+  const u = rng();
+  let chosen;
+  if (u < topProb) chosen = pickWeighted(topPool, 10);
+  else if (u < topProb + nearProb && nearPool.length) chosen = pickWeighted(nearPool, 26);
+  else if (errPool.length) chosen = pickWeighted(errPool, 60 + 90 * (1 - (params.elo - 300) / 2300));
+  else if (nearPool.length) chosen = pickWeighted(nearPool, 26);
+  else chosen = pickWeighted(topPool, 10);
+  return { uci: chosen.uci, collapsed: false, lossCp: chosen.loss };
 }
 
 // How long a human of this Elo "thinks" before playing a move. Humans never
@@ -651,12 +876,24 @@ function humanThinkDelayMs(opts) {
   const o = opts || {};
   const params = humanBandParams(o.elo);
   const rng = typeof o.rng === 'function' ? o.rng : Math.random;
-  const complexity = Math.max(0, Math.min(1, o.complexity != null ? o.complexity : 0.5));
+  const style = Object.assign({ speed: 1, patience: 1 }, o.style || {});
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const complexity = clamp(o.complexity != null ? o.complexity : 0.5, 0, 1);
   const modeScale = o.mode === 'puzzle-rush' ? 0.45 : o.mode === 'puzzle' ? 0.8 : 1;
-  const base = 500 + (params.elo - 300) / 2300 * 1100; // ~0.5s @300 … ~1.6s @2600
-  let delay = base * (0.55 + complexity * 1.5) * modeScale;
-  if (o.isRecapture) delay *= 0.35;
-  else if (o.isCapture || o.isCheck) delay *= 0.7;
+  const base = 430 + (params.elo - 300) / 2300 * 950; // ~0.43s @300 … ~1.38s @2600
+  let median = base * (0.6 + complexity * 1.35) * modeScale;
+  // Book/opening moves are fast — humans know them; recaptures are reflexes.
+  if (o.isBook || (o.moveNumber != null && o.moveNumber <= 2)) median *= 0.55;
+  if (o.isFirstMove) median *= 1.15; // settling into the game
+  if (o.isRecapture) median *= 0.30;
+  else if (o.isCapture || o.isCheck) median *= 0.68;
+  // Critical positions get a real think; dead-won/dead-lost ones get rushed.
+  if (o.isCritical) median *= 1.55;
+  if (o.materialDiff != null && Math.abs(o.materialDiff) >= 3) median *= 0.82;
+  if (o.isBlunder) median *= 0.7; // humans bang out their blunders
+  if (o.tilt) median *= (1 - 0.18 * clamp(o.tilt, 0, 1)); // frustrated = quicker
+  median *= style.speed;
+
   // Clock pressure: absolute remaining time first, then relative to opponent.
   let clockFactor = 1;
   const myMs = o.myTimeMs != null ? o.myTimeMs : null;
@@ -673,16 +910,26 @@ function humanThinkDelayMs(opts) {
       else if (ratio > 1.3) clockFactor *= 1.1;
     }
   }
-  delay *= clockFactor;
-  delay *= 0.55 + (rng() + rng()) * 0.55; // bell-ish jitter centred near 1.1
-  if (clockFactor >= 0.6 && rng() < 0.05 + complexity * 0.10) delay *= 2 + rng() * 2.5; // occasional long think
-  // Pace matching: humans roughly keep up with the opponent's tempo — if the
-  // opponent averages 800ms/move we don't spend 3s, and if they think for 4s
-  // we don't blitz every move either. Blend 70% toward their average pace
-  // (EMA measured by the caller), then correct for clock drift: a big time
-  // surplus gets spent a little each move so the clocks don't drift apart.
+  median *= clockFactor;
+
+  // Log-normal think time: real human clocks are right-skewed with a heavy
+  // tail — mostly quick, sometimes a genuine tank — not a symmetric bell.
+  const u1 = Math.max(1e-6, rng()), u2 = rng();
+  const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+  const sigma = 0.45;
+  let delay = median * Math.exp(sigma * z - 0.5 * sigma * sigma);
+  // An occasional deliberate tank, suppressed when short of time or when the
+  // move is a reflex (recapture/book). Personality scales how often.
+  const tankChance = (0.035 + complexity * 0.06) * style.patience;
+  if (clockFactor >= 0.55 && !o.isRecapture && !o.isBook && rng() < tankChance)
+    delay *= 1.9 + rng() * 2.3;
+
+  // Pace matching: keep the opponent's tempo without flattening our own
+  // variation — if they average 800ms/move we don't spend 3s, and if they
+  // think for 4s we don't blitz every move. Clock drift correction: a big
+  // time surplus gets spent a little each move so the clocks stay close.
   if (o.oppPaceMs != null && o.oppPaceMs > 0) {
-    let paceDelay = delay * 0.3 + o.oppPaceMs * 0.7;
+    let paceDelay = delay * 0.45 + o.oppPaceMs * 0.55;
     if (myMs != null && oppMs != null) {
       const gap = myMs - oppMs;
       if (gap > 30000) paceDelay += Math.min(2500, gap * 0.02);
@@ -690,6 +937,8 @@ function humanThinkDelayMs(opts) {
     }
     delay = paceDelay;
   }
+  // Final human jitter (after pace blending, so times never march in lockstep).
+  delay *= 0.85 + rng() * 0.32;
   const cap = o.mode === 'puzzle-rush' ? 2600 : o.mode === 'puzzle' ? 6000 : 9000;
   const floorMs = (myMs != null && myMs < 15000) ? 80 : 160;
   return Math.round(Math.max(floorMs, Math.min(cap, delay)));
@@ -1839,7 +2088,9 @@ function updateBadges() {
   }
   const title = document.getElementById('cc-best-title');
   if (title) title.textContent = isYourTurn()
-    ? (S.mode === 'game' ? 'Your best move — and why' : 'Puzzle solution — and why')
+    ? (humanModeEnabled && S.mode === 'game'
+        ? 'Human move (~' + humanElo + ') — and why'
+        : S.mode === 'game' ? 'Your best move — and why' : 'Puzzle solution — and why')
     : (S.mode === 'game' ? 'Opponent to move — waiting for their move' : 'Bot to move — waiting for their move');
   // Never present the opponent's engine move as the headline suggestion:
   // while it is not our turn the main slot waits (the predicted reply card
@@ -2617,7 +2868,7 @@ function maybeAutoplay() {
   S.playScheduledFor = key;
   console.log('[ChessCheat] Autoplay scheduled:', uci, '(' + S.mode + ')');
   let delay = S.mode === 'puzzle-rush' ? 150 : S.mode === 'puzzle' ? 250 : 800;
-  if (humanModeEnabled) {
+  if (humanModeEnabled && S.mode === 'game') {
     // Human think time: varies with the position and the move, never instant.
     // Complexity = how many engine candidates are near-equal (more choices
     // = more thinking); captures/recaptures are spotted faster.
@@ -2636,9 +2887,18 @@ function maybeAutoplay() {
     const isCapture = !!target && pieceColor(target) !== S.sideToMove;
     const isCheck = S.board ? isInCheck(applyUci(S.board, uci), oppColor(S.sideToMove)) : false;
     const isRecapture = isCapture && !!(S.oppLast && S.oppLast.uci && S.oppLast.uci.slice(2, 4) === uci.slice(2, 4));
+    const materialDiff = S.board
+      ? materialFor(S.board, S.sideToMove) - materialFor(S.board, oppColor(S.sideToMove)) : null;
+    const bookW = (S.historyFromStart && S.uciHistory) ? humanBookWeights(S.uciHistory) : null;
+    const moveNumber = S.historyFromStart ? Math.floor((S.uciHistory || []).length / 2) + 1 : null;
+    const isCritical = complexity > 0.55 && (materialDiff == null || Math.abs(materialDiff) < 2.5);
+    const isFirstMove = !!(S.historyFromStart && S.uciHistory && !S.uciHistory.length);
+    const isBlunder = !!(S.analysis && S.analysis.humanPick && S.analysis.humanPick.collapsed);
     const clocksNow = readClocks();
     delay = humanThinkDelayMs({
       elo: humanElo, mode: S.mode, complexity, isCapture, isCheck, isRecapture,
+      isBook: !!(bookW && bookW[uci]), isFirstMove, moveNumber, isCritical,
+      materialDiff, isBlunder, tilt: S.humanTilt || 0, style: S.humanStyle,
       myTimeMs: clocksNow.mineMs, oppTimeMs: clocksNow.oppMs,
       oppPaceMs: S.mode === 'game' ? S.oppPaceMs : null,
     });
@@ -3379,7 +3639,7 @@ function finishAnalysis(bestMove) {
     const y = scoreForColor(b.scoreWhite, S.sideToMove) || 0;
     return y - x;
   });
-  if (humanModeEnabled && S.liveLines) {
+  if (humanModeEnabled && S.mode === 'game' && S.liveLines && isYourTurn()) {
     // Sample like a human of the chosen Elo from the MultiPV candidates
     // (see humanPickMove). The engine still searched at full strength; the
     // pick — and therefore the explained/played move — is the human one.
@@ -3402,9 +3662,24 @@ function finishAnalysis(bestMove) {
         if (clocksPick.oppMs && clocksPick.mineMs < clocksPick.oppMs * 0.5)
           timePressure = Math.max(timePressure, 0.7);
       }
+      // Opening variety, natural-move priors and momentum all need the
+      // observed move history and material balance (only trusted from move 1).
+      const previousOwn = (S.historyFromStart && S.uciHistory && S.uciHistory.length >= 2)
+        ? S.uciHistory[S.uciHistory.length - 2] : null;
+      const bookW = (S.historyFromStart && S.uciHistory) ? humanBookWeights(S.uciHistory) : null;
+      const materialDiff = S.board
+        ? materialFor(S.board, S.sideToMove) - materialFor(S.board, oppColor(S.sideToMove)) : null;
       humanPick = humanPickMove({
         boardBefore: S.board, side: S.sideToMove, candidates: candLines,
-        elo: humanElo, complexity, timePressure,
+        elo: humanElo, complexity, timePressure, tilt: S.humanTilt || 0,
+        style: S.humanStyle,
+        bookMoves: bookW ? Object.keys(bookW) : null,
+        bookWeights: bookW,
+        moveNumber: S.historyFromStart ? Math.floor((S.uciHistory || []).length / 2) + 1 : null,
+        materialDiff,
+        lastOppTo: S.oppLast && S.oppLast.uci ? S.oppLast.uci.slice(2, 4) : null,
+        lastOwnFrom: previousOwn ? previousOwn.slice(0, 2) : null,
+        lastOwnTo: previousOwn ? previousOwn.slice(2, 4) : null,
       });
       if (humanPick && humanPick.uci) {
         bestMove = humanPick.uci;
@@ -3586,6 +3861,18 @@ function tick() {
       const prevAnalysis = (S.lastAnalysis && S.lastAnalysis.fenPart === S.fenPart)
         ? S.lastAnalysis : null;
       const beforeScore = prevAnalysis ? prevAnalysis.scoreWhite : null;
+      // Human Mode form: a bad move tilts the next few moves; good moves calm
+      // it down. Updated only when a move is actually played (not on every
+      // re-analysis of the same position, which would inflate tilt).
+      if (humanModeEnabled) {
+        const humanPickPrev = prevAnalysis && prevAnalysis.humanPick ? prevAnalysis.humanPick : null;
+        const form = humanFormUpdate({ tilt: S.humanTilt || 0 },
+          diff.mover === S.yourColor
+            ? { played: true, collapsed: !!(humanPickPrev && humanPickPrev.collapsed),
+                lossCp: humanPickPrev && humanPickPrev.lossCp != null ? humanPickPrev.lossCp : 0 }
+            : { played: false });
+        S.humanTilt = form.tilt;
+      }
       // The old badge described the position before this move — hide it while
       // the new position is analysed; the fresh badge replaces it once graded.
       setMoveBadge(null);
@@ -3622,6 +3909,7 @@ function tick() {
       S.yourColor = S.bottomColor; // solver/player colour for THIS puzzle
       S.preAmbiguousBoard = null;
       S.oppPaceMs = null; S.oppTurnStartedAt = 0; // new game/puzzle: pace re-learns
+      S.humanTilt = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
       S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
       S.oppLast = null;
       S.lastPlayed = null; setMoveBadge(null); // brand-new position: no previous move here
@@ -3833,6 +4121,7 @@ async function startAnalysis() {
   S.lastAutoplayedKey = null; S.playScheduledFor = null; S.playing = false; S.playingSince = 0; S.lastAutoplayFailAt = 0;
   S.preAmbiguousBoard = null;
   S.oppPaceMs = null;
+  S.humanTilt = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
   S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
   S.oppTurnStartedAt = isYourTurn() ? 0 : Date.now(); // opponent moves first: start timing them now
   S.needsAnalysis = false;
@@ -4004,7 +4293,10 @@ function initialize() {
 
   if (humanToggle) humanToggle.addEventListener('change', (e) => {
     humanModeEnabled = e.target.checked;
-    if (humanModeEnabled) { fastModeEnabled = false; beastModeEnabled = false; } // Human supersedes both
+    if (humanModeEnabled) {
+      fastModeEnabled = false; beastModeEnabled = false; // Human supersedes both
+      if (!S.humanStyle) S.humanStyle = humanNewStyle();
+    }
     saveSettings();
     syncFastUI();
     if (hackRunning && S.fenPart) requestAnalysis(); // re-search with MultiPV candidates

@@ -6,8 +6,8 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel};')();
-const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel } = api;
+const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel};')();
+const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel } = api;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -393,16 +393,93 @@ check('humanPick: collapse picks a legal move outside the candidates',
   JSON.stringify(pick));
 check('humanPick: no candidates => null',
   humanPickMove({ boardBefore: start, side: 'w', candidates: [], elo: 1200 }) === null);
-// Capture prior: equal scores, capture wins the roll at low Elo but not at high Elo.
-const capBoard = parseBoard('4k3/8/8/3p4/4P3/8/8/4K3');
+// Capture prior: low Elo grabs material more often than high Elo.
+const capBoard = parseBoard('4k3/8/8/3p4/4P3/8/6N1/4K3');
 const capCands = [
   { uci: 'e4d5', scoreWhite: { cp: 0.1 } }, // capture
-  { uci: 'e1d1', scoreWhite: { cp: 0.1 } }, // quiet, equal eval
+  { uci: 'g2f4', scoreWhite: { cp: 0.1 } }, // quiet developing knight
 ];
-const pickLow = humanPickMove({ boardBefore: capBoard, side: 'w', candidates: capCands, elo: 600, rng: seqRng([0.99, 0.55]), collapseProb: 0 });
-const pickHigh = humanPickMove({ boardBefore: capBoard, side: 'w', candidates: capCands, elo: 2400, rng: seqRng([0.99, 0.55]), collapseProb: 0 });
-check('humanPick: low Elo favours the capture, high Elo follows eval order',
-  pickLow.uci === 'e4d5' && pickHigh.uci === 'e1d1', JSON.stringify([pickLow, pickHigh]));
+function captureRate(elo, seed) {
+  let a = seed >>> 0;
+  const rng = () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  let n = 0;
+  for (let i = 0; i < 3000; i++) {
+    const p = humanPickMove({ boardBefore: capBoard, side: 'w', candidates: capCands, elo, rng, collapseProb: 0 });
+    if (p && p.uci === 'e4d5') n++;
+  }
+  return n / 3000;
+}
+const capRateLow = captureRate(600, 11);
+const capRateHigh = captureRate(2400, 12);
+check('humanPick: low Elo grabs the capture more often than high Elo',
+  capRateLow > capRateHigh + 0.04, capRateLow.toFixed(3) + ' vs ' + capRateHigh.toFixed(3));
+
+// --- Human-ness helpers: book variety, natural-move priors, tilt, style ---
+check('human params: top-move share rises and error share falls with Elo',
+  hp1000.topProb > hp600.topProb && hp2200.topProb > hp1000.topProb &&
+  hp2200.errorProb < hp1000.errorProb && hp1000.errorProb < hp600.errorProb);
+
+const bookStart = humanBookWeights([]);
+check('book: first move has real variety (e4, d4, c4, Nf3), not one forced move',
+  !!bookStart && bookStart.e2e4 > 0 && bookStart.d2d4 > 0 && bookStart.c2c4 > 0 &&
+  bookStart.g1f3 > 0 && bookStart.e2e4 > bookStart.c2c4);
+const bookAfterE4 = humanBookWeights(['e2e4']);
+check('book: after 1.e4 black has replies (e5/c5/e6/c6), no invented moves',
+  !!bookAfterE4 && bookAfterE4.e7e5 > 0 && bookAfterE4.c7c5 > 0 &&
+  bookAfterE4.e7e6 > 0 && bookAfterE4.c7c6 > 0 &&
+  Object.keys(bookAfterE4).every(u => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(u)));
+check('book: off-book history returns null (no fake theory claims)',
+  humanBookWeights(['e2e4', 'e7e5', 'd1h5']) === null);
+check('book trust rises with Elo (beginners deviate, masters stay in theory)',
+  humanBookTrust(600) < humanBookTrust(1400) && humanBookTrust(1400) < humanBookTrust(2200) &&
+  humanBookTrust(2200) <= 1 && humanBookTrust(600) >= 0.35,
+  [humanBookTrust(600), humanBookTrust(1400), humanBookTrust(2200)].map(v => v.toFixed(2)).join(' < '));
+
+const capPriorLow = humanMovePrior({
+  boardBefore: capBoard, uci: 'e4d5', side: 'w', elo: 600, moveNumber: 15,
+});
+const quietPriorLow = humanMovePrior({
+  boardBefore: capBoard, uci: 'g2f4', side: 'w', elo: 600, moveNumber: 15,
+});
+const capPriorHigh = humanMovePrior({
+  boardBefore: capBoard, uci: 'e4d5', side: 'w', elo: 2400, moveNumber: 15,
+});
+check('prior: capture beats a quiet move, more so at low Elo',
+  capPriorLow > quietPriorLow && capPriorLow > capPriorHigh,
+  [capPriorLow, quietPriorLow, capPriorHigh].map(v => v.toFixed(2)).join(' / '));
+const earlyKing = humanMovePrior({ boardBefore: start, uci: 'e1d1', side: 'w', elo: 1200, moveNumber: 1 });
+const earlyDevelop = humanMovePrior({ boardBefore: start, uci: 'g1f3', side: 'w', elo: 1200, moveNumber: 1 });
+check('prior: no early king wandering in the opening (develop instead)',
+  earlyDevelop > earlyKing * 2, earlyDevelop.toFixed(2) + ' vs ' + earlyKing.toFixed(2));
+const bookDevelop = humanMovePrior({
+  boardBefore: start, uci: 'e2e4', side: 'w', elo: 1200, moveNumber: 1,
+  bookMoves: ['e2e4', 'd2d4', 'g1f3'],
+});
+check('prior: book moves are boosted, non-book opening moves damped',
+  bookDevelop > humanMovePrior({ boardBefore: start, uci: 'a2a3', side: 'w', elo: 1200, moveNumber: 1 }),
+  bookDevelop.toFixed(2));
+
+const calm = humanFormUpdate({ tilt: 0 }, { played: true, lossCp: 10 });
+const tilted = humanFormUpdate({ tilt: 0 }, { played: true, collapsed: true });
+const tilted2 = humanFormUpdate(tilted, { played: true, lossCp: 400 });
+const calmed = humanFormUpdate(tilted2, { played: true, lossCp: 5 });
+check('form: a blunder raises tilt, a good move lowers it',
+  tilted.tilt > calm.tilt && tilted2.tilt >= tilted.tilt && calmed.tilt < tilted2.tilt,
+  [calm.tilt, tilted.tilt, tilted2.tilt, calmed.tilt].map(v => v.toFixed(2)).join(' -> '));
+
+const style = humanNewStyle((() => { let i = 0; return () => [0.0, 0.25, 0.5, 0.75][i++ % 4]; })());
+check('style: personality knobs stay in sane human ranges',
+  style.speed >= 0.78 && style.speed <= 1.40 &&
+  style.aggression >= 0.72 && style.aggression <= 1.28 &&
+  style.errorBias >= 0.82 && style.errorBias <= 1.18 &&
+  style.patience >= 0.80 && style.patience <= 1.30,
+  JSON.stringify(style));
+
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL TESTS PASSED');
 process.exit(failures ? 1 : 0);

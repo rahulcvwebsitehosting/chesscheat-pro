@@ -30,16 +30,16 @@ The engine always runs at full strength (no Elo or skill cap). The modes mostly 
 
 - **Beast mode** — the bundled Stockfish 19 NNUE build, about 5 seconds per move in games (2.5s in Puzzle Rush). This is the one from the screenshot, and it's meant for long games against the strongest bot.
 - **Fast mode** — same idea, much quicker: roughly 0.7s per move in games. Good when you don't want to wait around.
-- **Human mode** — experimental. Instead of always playing the engine's favourite move, it samples from the engine's candidate moves the way a player at the Elo you pick (400–2400) tends to: mostly good moves, sometimes a human-looking mistake, worse the lower the rating. It also thinks for a variable amount of time before moving — quick on recaptures, longer in complicated positions, never instantly, much faster when its own clock is running low compared to the opponent's, and roughly matching the opponent's pace move-to-move so the clocks stay close like in a real game. The research behind it is in `research/human-mode-research.md`, and `npm run test:human` statistically checks that each Elo actually behaves like its band.
+- **Human mode** — play like a person, not a diluted engine. It still searches at full strength, but then picks from three human-shaped pools (best, plausible alternative, real mistake) using natural-move preferences: it grabs material, recaptures, develops, castles, follows a weighted opening repertoire (1.e4 / 1.d4 / 1.c4 / 1.Nf3, then mainlines), avoids early king-and-queen wandering, trades when ahead, creates chances when behind, and tilts after a blunder — so mistakes cluster the way they do in real games instead of being uniformly random. Each new game also gets a small "personality" (pace, aggression, error rate, patience), and think time is log-normal: quick on book/recaptures, longer on critical positions, blitzing its own blunders, faster when its clock is low, and loosely matching the opponent's pace so the clocks stay close. Pick the rating (400–2400) and it plays to that band. The research and measured acceptance numbers are in `research/human-mode-research.md`; `npm run test:human` checks each Elo band.
 - **Depth mode** — just search to the depth on the slider. Dragging the slider switches Fast/Beast off.
 
-Beast and Fast switch each other off. Settings (including badges and the eval bar) are remembered between sessions.
+Beast, Fast and Human switch each other off. Settings (including badges and the eval bar) are remembered between sessions.
 
 ## Installing it
 
 ### Easiest way: the release ZIP
 
-1. Go to the [Releases page](https://github.com/rahulcvwebsitehosting/chesscheat-pro/releases) and download **`ChessCheat-Pro-v4.4.0.zip`** from the latest release.
+1. Go to the [Releases page](https://github.com/rahulcvwebsitehosting/chesscheat-pro/releases) and download **`ChessCheat-Pro-v4.5.0.zip`** from the latest release.
 2. Unzip it somewhere you'll find it again (for example a new folder on your Desktop). On Windows: right-click the ZIP → **Extract All**. On macOS: double-click it.
 3. Open `chrome://extensions` in Chrome (or `edge://extensions` in Edge) and switch on **Developer mode** (top-right toggle).
 4. Click **Load unpacked** and select the extracted folder — the one that has `manifest.json` at the top level. (Don't pick the ZIP file itself; Chrome needs the unzipped folder.)

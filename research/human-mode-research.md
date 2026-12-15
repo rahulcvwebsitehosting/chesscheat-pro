@@ -311,11 +311,14 @@ it has three layers:
 
    | Elo | Mean CPL | Top-move rate | Tail ≥300cp | Collapse rate |
    |---:|---:|---:|---:|---:|
-   | 600 | 75.2 | 0.233 | 6.5% | 3.2% |
-   | 1000 | 55.0 | 0.272 | 3.3% | 1.9% |
-   | 1400 | 41.0 | 0.309 | 1.4% | 0.9% |
-   | 1800 | 29.4 | 0.370 | 0.6% | 0.6% |
-   | 2200 | 19.6 | 0.430 | 0.2% | 0.2% |
+   | 600 | 68.4 | 0.282 | 4.0% | 3.0% |
+   | 1000 | 53.7 | 0.407 | 2.2% | 1.6% |
+   | 1400 | 41.1 | 0.523 | 1.4% | 1.0% |
+   | 1800 | 28.7 | 0.621 | 0.8% | 0.5% |
+   | 2200 | 17.1 | 0.723 | 0.2% | 0.2% |
+
+   (v4.5 numbers; the top-move rates now line up with the §7.3 targets
+   0.30/0.42/0.52/0.62/0.72, which the old softmax missed badly at the top.)
 
 3. **Chrome end-to-end smoke test**: with Human Mode enabled at ~600 Elo on a
    playable fake board, the bundled SF19 loads via the host iframe, analysis
@@ -330,18 +333,43 @@ band parameters must keep the harness monotonic and inside its ranges.
 delays the played move by a randomised, position-dependent think time
 (`humanThinkDelayMs`): recaptures/captures are fast, complex positions take
 longer, stronger bands think longer on average, Puzzle Rush scales down, and
-there is a hard 160ms floor so moves are never instant. Measured harness
-distribution (game mode): mean 953ms @600 rising to 2060ms @2200, sd
-811→1595ms, p95 2.5s→5.4s (occasional long thinks). Collapse picks are
-weighted toward plausible human moves (captures/checks/pawn pushes), not
-uniform random legal moves.
+there is a hard 160ms floor so moves are never instant. Since v4.5 the delay is
+**log-normal** (right-skewed with a heavy tail, like real clocks) rather than a
+symmetric jitter, and book/opening moves get a 0.55× speed-up, critical
+positions a 1.55× slow-down, blunders a 0.7× speed-up, and a per-game
+personality (`humanNewStyle().speed`) shifts the whole game ±. Measured
+harness distribution (game mode): mean 655ms @600 rising to 1447ms @2200, sd
+588→1226ms, median 501→1131ms, p95 1.7s→3.6s (occasional long thinks).
+Collapse picks are weighted toward plausible human moves
+(captures/checks/pawn pushes), not uniform random legal moves.
+
+**Human-ness upgrade (v4.5):** the old model was a flat softmax over the top
+six engine lines, so every game played the same diluted engine: top-move rate
+only 0.23–0.43 across the bands, near-equal alternatives over-represented, no
+opening variety, no momentum. The v4.5 model mixes three candidate pools —
+top (≤10cp), near (11–60cp) and error (>60cp) — instead of spreading
+probability smoothly. Each pool's picks are re-weighted by `humanMovePrior`:
+captures/recaptures/checks (stronger at low Elo), castling early, developing
+minor pieces, book moves in the opening, no early king wandering, no repeated
+shuffling of the same piece, trades when ahead, complications when lost, and
+king activity in the endgame. `humanBookWeights` gives real opening variety
+(weighted e4 > d4 > c4/Nf3 at move 1, then mainstream replies from a compact
+mainline set). Measured @1400 first moves over 4,000 samples: e4 32.9%, d4
+24.9%, Nf3 20.4%, c4 15.4%, off-book ~6%. A per-game personality
+(`humanNewStyle`: speed, aggression, errorBias, patience) makes two 1400s feel
+different, and `humanFormUpdate` adds tilt: a blunder/collapse raises the error
+probability for the next few moves (calm 26% → tilted 45% in the harness) and
+decays after good moves. Think time is blended only 45% toward the opponent's
+pace (was 70%) and jittered afterwards, so our clocks never march in lockstep.
+Everything is still sampled from a full-strength MultiPV search; the engine
+never gets weakened.
 
 **Result variance:** a stylised eval-walk match simulation in the harness
 (400 games per pairing; each ply loses the sampled CPL for the mover's band)
-produces varied W/D/L mixes — 1200v1200: W170 D32 L198 (score 0.465);
-1200v1600: score 0.219 vs Elo expectancy 0.091; 1600v1200: 0.806 vs 0.909.
-Directionally Elo-tracking with normal variance; the model is harsher than
-reality at the extremes, which is the safe side.
+produces varied W/D/L mixes — 1200v1200: W186 D34 L180 (score 0.507);
+1200v1600: score 0.254 vs Elo expectancy 0.091; 1600v1200: 0.806 vs 0.909.
+Directionally Elo-tracking with normal variance; the toy eval-walk is harsher
+than reality at the extremes, which is the safe side.
 
 **Badge grading alignment (v4.4, rewritten to Chess.com's published model):**
 move badges now use Chess.com's exact Expected Points table (Best 0.00–0.00,
@@ -369,18 +397,18 @@ ratio to the opponent's clock: ahead on time buys longer thinks, running low
 (<15s, or far behind the opponent) collapses them toward the 80ms scramble
 floor and suppresses long thinks, and the picker's time-pressure term rises
 so time-trouble moves are sloppier too. Measured harness means @1400: ahead
-2108ms, equal 1707ms, behind (60s vs 300s) 597ms, scramble (12s vs 300s)
-224ms. Chrome-verified with fake 12s-vs-300s clocks: think delays of
+1488ms, equal 1196ms, behind (60s vs 300s) 459ms, scramble (12s vs 300s)
+174ms. Chrome-verified with fake 12s-vs-300s clocks: think delays of
 216ms/80ms vs 1122–1741ms without clock pressure, sampled moves differing
 from engine best, cycle intact.
 
 **Opponent pace matching (added after that):** the extension times how long
 the opponent takes per move (turn-start → their move landing, 350ms EMA
-adjustment for animation/poll lag) and blends our think delay 70% toward
+adjustment for animation/poll lag) and blends our think delay 45% toward
 that pace, plus spends ~2% of any banked clock surplus per move so the
 clocks don't drift apart (the "us on 8:00, opponent on 5:00" tell). Harness
-paired means @1400: opponent ~0.7s/move → our mean 1004ms; opponent ~4s →
-3314ms; with 600s banked vs opponent's 300s at matched 2s pace, our mean
-rises 1914ms → 4466ms. Chrome-verified: vs 200ms-reply opponent our second
+paired means @1400: opponent ~0.7s/move → our mean 927ms; opponent ~4s →
+2760ms; with 600s banked vs opponent's 300s at matched 2s pace, our mean
+rises 1649ms → 4227ms. Chrome-verified: vs 200ms-reply opponent our second
 think was 171ms; vs 3000ms-reply opponent it was 2300ms with the measured
 `opp pace ~2.7s/move` EMA in the log.
