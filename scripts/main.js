@@ -1715,12 +1715,19 @@ function expectedPoints(score, color) {
 
 // Rank Push: button labels that start the next game in the SAME mode, in
 // priority order. "New Game" (ranked queue, same time control) and the bot
-// equivalents come first; "Rematch" (same opponent) is the last resort.
+// equivalents come first. Chess.com's live game-over modal often shows the
+// time control instead of the words "New Game" ("New 1 min", "New 3 min",
+// "New 10+5"), so those labels are matched too. "Rematch" (same opponent) is
+// only a last resort when no New Game button is offered.
 // Pure: unit-tested against label lists harvested from the game-over modal.
-const NEW_GAME_LABELS = ['new game', 'next bot', 'new bot', 'play again', 'next puzzle', 'rematch'];
+const NEW_GAME_LABELS = ['new game', 'next bot', 'new bot', 'play again', 'next puzzle'];
+const NEW_GAME_TIME_RE = /^(?:new|play)\s+\d+\s*(?:(?:\+|\|)\s*\d+|(?:min|mins|minute|minutes|sec|secs|second|seconds|m|s)\b|$)/;
+function normalizeRankPushLabel(t) {
+  return String(t || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
 function pickNewGameLabel(texts) {
   if (!texts || !texts.length) return -1;
-  const norm = texts.map(t => String(t || '').replace(/\s+/g, ' ').trim().toLowerCase());
+  const norm = texts.map(normalizeRankPushLabel);
   for (const want of NEW_GAME_LABELS) {
     const i = norm.indexOf(want);
     if (i >= 0) return i;
@@ -1732,7 +1739,11 @@ function pickNewGameLabel(texts) {
     const i = norm.findIndex(t => t.startsWith(want));
     if (i >= 0) return i;
   }
-  return -1;
+  // "New 1 min", "New 3 min", "New 10+5", "New 1|0", "Play 3 min" — the
+  // current Chess.com live-game button includes the time control in its text.
+  const timeIdx = norm.findIndex(t => NEW_GAME_TIME_RE.test(t));
+  if (timeIdx >= 0) return timeIdx;
+  return norm.indexOf('rematch');
 }
 
 // Classify a played move from ONE engine search (the same-search data the
@@ -3286,10 +3297,50 @@ function rankPushButtonOk(el) {
   return !!(r.width && r.height);
 }
 
+const RANK_PUSH_MODAL_SELECTOR = '[class*="game-over"], [data-testid*="game-over"], [data-cy*="game-over"], [class*="gameOver"], [role="dialog"], [class*="modal"]';
+
+// Does this element identify itself as New Game / New Bot (rather than the
+// Rematch fallback)? Current Chess.com uses data-cy hooks like
+// "game-over-modal-new-game-button" and labels the live-game button with the
+// time control ("New 1 min"), which pure text matching can miss when the UI
+// changes wording or language.
+function rankPushExplicitNew(el) {
+  if (!el || !el.getAttribute) return false;
+  const cy = String(el.getAttribute('data-cy') || '').toLowerCase();
+  const aria = normalizeRankPushLabel(el.getAttribute('aria-label') || '');
+  if (/rematch|decline|reject|cancel|accept/.test(cy + ' ' + aria)) return false;
+  if (/new[-_ ]?(?:game|bot)|next[-_ ]?bot/.test(cy)) return true;
+  if (aria && aria !== 'rematch' && pickNewGameLabel([aria]) === 0) return true;
+  return false;
+}
+
+// A visible but not-yet-clickable New Game / New Bot button (e.g. disabled
+// while the game-over modal settles). While one exists, never fall back to
+// Rematch — wait for New Game to become clickable instead.
+function hasBlockedRankPushNewButton() {
+  let found = false;
+  document.querySelectorAll(RANK_PUSH_MODAL_SELECTOR).forEach(box => {
+    if (found) return;
+    const br = box.getBoundingClientRect ? box.getBoundingClientRect() : null;
+    if (!br || !br.width || !br.height) return;
+    box.querySelectorAll('button, [role="button"], a').forEach(el => {
+      if (found) return;
+      if (el.closest && (el.closest('#cc-panel') || el.closest('nav, header, footer'))) return;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      if (rankPushButtonOk(el)) return; // clickable -> detectGameOverAction picks it
+      const txt = normalizeRankPushLabel(el.textContent);
+      const isNew = rankPushExplicitNew(el) || (txt && txt !== 'rematch' && pickNewGameLabel([txt]) === 0);
+      if (isNew) found = true;
+    });
+  });
+  return found;
+}
+
 function gameOverModalButtons() {
   const out = [];
   const seen = new Set();
-  document.querySelectorAll('[class*="game-over"], [data-testid*="game-over"], [class*="gameOver"], [role="dialog"], [class*="modal"]')
+  document.querySelectorAll(RANK_PUSH_MODAL_SELECTOR)
     .forEach(box => {
       const br = box.getBoundingClientRect ? box.getBoundingClientRect() : null;
       if (!br || !br.width || !br.height) return;
@@ -3339,13 +3390,19 @@ function detectGameOverAction() {
   }
   if (!btns.length) return null;
   const labels = btns.map(el => el.textContent || '');
-  const idx = pickNewGameLabel(labels);
+  let idx = pickNewGameLabel(labels);
+  // Prefer an explicit data-cy New Game / New Bot button if text matching
+  // fell through to the Rematch fallback or found nothing.
+  const explicitIdx = btns.findIndex(rankPushExplicitNew);
+  if (explicitIdx >= 0 && (idx < 0 || normalizeRankPushLabel(labels[idx]) === 'rematch')) idx = explicitIdx;
   if (idx < 0) return null;
   const el = btns[idx];
-  const box = el.closest('[class*="game-over"], [data-testid*="game-over"], [class*="gameOver"], [role="dialog"], [class*="modal"]');
-  const key = String((box && box.textContent) || labels[idx] || '')
-    .replace(/\s+/g, ' ').trim().slice(0, 120) + '|' + labels[idx].trim().toLowerCase();
-  return { el, label: labels[idx].trim(), key };
+  const label = (labels[idx] || '').trim() || (el.getAttribute('aria-label') || '').trim();
+  if (normalizeRankPushLabel(label) === 'rematch' && hasBlockedRankPushNewButton()) return null;
+  const box = el.closest(RANK_PUSH_MODAL_SELECTOR);
+  const key = String((box && box.textContent) || label || '')
+    .replace(/\s+/g, ' ').trim().slice(0, 120) + '|' + normalizeRankPushLabel(label);
+  return { el, label, key };
 }
 
 function checkRankPush() {

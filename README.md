@@ -20,7 +20,7 @@ It grew into games, puzzles and Puzzle Rush support, move-quality badges, an eva
   The grade comes from the same engine search that chose the move (best-vs-played in one MultiPV search), not from two different searches, so it doesn't flip around between games. It's engine-based, not Chess.com's server analysis, so it's the same *model* rather than a guaranteed identical verdict on every move.
 - Draws a little eval bar next to the board. Also toggleable.
 - Can play the move itself with **Autoplay** — it drags (or clicks) the piece, handles castling and promotions, then checks that the board ended up exactly where Stockfish expected. If a move doesn't register, it tries another input method instead of pretending it worked.
-- **Rank push** (on by default): when a game finishes, it clicks **New Game** (or **New Bot** against the computer) so the next game in the same mode starts right away, and if Chess.com reloads the page for the new game, analysis resumes by itself instead of dropping back to "Start Analysis". Toggle it off in the panel if you'd rather click through the results screen yourself.
+- **Rank push** (on by default): when a game finishes, it clicks **New Game** (including Chess.com's time-control label like **New 1 min**, or **New Bot** against the computer) so the next game in the same mode starts right away, and if Chess.com reloads the page for the new game, analysis resumes by itself instead of dropping back to "Start Analysis". Toggle it off in the panel if you'd rather click through the results screen yourself.
 
 When it's the opponent's turn the headline just says **“Waiting for opponent…”** and nothing is highlighted. Their move belongs in the “opponent just played” card once they've actually played it — the big suggestion slot is only for your moves. The predicted-reply card still shows your likely next move from the engine line.
 
@@ -39,7 +39,7 @@ Beast, Fast and Human switch each other off. Settings (including badges and the 
 
 ### Easiest way: the release ZIP
 
-1. Go to the [Releases page](https://github.com/rahulcvwebsitehosting/chesscheat-pro/releases) and download **`ChessCheat-Pro-v4.6.1.zip`** from the latest release.
+1. Go to the [Releases page](https://github.com/rahulcvwebsitehosting/chesscheat-pro/releases) and download **`ChessCheat-Pro-v4.6.2.zip`** from the latest release.
 2. Unzip it somewhere you'll find it again (for example a new folder on your Desktop). On Windows: right-click the ZIP → **Extract All**. On macOS: double-click it.
 3. Open `chrome://extensions` in Chrome (or `edge://extensions` in Edge) and switch on **Developer mode** (top-right toggle).
 4. Click **Load unpacked** and select the extracted folder — the one that has `manifest.json` at the top level. (Don't pick the ZIP file itself; Chrome needs the unzipped folder.)

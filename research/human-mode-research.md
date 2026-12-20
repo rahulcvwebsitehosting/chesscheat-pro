@@ -557,3 +557,38 @@ move cycles, and `castle-e2e.js` still passes **10/10** (Beast `e1g1`,
 Human ~1400/2200 castling to Kg1/Rf1). `npm test`, `npm run test:human`
 (20,000 decisions per band; new bullet clock assertions pass), and
 `npm run check` all pass.
+
+### 10.3 Human Mode v4.6.2 — Rank Push clicks New Game ("New 1 min"), not Rematch
+
+Reported after v4.6.1: *"instead of pressing new game in rankpush it presses
+rematch fix that."* Root cause: Chess.com's current live-game modal labels
+the New Game button with the time control — **"New 1 min"**, "New 3 min",
+"New 10 min", etc. — instead of the literal words "New Game".
+`pickNewGameLabel` only matched `new game`, `new bot`, `play again`, … so it
+skipped "New 1 min" and fell through to its last-resort exact `rematch`
+match, clicking Rematch instead.
+
+- **Label matching:** `pickNewGameLabel` now recognizes time-control labels
+  `new`/`play` + number + unit/format (`New 1 min`, `New 3 min`,
+  `New 10+5`, `New 1|0`, `Play 3 min`, even bare `New 1`), ignores
+  zero-width/NBSP formatting, and keeps priority New Game/New Bot/Next
+  Bot/Play Again/Next Puzzle → time-control New … → exact Rematch fallback.
+  Rematch no longer prefix-matches, so "Accept Rematch", "Decline Rematch"
+  and "Cancel Rematch" are never treated as New Game.
+- **DOM guards:** game-over container detection also includes
+  `[data-cy*="game-over"]`; explicit Chess.com hooks
+  (`data-cy="game-over-modal-new-game-button"` / `new-bot-button`, or an
+  aria-label that reads New Game/New Bot) override a Rematch fallback even
+  if the visible text is localized ("Nouvelle partie 1 min"). If a visible
+  New Game/New Bot button is present but disabled, Rank Push waits for it
+  to become clickable instead of falling back to Rematch.
+- **Verification:** `npm test` adds label regressions for the current live
+  modal (`Game Review`, `New 1 min`, `Rematch` → `New 1 min`), Rematch-listed-
+  first order, `New 10+5`, `New 1|0`, `Play 3 min`, `New 1`, NBSP/zero-width
+  text, `New Game` beating `New 1 min`, and rematch-offer controls returning
+  `-1`. Chrome E2E (`rankpush-e2e.js`, fake game-over modal, 7 scenarios)
+  passed all: live New 1 min + Rematch, Rematch-first text-only,
+  disabled-New-1-min waiting (clicked `New 1 min` only), rematch-offer
+  buttons (clicked nothing), localized data-cy new-game button, bot
+  `New Bot`, and `Play 3 min`. `npm test`, `npm run test:human` and
+  `npm run check` pass.

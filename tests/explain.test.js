@@ -375,6 +375,24 @@ check('rankPush: suffixed label matches by prefix',
   pickNewGameLabel(['Close', 'New Game (10+5)']) === 1);
 check('rankPush: bare Next is not trusted by prefix',
   pickNewGameLabel(['Next Move']) === -1);
+check('rankPush: current live-game "New 1 min" button beats Rematch',
+  pickNewGameLabel(['Game Review', 'New 1 min', 'Rematch']) === 1);
+check('rankPush: time-control New labels beat Rematch in any order',
+  pickNewGameLabel(['Rematch', 'New 1 min']) === 1 &&
+  pickNewGameLabel(['Rematch', 'New 3 min']) === 1 &&
+  pickNewGameLabel(['Rematch', 'New 10 min']) === 1 &&
+  pickNewGameLabel(['New 10+5', 'Rematch']) === 0 &&
+  pickNewGameLabel(['Rematch', 'New 1|0']) === 1 &&
+  pickNewGameLabel(['Play 3 min', 'Rematch']) === 0 &&
+  pickNewGameLabel(['Rematch', 'New 1']) === 1 &&
+  pickNewGameLabel(['\u200BNew\u00a01 min', 'Rematch']) === 0);
+check('rankPush: New Game still beats New 1 min',
+  pickNewGameLabel(['New 1 min', 'New Game']) === 1 &&
+  pickNewGameLabel(['Rematch', 'New Game (10+5)', 'New 1 min']) === 1);
+check('rankPush: rematch-offer labels are never treated as New Game',
+  pickNewGameLabel(['Accept Rematch']) === -1 &&
+  pickNewGameLabel(['Decline Rematch', 'Cancel Rematch']) === -1 &&
+  pickNewGameLabel(['Rematch']) === 0);
 
 // --- Castling rights, en-passant square and real engine FEN (v4.6) ---
 // The engine used to receive "w - - 0 1" always: it could never generate a
