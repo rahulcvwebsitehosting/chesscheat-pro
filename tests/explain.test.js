@@ -6,8 +6,8 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel};')();
-const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel } = api;
+const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel};')();
+const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel } = api;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -233,6 +233,29 @@ b = applyUci(applyUci(applyUci(start, 'e2e4'), 'e7e5'), 'g1f3');
 check('pawn move with PV capture elsewhere is not a sacrifice',
   moveSacrificesMaterial(b, 'd7d6', ['f3e5']) === 0,
   moveSacrificesMaterial(b, 'd7d6', ['f3e5']));
+// Regression (E2E fake Brilliant): a normal equal exchange of the moved piece
+// that the PV immediately recaptures is NOT a piece sacrifice. After
+// 1.e4 e5 2.d4 c5 3.dxe5 d6 4.Nf3, the engine line is 4...Nc6 5.Bb5 Bg4
+// 6.Nc3 Bxf3 7.Qxf3: 6...Bxf3 takes the knight, 7.Qxf3 takes the bishop back.
+b = parseBoard('rnbqkbnr/pp3ppp/3p4/2p1P3/4P3/8/PPP2PPP/RNBQKBNR');
+const nf3ExchangePv = ['b8c6', 'f1b5', 'c8g4', 'b1c3', 'g4f3', 'd1f3', 'd6e5', 'f3h5'];
+check('Nf3 ...Bxf3 Qxf3 equal exchange is not a sacrifice',
+  moveSacrificesMaterial(b, 'g1f3', nf3ExchangePv) === 0,
+  moveSacrificesMaterial(b, 'g1f3', nf3ExchangePv));
+// Same search data: top move with a flat exchange is Best (★), never Brilliant.
+let exBadge = classifyMove({ mover: 'w', bestScoreWhite: { cp: 3.02 }, secondScoreWhite: { cp: 2.96 },
+  playedScoreWhite: { cp: 3.02 }, playedIsBest: true,
+  sacrifice: moveSacrificesMaterial(b, 'g1f3', nf3ExchangePv), rating: 1800 });
+check('equal exchange in PV => Best, not Brilliant', exBadge && exBadge.kind === 'best', JSON.stringify(exBadge));
+// But an exchange that does NOT get recaptured still counts as a sacrifice.
+b = parseBoard('4k1n1/6p1/8/4P3/8/8/8/4K3');
+check('...Nf6 exf6 gxf6 (knight for pawn) counts as a 2-pawn sacrifice',
+  moveSacrificesMaterial(b, 'g8f6', ['e5f6', 'g7f6']) === 2,
+  moveSacrificesMaterial(b, 'g8f6', ['e5f6', 'g7f6']));
+b = parseBoard('6k1/8/8/8/8/3B4/8/4K3');
+check('Bxh7+ Kxh7 with nothing recaptured counts as a 3-pawn sacrifice',
+  moveSacrificesMaterial(b, 'd3h7', ['g8h7']) === 3,
+  moveSacrificesMaterial(b, 'd3h7', ['g8h7']));
 
 // 27. Move classification: Chess.com's published Expected Points table.
 let cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, playedScoreWhite: { cp: 0.5 }, playedIsBest: true, sacrifice: 0 });
@@ -353,13 +376,106 @@ check('rankPush: suffixed label matches by prefix',
 check('rankPush: bare Next is not trusted by prefix',
   pickNewGameLabel(['Next Move']) === -1);
 
+// --- Castling rights, en-passant square and real engine FEN (v4.6) ---
+// The engine used to receive "w - - 0 1" always: it could never generate a
+// castle (so it shuffled the king instead) or an en-passant capture.
+check('castlingField: start position has all four rights', castlingField(start, '') === 'KQkq', castlingField(start, ''));
+check('castlingField: rights vanish with a rook or king off its home square',
+  castlingField(parseBoard('4k3/8/8/8/8/8/8/R3K2R'), '') === 'KQ' &&
+  castlingField(parseBoard('r3k3/8/8/8/8/8/8/4K3'), '') === 'q' &&
+  castlingField(parseBoard('4k3/8/8/8/8/8/8/4K3'), '') === '-');
+check('castlingField: revoked mask removes rights even with pieces home',
+  castlingField(start, 'KQ') === 'kq' && castlingField(start, 'KQkq') === '-' && castlingField(start, 'Qq') === 'Kk');
+check('castleRightsMissing: complement of placement rights (records skipped moves)',
+  castleRightsMissing(start) === '' &&
+  castleRightsMissing(parseBoard('4k3/8/8/8/8/8/8/R3K3')) === 'Kkq' &&
+  castleRightsMissing(parseBoard('r3k3/8/8/8/8/8/8/4K3')) === 'KQk' &&
+  castleRightsMissing(parseBoard('4k3/8/8/8/8/8/8/4K3')) === 'KQkq');
+check('mergeCastleLost: unions and de-duplicates', mergeCastleLost('KQ', 'kq') === 'KQkq' && mergeCastleLost('K', 'Kq') === 'Kq');
+check('castleRightsLostByMove: king move kills both, rook move kills its side',
+  castleRightsLostByMove(start, 'e2e4') === '' &&
+  castleRightsLostByMove(start, 'e1g1') === 'KQ' &&
+  castleRightsLostByMove(start, 'h1h2') === 'K' &&
+  castleRightsLostByMove(start, 'a1a2') === 'Q' &&
+  castleRightsLostByMove(start, 'a8a7') === 'q' &&
+  castleRightsLostByMove(start, 'h8h7') === 'k' &&
+  castleRightsLostByMove(start, 'e8e7') === 'kq');
+check('castleRightsLostByMove: capturing a rook on its home corner kills that right',
+  castleRightsLostByMove(start, 'd5h1') === 'K' && castleRightsLostByMove(start, 'd4a8') === 'q');
+check('epSquareAfter: double push leaves the skipped square, anything else "-"',
+  epSquareAfter(start, 'e2e4') === 'e3' && epSquareAfter(start, 'd2d4') === 'd3' &&
+  epSquareAfter(start, 'e2e3') === '-' && epSquareAfter(start, 'g1f3') === '-' &&
+  epSquareAfter(start, 'e7e5') === 'e6' && epSquareAfter(start, 'e4d5') === '-');
+check('engineFen: carries castling + en-passant (never the old "- -" default)',
+  engineFen(START, 'w', { castling: 'KQkq', ep: '-' }) === START + ' w KQkq - 0 1' &&
+  engineFen(START, 'b', { castling: 'KQkq', ep: 'e3' }) === START + ' b KQkq e3 0 1' &&
+  engineFen(START, 'w', { castling: 'bogus', ep: 'z9' }) === START + ' w - - 0 1');
+let fe = fullFenExtras(START + ' w KQkq e3 0 1', START);
+check('fullFenExtras: parses a matching full FEN',
+  !!fe && fe.castling === 'KQkq' && fe.ep === 'e3' && fe.side === 'w', JSON.stringify(fe));
+check('fullFenExtras: rejects another board, a bad side or a truncated FEN',
+  fullFenExtras('4k3/8/8/8/8/8/8/4K3 w - - 0 1', START) === null &&
+  fullFenExtras(START + ' x KQkq -', START) === null &&
+  fullFenExtras(START + ' w KQkq', START) === null &&
+  fullFenExtras(START + ' w ZZZ -', START) === null &&
+  fullFenExtras(null, START) === null);
+const castleBoard = parseBoard('4k3/8/8/8/8/8/8/R3K2R');
+const castleFenPart = '4k3/8/8/8/8/8/8/R3K2R';
+let re = resolveFenExtras({ board: castleBoard, fenPart: castleFenPart, side: 'w', lost: '', lastEp: '-' });
+check('resolveFenExtras: infers both white castles from placement',
+  re.castling === 'KQ' && re.ep === '-' && re.source === 'inferred', JSON.stringify(re));
+re = resolveFenExtras({ board: castleBoard, fenPart: castleFenPart, side: 'w', lost: 'K', lastEp: 'e6' });
+check('resolveFenExtras: honours tracked revocation + last double push',
+  re.castling === 'Q' && re.ep === 'e6', JSON.stringify(re));
+re = resolveFenExtras({ board: castleBoard, fenPart: castleFenPart, side: 'w', lost: '', lastEp: '-', pageFen: castleFenPart + ' b KQ - 0 1' });
+check('resolveFenExtras: ignores a page FEN for the wrong side',
+  re.castling === 'KQ' && re.source === 'inferred', JSON.stringify(re));
+re = resolveFenExtras({ board: castleBoard, fenPart: castleFenPart, side: 'w', lost: 'KQ', lastEp: '-', pageFen: castleFenPart + ' w KQ - 0 1' });
+check('resolveFenExtras: validated page FEN (matching board + side) is authoritative',
+  re.castling === 'KQ' && re.source === 'page', JSON.stringify(re));
+const qOnly = parseBoard('4k3/8/8/8/8/8/8/R3K3');
+re = resolveFenExtras({ board: qOnly, fenPart: '4k3/8/8/8/8/8/8/R3K3', side: 'w', lost: '', lastEp: '-', pageFen: '4k3/8/8/8/8/8/8/R3K3 w KQ e3 0 1' });
+check('resolveFenExtras: page FEN intersected with what the board permits',
+  re.castling === 'Q' && re.ep === 'e3', JSON.stringify(re));
+
+check('legalMoves: generates both castles when path clear and unattacked',
+  legalMoves(castleBoard, 'w').includes('e1g1') && legalMoves(castleBoard, 'w').includes('e1c1'),
+  legalMoves(castleBoard, 'w').join(','));
+check('legalMoves: castling honours the castleLost mask',
+  legalMoves(castleBoard, 'w', { castleLost: 'K' }).includes('e1c1') &&
+  !legalMoves(castleBoard, 'w', { castleLost: 'K' }).includes('e1g1') &&
+  !legalMoves(castleBoard, 'w', { castleLost: 'KQ' }).some(u => u === 'e1g1' || u === 'e1c1'));
+check('legalMoves: no castling through an attacked square',
+  !legalMoves(parseBoard('4k3/8/8/8/8/8/5r2/R3K2R'), 'w').includes('e1g1') &&
+  legalMoves(parseBoard('4k3/8/8/8/8/8/5r2/R3K2R'), 'w').includes('e1c1'));
+check('legalMoves: no castling out of check or through a blocked square',
+  !legalMoves(parseBoard('4k3/8/8/8/4r3/8/8/R3K2R'), 'w').some(u => u === 'e1g1' || u === 'e1c1') &&
+  !legalMoves(parseBoard('4k3/8/8/8/8/8/8/R3KB1R'), 'w').includes('e1g1') &&
+  legalMoves(parseBoard('4k3/8/8/8/8/8/8/R3KB1R'), 'w').includes('e1c1'));
+check('legalMoves: black castles too',
+  legalMoves(parseBoard('r3k2r/8/8/8/8/8/8/4K3'), 'b').includes('e8g8') &&
+  legalMoves(parseBoard('r3k2r/8/8/8/8/8/8/4K3'), 'b').includes('e8c8'));
+check('boardNonPawnMaterial: start is 62, bare kings are 0',
+  boardNonPawnMaterial(start) === 62 && boardNonPawnMaterial(parseBoard('4k3/8/8/8/8/8/8/4K3')) === 0);
+check('isOpeningPhase: move number <= 16 or lots of material when history unknown',
+  isOpeningPhase(start, 5) === true && isOpeningPhase(start, 20) === false &&
+  isOpeningPhase(start, null) === true && isOpeningPhase(parseBoard('4k3/8/8/8/8/8/8/4K3'), null) === false);
+
 // --- Human mode: band params, legal generator, pick model ---
 const hp600 = humanBandParams(600), hp1000 = humanBandParams(1000), hp2200 = humanBandParams(2200);
 check('human params: temperature falls as Elo rises',
   hp600.temperatureCp > hp1000.temperatureCp && hp1000.temperatureCp > hp2200.temperatureCp,
   JSON.stringify([hp600.temperatureCp, hp1000.temperatureCp, hp2200.temperatureCp]));
-check('human params: collapse probability falls as Elo rises',
+check('human params: collapse (slip) probability falls as Elo rises',
   hp600.collapseProb > hp1000.collapseProb && hp1000.collapseProb > hp2200.collapseProb);
+check('human params: mistake and blunder probabilities both fall as Elo rises',
+  hp600.mistakeProb > hp1000.mistakeProb && hp1000.mistakeProb > hp2200.mistakeProb &&
+  hp600.blunderProb > hp1000.blunderProb && hp1000.blunderProb > hp2200.blunderProb);
+check('human params: blunders are rarer than mistakes, more so at higher Elo',
+  hp600.mistakeProb > hp600.blunderProb * 5 && hp2200.mistakeProb > hp2200.blunderProb * 20);
+check('human params: catastrophe severity temp falls with Elo (mild errors dominate)',
+  hp600.blunderTempCp > hp1000.blunderTempCp && hp1000.blunderTempCp > hp2200.blunderTempCp &&
+  hp2200.blunderTempCp > 0 && Number.isFinite(hp600.errorTempCp));
 check('human params: Elo clamped to 300..2600',
   humanBandParams(50).elo === 300 && humanBandParams(9999).elo === 2600);
 check('legalMoves: start position has 20 white moves', legalMoves(start, 'w').length === 20,
@@ -378,21 +494,90 @@ check('beast still wins over human when both set',
 
 const seqRng = (vals) => { let i = 0; return () => vals[Math.min(i++, vals.length - 1)]; };
 const candSet = [
-  { uci: 'e2e4', scoreWhite: { cp: 0.2 } },
-  { uci: 'd2d4', scoreWhite: { cp: -0.3 } },
-  { uci: 'g1f3', scoreWhite: { cp: -1.8 } },
-  { uci: 'b1c3', scoreWhite: { cp: -5.8 } },
+  { uci: 'e2e4', scoreWhite: { cp: 0.2 } },   // loss 0   -> top
+  { uci: 'd2d4', scoreWhite: { cp: -0.3 } },  // loss 50  -> near
+  { uci: 'g1f3', scoreWhite: { cp: -1.8 } },  // loss 200 -> mistake
+  { uci: 'b1c3', scoreWhite: { cp: -5.8 } },  // loss 600 -> blunder
 ];
-let pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 1800, rng: seqRng([0.99, 0.0]), collapseProb: 0 });
-check('humanPick: roll near 0 picks the engine best move', pick && pick.uci === 'e2e4' && pick.lossCp === 0, JSON.stringify(pick));
-pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 600, rng: seqRng([0.99, 0.999]), collapseProb: 0 });
-check('humanPick: roll near 1 picks the worst candidate', pick && pick.uci === 'b1c3' && pick.lossCp === 600, JSON.stringify(pick));
-pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 600, rng: seqRng([0.0, 0.5]), collapseProb: 1 });
-check('humanPick: collapse picks a legal move outside the candidates',
-  pick && pick.collapsed === true && !candSet.some(c => c.uci === pick.uci) && legalMoves(start, 'w').includes(pick.uci),
+let pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 1800, rng: seqRng([0.0, 0.0]), collapseProb: 0 });
+check('humanPick: top roll picks the engine best move',
+  pick && pick.uci === 'e2e4' && pick.lossCp === 0 && pick.kind === 'top' && !pick.collapsed, JSON.stringify(pick));
+pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 1800, rng: seqRng([0.7, 0.0]), collapseProb: 0 });
+check('humanPick: near roll picks a near-equal alternative',
+  pick && pick.uci === 'd2d4' && pick.lossCp === 50 && pick.kind === 'near' && !pick.collapsed, JSON.stringify(pick));
+pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 1800, rng: seqRng([0.85, 0.0]), collapseProb: 0 });
+check('humanPick: mistake pool picks a real but human-sized error (60..200cp)',
+  pick && pick.uci === 'g1f3' && pick.lossCp === 200 && pick.kind === 'mistake', JSON.stringify(pick));
+pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 1800, rng: seqRng([0.997, 0.0]), collapseProb: 0 });
+check('humanPick: blunder pool is rare and picks the decisive error',
+  pick && pick.uci === 'b1c3' && pick.lossCp === 600 && pick.kind === 'blunder', JSON.stringify(pick));
+pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 600, rng: seqRng([0.999, 0.0]), collapseProb: 0.3 });
+check('humanPick: off-candidate slip is a natural legal move outside the candidates',
+  pick && pick.collapsed === true && pick.kind === 'slip' && pick.lossCp === null &&
+  !candSet.some(c => c.uci === pick.uci) && legalMoves(start, 'w').includes(pick.uci) &&
+  (pick.uci[0] === pick.uci[2] && pick.uci[1] >= '2' && pick.uci[1] <= '4' ? true : /^[b-g]1[a-h]3$/.test(pick.uci)),
   JSON.stringify(pick));
 check('humanPick: no candidates => null',
   humanPickMove({ boardBefore: start, side: 'w', candidates: [], elo: 1200 }) === null);
+// An aimless king move that the ENGINE lists as a -120cp alternative must not
+// be treated as a human "mistake": only the natural queen concession is.
+const kingErrBoard = parseBoard('4k3/8/8/8/8/8/8/3QK3');
+const kingErrCands = [
+  { uci: 'd1d2', scoreWhite: { cp: 0.5 } },  // best -> top
+  { uci: 'd1d3', scoreWhite: { cp: -0.7 } }, // loss 120 -> plausible mistake
+  { uci: 'e1e2', scoreWhite: { cp: -0.7 } }, // loss 120 -> aimless king move: filtered
+];
+const kingErrPicks = [];
+for (const roll of [0.0, 0.3, 0.6, 0.8, 0.9, 0.95]) {
+  const p = humanPickMove({
+    boardBefore: kingErrBoard, side: 'w', candidates: kingErrCands, elo: 1400,
+    rng: seqRng([roll, 0.0]), collapseProb: 0, moveNumber: 20,
+  });
+  if (p) kingErrPicks.push(p.uci);
+}
+check('humanPick: engine-listed aimless king "mistake" is never chosen; a natural mistake is',
+  kingErrPicks.includes('d1d2') && kingErrPicks.includes('d1d3') && !kingErrPicks.includes('e1e2'),
+  kingErrPicks.join(','));
+// Human slips (the old off-candidate "collapse"): must be natural human moves,
+// never aimless king strolls, early rook shuffles, or a free piece hang.
+const startSlips = humanSlipMoves(start, 'w', { elo: 600, moveNumber: 1 });
+check('slips: start-position slips are legal, never king or rook moves',
+  startSlips.length > 0 &&
+  startSlips.every(s => legalMoves(start, 'w').includes(s.uci) &&
+    !s.uci.startsWith('e1') && !s.uci.startsWith('a1') && !s.uci.startsWith('h1')),
+  startSlips.map(s => s.uci).join(','));
+const slipCastles = humanSlipMoves(castleBoard, 'w', { elo: 1400, moveNumber: 10 });
+const slipCastleW = slipCastles.find(s => s.uci === 'e1g1');
+const slipCastleW2 = slipCastles.find(s => s.uci === 'e1c1');
+const slipPawnW = slipCastles.find(s => /^a2a3$/.test(s.uci) || /^a2a4$/.test(s.uci));
+check('slips: castling is generated and favoured over a quiet pawn push',
+  !!slipCastleW && !!slipCastleW2 && (!slipPawnW || slipCastleW.weight > slipPawnW.weight),
+  JSON.stringify(slipCastles));
+const hangBoard = parseBoard('4k3/8/8/3p4/8/2N5/8/4K3');
+const hangSlips = humanSlipMoves(hangBoard, 'w', { elo: 600, moveNumber: 10 }).map(s => s.uci);
+check('slips: a piece move that hangs the piece for nothing is excluded',
+  !hangSlips.includes('c3e4') && hangSlips.includes('c3b5') && hangSlips.includes('c3d5'),
+  hangSlips.join(','));
+const rookBoard = parseBoard('4k3/8/8/8/8/8/8/R3K3');
+const earlyRookSlips = humanSlipMoves(rookBoard, 'w', { elo: 600, moveNumber: 12 }).map(s => s.uci);
+const lateRookSlips = humanSlipMoves(rookBoard, 'w', { elo: 600, moveNumber: 25 }).map(s => s.uci);
+check('slips: no quiet early rook shuffles; later rook moves/checks allowed',
+  !earlyRookSlips.includes('a1a2') && earlyRookSlips.includes('a1a8') &&
+  lateRookSlips.includes('a1a2'),
+  earlyRookSlips.join(',') + ' | ' + lateRookSlips.join(','));
+const slipPicks = [];
+for (const roll of [0.0, 0.25, 0.5, 0.75, 0.99]) {
+  const p = humanPickMove({
+    boardBefore: castleBoard, side: 'w', candidates: [
+      { uci: 'e1g1', scoreWhite: { cp: 0.2 } },
+      { uci: 'e1c1', scoreWhite: { cp: 0.15 } },
+    ], elo: 1400, rng: seqRng([0.99, roll]), collapseProb: 0.3, moveNumber: 10,
+  });
+  if (p) slipPicks.push(p);
+}
+check('humanPick: forced slip picks are marked collapsed/slip with no engine loss',
+  slipPicks.length === 5 && slipPicks.every(p => p.kind === 'slip' && p.collapsed && p.lossCp === null),
+  JSON.stringify(slipPicks));
 // Capture prior: low Elo grabs material more often than high Elo.
 const capBoard = parseBoard('4k3/8/8/3p4/4P3/8/6N1/4K3');
 const capCands = [

@@ -89,6 +89,8 @@ const S = {
   lastPlayed: null,       // {uci, mover, boardBefore, candidates, book, resultFen, graded}
   uciHistory: [],         // moves observed from the start position (opening book)
   historyFromStart: false,// true only when uciHistory began at the start position
+  castleLost: '',         // castling rights forfeited by observed moves ('KQkq' mask)
+  epSquare: '-',          // en-passant target left by the last observed double push
   liveDepth: 0,           // depth of the engine's latest info line (footer readout)
   liveLines: {},          // MultiPV candidates of the running search: idx -> {pv, scoreWhite, depth}
   rankPushPendingAt: 0,   // when a detected game-over button may be clicked
@@ -256,6 +258,129 @@ function castleRookMove(board, uci) {
   return {
     rookFrom: rcToSq(F.r, kingside ? 7 : 0),
     rookTo: rcToSq(F.r, kingside ? 5 : 3),
+  };
+}
+
+// Castling rights that still exist purely from piece placement, minus any
+// rights already forfeited (`lost`: subset of 'KQkq'). A right only exists
+// while the king sits on e1/e8 and the matching rook on its home corner.
+function castlingField(board, lost) {
+  if (!board) return '-';
+  const l = String(lost || '');
+  const at = (r, f, p) => !!(board[r] && board[r][f] === p);
+  let out = '';
+  if (at(7, 4, 'K')) {
+    if (at(7, 7, 'R') && l.indexOf('K') < 0) out += 'K';
+    if (at(7, 0, 'R') && l.indexOf('Q') < 0) out += 'Q';
+  }
+  if (at(0, 4, 'k')) {
+    if (at(0, 7, 'r') && l.indexOf('k') < 0) out += 'k';
+    if (at(0, 0, 'r') && l.indexOf('q') < 0) out += 'q';
+  }
+  return out || '-';
+}
+
+// Castling rights no longer available purely from `board`'s placement (the
+// complement of castlingField(board, '')). A snapshot that skipped a move
+// (double-ply) can still record a king/rook that is gone for good this way,
+// so a later piece returning home cannot resurrect a forfeited right.
+function castleRightsMissing(board) {
+  const placed = castlingField(board, '');
+  let out = '';
+  for (const ch of 'KQkq') if (placed.indexOf(ch) < 0) out += ch;
+  return out;
+}
+
+// Union of two revoked-rights strings ('KQ' + 'k' => 'KQk').
+function mergeCastleLost(a, b) {
+  let out = '';
+  for (const ch of String(a || '') + String(b || '')) {
+    if ('KQkq'.indexOf(ch) >= 0 && out.indexOf(ch) < 0) out += ch;
+  }
+  return out;
+}
+
+// Which castling rights `uci` permanently forfeits when played on
+// `boardBefore`: moving the king (from any square) kills both rights for that
+// colour; moving a rook off its home corner, or any piece landing on that
+// corner (capturing the rook), kills that corner's right. Pure: unit-tested.
+function castleRightsLostByMove(boardBefore, uci) {
+  if (!boardBefore || !uci || uci.length < 4) return '';
+  const from = uci.slice(0, 2), to = uci.slice(2, 4);
+  const F = sqToRC(from);
+  const p = boardBefore[F.r] && boardBefore[F.r][F.f];
+  let lost = '';
+  if (p) {
+    const c = pieceColor(p), t = p.toLowerCase();
+    if (t === 'k') lost += c === 'w' ? 'KQ' : 'kq';
+    else if (t === 'r') {
+      if (c === 'w' && from === 'h1') lost += 'K';
+      if (c === 'w' && from === 'a1') lost += 'Q';
+      if (c === 'b' && from === 'h8') lost += 'k';
+      if (c === 'b' && from === 'a8') lost += 'q';
+    }
+  }
+  const corner = { h1: 'K', a1: 'Q', h8: 'k', a8: 'q' }[to];
+  if (corner) lost += corner;
+  return mergeCastleLost('', lost);
+}
+
+// The en-passant target square a two-square pawn push leaves behind, else '-'.
+function epSquareAfter(boardBefore, uci) {
+  if (!boardBefore || !uci || uci.length < 4) return '-';
+  const F = sqToRC(uci.slice(0, 2)), T = sqToRC(uci.slice(2, 4));
+  const p = boardBefore[F.r] && boardBefore[F.r][F.f];
+  if (!p || p.toLowerCase() !== 'p' || F.f !== T.f || Math.abs(T.r - F.r) !== 2) return '-';
+  return rcToSq((F.r + T.r) / 2, F.f);
+}
+
+// Full UCI position string for the engine. The castling and en-passant fields
+// are NOT optional decorations: with '-' castling rights Stockfish never
+// generates e1g1/e1c1 (so the bot "just moves the king" instead of castling),
+// and with '-' en passant it cannot see en-passant captures.
+function engineFen(fenPart, side, opts) {
+  const o = opts || {};
+  const castle = o.castling && /^(K?Q?k?q?|-)$/.test(o.castling) && o.castling !== '' ? o.castling : '-';
+  const ep = o.ep && /^([a-h][1-8]|-)$/.test(o.ep) ? o.ep : '-';
+  const half = o.halfmove != null ? o.halfmove : 0;
+  const full = o.fullmove != null ? o.fullmove : 1;
+  return fenPart + ' ' + (side === 'b' ? 'b' : 'w') + ' ' + castle + ' ' + ep + ' ' + half + ' ' + full;
+}
+
+// Castling + en-passant fields from a full FEN (Chess.com's game.getFEN() via
+// page-fen.js) — trusted only when its board part matches the DOM-read board,
+// so a stale page probe can never inject another position's rights.
+function fullFenExtras(fullFen, boardPart) {
+  if (!fullFen || !boardPart || typeof fullFen !== 'string') return null;
+  const f = fullFen.trim().split(/\s+/);
+  if (f.length < 4 || f[0] !== boardPart) return null;
+  if (!/^(K?Q?k?q?|-)$/.test(f[2]) || !/^([a-h][1-8]|-)$/.test(f[3])) return null;
+  if (f[1] !== 'w' && f[1] !== 'b') return null;
+  return { castling: f[2], ep: f[3], side: f[1] };
+}
+
+// Final castling/en-passant fields for the engine position. `pageFen` (from the
+// page's own game object) wins only when its board part AND side match what we
+// are searching; otherwise use the board placement + tracked move revocation
+// (`lost`) and the last observed double-push square (`lastEp`). Page rights are
+// intersected with what the board placement actually permits so a quirky page
+// build can never ask Stockfish for castling with a missing rook/king.
+function resolveFenExtras(args) {
+  const a = args || {};
+  const placed = castlingField(a.board, '');
+  let page = null;
+  try { page = fullFenExtras(a.pageFen, a.fenPart); } catch (e) { page = null; }
+  if (page && page.side === (a.side === 'b' ? 'b' : 'w')) {
+    let valid = '';
+    for (const ch of 'KQkq') {
+      if (page.castling.indexOf(ch) >= 0 && placed.indexOf(ch) >= 0) valid += ch;
+    }
+    return { castling: valid || '-', ep: page.ep || '-', source: 'page' };
+  }
+  return {
+    castling: castlingField(a.board, a.lost),
+    ep: /^[a-h][1-8]$/.test(String(a.lastEp || '')) ? a.lastEp : '-',
+    source: 'inferred',
   };
 }
 
@@ -481,36 +606,33 @@ function buildGoCommand(opts) {
 // play like a human at any Skill Level — it matches human moves only ~35-40%
 // and its errors are context-free. A human at a given Elo instead USUALLY
 // plays the best/natural move, SOMETIMES a near-equal alternative, and
-// OCCASIONALLY makes a clear error (a piece hang, a missed tactic) with a
-// probability that falls as rating rises and never reaches zero. So Human
-// Mode searches at full strength with MultiPV and then samples from THREE
-// pools of the candidates — top (loss <= 10cp), near (11..60cp) and error
-// (>60cp) — weighted by human move priors (captures/checks/development/book),
-// plus a small off-candidate collapse chance for the decisive blunders. The
-// per-move mix is what makes the eval swing like a real game instead of a
-// diluted engine: strong players keep the top move ~7 times in 10, beginners
-// ~3 in 10, and the mistakes cluster after a bad move (see humanFormUpdate).
+// OCCASIONALLY makes a mistake or blunder with a probability that falls as
+// rating rises and never reaches zero. So Human Mode searches at full strength
+// with MultiPV and then samples from pools of the real engine candidates:
+//   top     — engine best / equal (loss <= 10cp)
+//   near    — plausible alternative (10..60cp)
+//   mistake — a real but human-sized error (60..200cp: a pawn, a small tactic)
+//   blunder — a decisive error (>200cp), probability falling STEEPLY with Elo
+// Plus a tiny share of plausible off-candidate "slips" (a natural capture/
+// check/developing move that turns out to lose to a tactic — never a random
+// legal move, king stroll or rook shuffle: see humanSlipMoves). Error
+// candidates are weighted by exp(-(loss - bandFloor) / temp) and by the human
+// move prior, so mild errors dominate and catastrophes are rare; the severity
+// spread tightens with rating and the total error rate falls.
 function humanBandParams(elo) {
   const e = Math.max(300, Math.min(2600, Math.round(elo) || 1200));
-  // [elo, temperatureCp, collapseProb, captureBonus, checkBonus, topProb,
-  //  errorProb] — anchors interpolated linearly; calibrated to the research
-  // targets in research/human-mode-research.md §7.3.
-  //
-  // topProb / errorProb are the key human-ness knobs. Real players do NOT
-  // spread their choices evenly across the top engine lines: they strongly
-  // prefer the best/natural move, sometimes play a near-equal alternative,
-  // and occasionally make a clear error. A flat softmax (the old model) makes
-  // every game look like the same diluted engine. Instead we mix three pools:
-  //   top   — the engine's best (loss <= 10cp)
-  //   near  — a plausible alternative (10..60cp)
-  //   error — a real mistake (>60cp), the source of genuine game swings
+  // [elo, nearTempCp, slipProb, captureBonus, checkBonus, topProb,
+  //  mistakeProb, blunderProb, mistakeTempCp, blunderTempCp] — anchors
+  // interpolated linearly. `errorProb` is the combined real-error share
+  // (mistake + blunder); `collapseProb` is the plausible-slip share (kept
+  // under its historical name). Every error knob falls as Elo rises.
   const anchors = [
-    [600,  48, 0.030, 0.9,  0.7,  0.30, 0.38],
-    [1000, 42, 0.018, 0.6,  0.5,  0.42, 0.33],
-    [1400, 36, 0.010, 0.4, 0.35, 0.52, 0.26],
-    [1800, 30, 0.005, 0.25, 0.25, 0.62, 0.19],
-    [2200, 24, 0.002, 0.12, 0.15, 0.72, 0.12],
-    [2600, 20, 0.001, 0.08, 0.10, 0.78, 0.08],
+    [600,  46, 0.0080, 0.9,  0.7,  0.32, 0.300, 0.038, 110, 120],
+    [1000, 41, 0.0050, 0.6,  0.5,  0.42, 0.280, 0.024, 100, 105],
+    [1400, 36, 0.0030, 0.4,  0.35, 0.52, 0.240, 0.014, 90,  90],
+    [1800, 31, 0.0015, 0.25, 0.25, 0.62, 0.190, 0.007, 80,  78],
+    [2200, 26, 0.0006, 0.12, 0.15, 0.72, 0.100, 0.003, 70, 66],
+    [2600, 22, 0.0002, 0.08, 0.10, 0.78, 0.065, 0.0012, 60, 55],
   ];
   let lo = anchors[0], hi = anchors[0];
   if (e >= anchors[anchors.length - 1][0]) { lo = hi = anchors[anchors.length - 1]; }
@@ -521,15 +643,44 @@ function humanBandParams(elo) {
   }
   const t = hi[0] === lo[0] ? 0 : (e - lo[0]) / (hi[0] - lo[0]);
   const lerp = (a, b) => a + (b - a) * t;
+  const mistakeProb = lerp(lo[6], hi[6]);
+  const blunderProb = lerp(lo[7], hi[7]);
   return {
     elo: e,
-    temperatureCp: lerp(lo[1], hi[1]),
-    collapseProb: lerp(lo[2], hi[2]),
+    temperatureCp: lerp(lo[1], hi[1]),   // spread across near-equal moves
+    collapseProb: lerp(lo[2], hi[2]),    // plausible off-candidate slip rate
     captureBonus: lerp(lo[3], hi[3]),
     checkBonus: lerp(lo[4], hi[4]),
     topProb: lerp(lo[5], hi[5]),
-    errorProb: lerp(lo[6], hi[6]),
+    mistakeProb,
+    blunderProb,
+    errorProb: mistakeProb + blunderProb,
+    mistakeTempCp: lerp(lo[8], hi[8]),
+    blunderTempCp: lerp(lo[9], hi[9]),
+    errorTempCp: lerp(lo[9], hi[9]),     // historical alias (= blunder severity)
   };
+}
+
+// Non-pawn material still on the board (both sides, kings/pawns excluded):
+// the start position is 62. Lets the choice model recognise the opening/early
+// middlegame even when the game was joined mid-way (no move counter/history).
+function boardNonPawnMaterial(board) {
+  if (!board) return 0;
+  let m = 0;
+  for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
+    const p = board[r][f];
+    if (!p) continue;
+    const t = p.toLowerCase();
+    if (t === 'p' || t === 'k') continue;
+    m += PIECE_VALUE[t] || 0;
+  }
+  return m;
+}
+// Opening/early phase: first ~16 moves when history exists, otherwise most
+// pieces still on the board (>= 5 minor pieces + a queen worth of material).
+function isOpeningPhase(board, moveNumber) {
+  if (moveNumber != null) return moveNumber <= 16;
+  return boardNonPawnMaterial(board) >= 34;
 }
 
 // Per-game "personality": two players at the same rating are not the same
@@ -605,9 +756,11 @@ function humanMovePrior(opts) {
   const isCapture = !!target && pieceColor(target) !== side;
   const isEp = type === 'p' && F.f !== T.f && !target;
   const isCastle = type === 'k' && Math.abs(T.f - F.f) === 2;
+  const inCheckNow = isInCheck(board, side);
   const givesCheck = isInCheck(applyUci(board, uci), oppColor(side));
   const moveNumber = o.moveNumber != null ? o.moveNumber : 1;
   const opening = moveNumber <= 12;
+  const early = moveNumber <= 16;
   let w = 1;
 
   // Material: humans grab, especially at low Elo, and prefer recaptures.
@@ -625,7 +778,7 @@ function humanMovePrior(opts) {
     }
   }
   if (givesCheck) w *= 1 + band.checkBonus * (0.8 + 0.4 * aggression);
-  if (isCastle) w *= 1.55;
+  if (isCastle) w *= 1.7;
   if (uci[4]) w *= 1.6; // promotion: always take it
 
   // Opening: play a book move, develop, don't wander with king/queen/rooks.
@@ -640,11 +793,19 @@ function humanMovePrior(opts) {
     else if (o.bookMoves && o.bookMoves.length)
       w *= o.bookMoves.indexOf(uci) >= 0 ? (1 + trust * 1.4) : (1 - trust * 0.45);
     if ((type === 'n' || type === 'b') && (F.r === 0 || F.r === 7)) w *= 1.28;
-    if (type === 'q') w *= 0.5 + 0.4 * Math.min(1, Math.max(0, (band.elo - 400) / 2000));
-    if (type === 'k' && !isCastle) w *= 0.28;
-    if (type === 'r') w *= 0.7;
-    if (type === 'p' && (F.f === 0 || F.f === 7) && T.f === F.f && !isCapture) w *= 0.8;
+    if (type === 'q') w *= 0.45 + 0.4 * Math.min(1, Math.max(0, (band.elo - 400) / 2000));
+    if (type === 'k' && !isCastle) w *= inCheckNow ? 1 : 0.18;
+    if (type === 'r') w *= (isCapture || givesCheck) ? 0.85 : 0.5;
+    if (type === 'p' && (F.f === 0 || F.f === 7) && T.f === F.f && !isCapture) w *= 0.75;
+  } else if (!inCheckNow && type === 'k' && !isCastle && !isCapture && !givesCheck && moveNumber <= 30) {
+    // Aimless king strolls outside the endgame are a bot tell, not a human plan.
+    w *= 0.35;
   }
+  if (type === 'r' && !isCapture && !givesCheck && !isCastle) {
+    if (early) w *= 0.6; // early rook lifts/rook shuffles are rarely human
+    else if (o.lastOwnFrom && o.lastOwnFrom === uci.slice(0, 2)) w *= 0.7;
+  }
+  if (type === 'q' && !isCapture && !givesCheck && early) w *= 0.78;
 
   // Avoid shuffling the same piece / aimless retreats.
   if (o.lastOwnFrom && o.lastOwnFrom === uci.slice(0, 2) && !isCapture && !givesCheck) w *= 0.65;
@@ -673,7 +834,7 @@ function humanFormUpdate(form, ev) {
   const loss = e.lossCp != null ? e.lossCp : 0;
   let tilt = Math.max(0, Math.min(1, prev));
   let streak = (form && form.streak) || 0;
-  if (e.collapsed || loss >= 150) {
+  if (e.collapsed || loss >= 200) {
     tilt = Math.min(1, tilt * 0.55 + 0.5 + (e.collapsed ? 0.1 : 0));
     streak += 1;
   } else if (e.played) {
@@ -685,13 +846,17 @@ function humanFormUpdate(form, ev) {
   return { tilt, streak };
 }
 
-// Legal moves for `color` from a board-only position. Castling and en
-// passant are excluded (unknowable from a board-only FEN, and rare in
-// candidate lists); promotions expand to all four pieces. Legality = own
-// king not left in check. Used for Human Mode "collapse" picks (moves a
-// human might genuinely overlook) and unit-tested against known counts.
-function legalMoves(board, color) {
+// Legal moves for `color` from a board-only position. Promotions expand to
+// all four pieces; castling is generated when the king and rook still sit on
+// their home squares, the path is empty and none of the crossed squares is
+// attacked (rights that were lost by an earlier king/rook move can be passed
+// via opts.castleLost). En passant is still not generated (it depends on the
+// opponent's previous move, which a board-only helper cannot know). Legality
+// = own king not left in check. Used for plausible Human Mode slips and
+// unit-tested against known counts.
+function legalMoves(board, color, opts) {
   if (!board || !color) return [];
+  const o = opts || {};
   const out = [];
   const push = (from, to, promo) => out.push(from + to + (promo || ''));
   for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
@@ -725,15 +890,99 @@ function legalMoves(board, color) {
       }
     }
   }
+  // Castling from the placement-implied rights (minus any revoked mask).
+  const rights = castlingField(board, o.castleLost);
+  if (rights !== '-' && !isInCheck(board, color)) {
+    const homeR = color === 'w' ? 7 : 0;
+    const kingCh = color === 'w' ? 'K' : 'k';
+    const kingRight = color === 'w' ? 'K' : 'k';
+    const queenRight = color === 'w' ? 'Q' : 'q';
+    if (board[homeR][4] === kingCh) {
+      const opp = oppColor(color);
+      if (rights.indexOf(kingRight) >= 0 && !board[homeR][5] && !board[homeR][6] &&
+          !isAttacked(board, homeR, 5, opp) && !isAttacked(board, homeR, 6, opp))
+        out.push(rcToSq(homeR, 4) + rcToSq(homeR, 6));
+      if (rights.indexOf(queenRight) >= 0 && !board[homeR][1] && !board[homeR][2] && !board[homeR][3] &&
+          !isAttacked(board, homeR, 3, opp) && !isAttacked(board, homeR, 2, opp))
+        out.push(rcToSq(homeR, 4) + rcToSq(homeR, 2));
+    }
+  }
   return out.filter(u => !isInCheck(applyUci(board, u), color));
+}
+
+// Plausible off-candidate human slips. Research §7.5 bans injecting random
+// legal moves: a human's out-of-the-blue error is a natural capture, check,
+// recapture, castle or developing move that turns out to lose to a tactic —
+// NEVER an aimless king stroll, early rook shuffle, or a piece hung for
+// nothing in one move. Returns [{uci, weight}] of such legal moves that are
+// not already engine candidates (`considered`). Empty when no natural move
+// exists (the caller then plays from the real candidate pools instead).
+function humanSlipMoves(board, side, opts) {
+  const o = opts || {};
+  if (!board || !side) return [];
+  const band = humanBandParams(o.elo);
+  const style = o.style || null;
+  const aggression = style ? style.aggression : 1;
+  const considered = o.considered || new Set();
+  const moveNumber = o.moveNumber != null ? o.moveNumber : 1;
+  const out = [];
+  for (const uci of legalMoves(board, side, { castleLost: o.castleLost })) {
+    if (considered.has(uci)) continue;
+    const F = sqToRC(uci.slice(0, 2)), T = sqToRC(uci.slice(2, 4));
+    const mover = board[F.r] && board[F.r][F.f];
+    if (!mover || pieceColor(mover) !== side) continue;
+    const type = mover.toLowerCase();
+    const target = board[T.r] && board[T.r][T.f];
+    const isCapture = !!target && pieceColor(target) !== side;
+    const isEp = type === 'p' && F.f !== T.f && !target;
+    const isCastle = type === 'k' && Math.abs(T.f - F.f) === 2;
+    if (type === 'k' && !isCastle) continue; // never a king stroll as a slip
+    const after = applyUci(board, uci);
+    const givesCheck = isInCheck(after, oppColor(side));
+    if (type === 'r' && !isCapture && !givesCheck &&
+        (moveNumber <= 24 || (o.lastOwnFrom && o.lastOwnFrom === uci.slice(0, 2)))) continue;
+    // Immediate material risk on the destination square: if attackers exist
+    // and either there is no defender or a cheaper attacker, the move drops
+    // material. Slips may drop a pawn (human), never hand over a piece for nothing.
+    let risk = 0;
+    if (!isCastle) {
+      const attackers = attackedBy(after, T.r, T.f, oppColor(side));
+      const defenders = attackedBy(after, T.r, T.f, side);
+      if (attackers.length) {
+        const moverVal = PIECE_VALUE[type] || 0;
+        const capVal = isCapture ? (PIECE_VALUE[target.toLowerCase()] || 0) : (isEp ? 1 : 0);
+        const aVal = Math.min(...attackers.map(p => PIECE_VALUE[p.toLowerCase()] || 0));
+        if (!defenders.length) risk = Math.max(0, moverVal - capVal);
+        else if (aVal < moverVal) risk = Math.max(0, moverVal - aVal - capVal);
+      }
+    }
+    if (risk >= 3) continue;
+    let w = 1;
+    if (isCastle) w *= 1.8;
+    if (isCapture || isEp) {
+      const val = isCapture ? (PIECE_VALUE[target.toLowerCase()] || 1) : 1;
+      w *= 1 + band.captureBonus * (0.55 + 0.65 * val / 9) * aggression;
+      if (o.lastOppTo && uci.slice(2, 4) === o.lastOppTo) w *= 1.5;
+    }
+    if (givesCheck) w *= 1 + band.checkBonus * (0.8 + 0.4 * aggression);
+    if (uci[4]) w *= 1.6;
+    if (type === 'p') w *= (T.f >= 2 && T.f <= 5) ? 1.15 : 0.85;
+    if ((type === 'n' || type === 'b') && T.r >= 2 && T.r <= 5 && T.f >= 2 && T.f <= 5) w *= 1.2;
+    if (type === 'q' && !isCapture && !givesCheck) w *= 0.65;
+    if (o.lastOwnTo && uci.slice(2, 4) === o.lastOwnTo && !isCapture && !givesCheck) w *= 0.5;
+    out.push({ uci, weight: w });
+  }
+  return out;
 }
 
 // Pick a move like a human of `elo` from engine candidates
 // ([{uci, scoreWhite}]). opts: {boardBefore, side, candidates, elo, rng,
 // complexity (0..1), timePressure (0..1), tilt (0..1), style (humanNewStyle),
 // bookWeights (humanBookWeights), moveNumber, materialDiff, lastOppTo,
-// lastOwnFrom, lastOwnTo, collapseProb (override, for tests)}.
-// Returns {uci, collapsed, lossCp} or null when there are no candidates.
+// lastOwnFrom, lastOwnTo, castleLost, collapseProb (slip override, tests)}.
+// Returns {uci, collapsed, kind, lossCp} or null when there are no candidates;
+// `kind` is 'top' | 'near' | 'mistake' | 'blunder' | 'slip' and `collapsed`
+// is true only for an off-candidate slip (no engine loss for those).
 function humanPickMove(opts) {
   const o = opts || {};
   const boardBefore = o.boardBefore, side = o.side;
@@ -759,65 +1008,65 @@ function humanPickMove(opts) {
   const complexity = clamp(o.complexity != null ? o.complexity : 0.5, 0, 1);
   const pressure = clamp(o.timePressure || 0, 0, 1);
 
-  // A "collapse" is a move outside the engine's candidate list — the piece
-  // hang / tactical oversight every human makes once in a while. It is more
-  // likely in messy positions, in time trouble, and while tilted.
-  let collapseP = o.collapseProb != null ? o.collapseProb
+  // Plausible off-candidate "slips" (see humanSlipMoves) are more likely in
+  // messy positions, in time trouble, and while tilted — but they are ALWAYS
+  // natural human moves, never a random legal move or king/rook shuffle.
+  let slipP = o.collapseProb != null ? o.collapseProb
     : params.collapseProb * (0.5 + complexity) * (1 + 2 * pressure) *
       style.errorBias * (1 + 0.9 * tilt);
-  collapseP = clamp(collapseP, 0, 0.3);
-  if (boardBefore && side && rng() < collapseP) {
-    const considered = new Set(scored.map(s => s.uci));
-    const legal = legalMoves(boardBefore, side).filter(u => !considered.has(u));
-    if (legal.length) {
-      // A human collapse is still a *plausible* move they talked themselves
-      // into (a capture, a check, a pawn push), not a uniform legal move.
-      const wOf = (u) => {
-        const T = sqToRC(u.slice(2, 4)), F = sqToRC(u.slice(0, 2));
-        const target = boardBefore[T.r] && boardBefore[T.r][T.f];
-        let w = 1;
-        if (target && pieceColor(target) !== side)
-          w *= 1 + params.captureBonus * ((PIECE_VALUE[target.toLowerCase()] || 0) >= 3 ? 1 : 0.4);
-        if (isInCheck(applyUci(boardBefore, u), oppColor(side))) w *= 1 + params.checkBonus;
-        const mover = boardBefore[F.r] && boardBefore[F.r][F.f];
-        if (mover && mover.toLowerCase() === 'p') w *= 1 + 0.35 * (1 - params.elo / 2600);
-        return w;
-      };
-      let wSum = 0;
-      const ws = legal.map(u => { const w = wOf(u); wSum += w; return w; });
-      let roll = rng() * wSum;
-      for (let i = 0; i < legal.length; i++) {
-        roll -= ws[i];
-        if (roll <= 0) return { uci: legal[i], collapsed: true, lossCp: null };
-      }
-      return { uci: legal[legal.length - 1], collapsed: true, lossCp: null };
-    }
-  }
+  slipP = clamp(slipP, 0, 0.3);
 
-  // Classify candidates into the three human pools and attach natural-move
-  // priors. bigLosses are not "noise" — they are the real mistakes that make
-  // human games swing, so they get their own deliberate probability.
+  // Natural-move prior for every engine candidate.
   const priorOf = (uci) => humanMovePrior({
     boardBefore, uci, side, elo: params.elo, style,
     bookMoves: o.bookMoves, bookWeights: o.bookWeights, moveNumber: o.moveNumber,
     materialDiff: o.materialDiff, lastOppTo: o.lastOppTo,
     lastOwnFrom: o.lastOwnFrom, lastOwnTo: o.lastOwnTo,
   });
-  const topPool = [], nearPool = [], errPool = [];
+
+  // Engine candidates are classified into severity pools. Error candidates
+  // that only an engine would consider (aimless king strolls, early rook
+  // shuffles) are kept out of the error pools entirely: humans do not make
+  // those "mistakes", they make smaller understandable ones.
+  const inCheckNow = boardBefore && side ? isInCheck(boardBefore, side) : false;
+  const endgamePhase = o.moveNumber != null ? o.moveNumber > 30
+    : (boardBefore ? boardNonPawnMaterial(boardBefore) <= 20 : false);
+  const openingPhase = o.moveNumber != null ? o.moveNumber <= 16
+    : (boardBefore ? boardNonPawnMaterial(boardBefore) >= 34 : false);
+  const implausibleError = (uci) => {
+    if (!boardBefore || !side) return false;
+    const F = sqToRC(uci.slice(0, 2)), T = sqToRC(uci.slice(2, 4));
+    const mv = boardBefore[F.r] && boardBefore[F.r][F.f];
+    if (!mv || pieceColor(mv) !== side) return false;
+    const t = mv.toLowerCase();
+    const isCastle = t === 'k' && Math.abs(T.f - F.f) === 2;
+    if (t === 'k' && !isCastle && !inCheckNow && !endgamePhase) return true;
+    if (t === 'r' && openingPhase) {
+      const tg = boardBefore[T.r] && boardBefore[T.r][T.f];
+      const isCap = !!tg && pieceColor(tg) !== side;
+      if (!isCap && !isInCheck(applyUci(boardBefore, uci), oppColor(side))) return true;
+    }
+    return false;
+  };
+  const topPool = [], nearPool = [], mistakePool = [], blunderPool = [];
   for (const s of scored) {
     const loss = Math.max(0, bestCp - s.cp);
     const item = { uci: s.uci, loss, prior: priorOf(s.uci) };
     if (loss <= 10) topPool.push(item);
     else if (loss <= 60) nearPool.push(item);
-    else errPool.push(item);
+    else if (implausibleError(s.uci)) continue; // not a human "mistake"
+    else if (loss <= 200) mistakePool.push(item);
+    else blunderPool.push(item);
   }
 
-  const pickWeighted = (arr, temp) => {
+  const pickWeighted = (arr, temp, floor) => {
     if (arr.length === 1) return arr[0];
+    const base = floor || 0;
     let sum = 0;
     const ws = arr.map(it => {
-      // Within a pool, prefer the smaller loss but let the human prior speak.
-      const w = it.prior * Math.exp(-Math.max(0, it.loss) / Math.max(1, temp));
+      // Within a band, prefer the smaller loss (above the band floor) but let
+      // the human move prior speak — captures/checks/book get their due.
+      const w = it.prior * Math.exp(-Math.max(0, it.loss - base) / Math.max(1, temp));
       sum += w;
       return w;
     });
@@ -830,11 +1079,20 @@ function humanPickMove(opts) {
     return arr[arr.length - 1];
   };
 
-  // Tilt shifts mass from the top pool into the error pool; a confident run
-  // does the opposite. The probabilities are renormalised below if a pool is
-  // empty (e.g. a forced position with only one legal move).
+  // Tilt shifts mass from the top pool into the error pools; a confident run
+  // does the opposite. Error bands are separate so catastrophes stay rare at
+  // every Elo even when the engine's list of alternatives is sharp.
   let topProb = clamp(params.topProb * (1 - 0.35 * tilt), 0.08, 0.92);
-  let errorProb = clamp(params.errorProb * style.errorBias * (1 + 0.8 * tilt), 0.01, 0.7);
+  const errScale = style.errorBias * (1 + 0.8 * tilt);
+  let mistakeProb = params.mistakeProb * errScale;
+  let blunderProb = params.blunderProb * errScale;
+  let slipProb = clamp(slipP, 0, 0.25);
+  const errBudget = Math.max(0, 0.94 - topProb);
+  const errTot = mistakeProb + blunderProb + slipProb;
+  if (errTot > errBudget && errTot > 0) {
+    const k = errBudget / errTot;
+    mistakeProb *= k; blunderProb *= k; slipProb *= k;
+  }
   // In the opening, humans follow a repertoire: more top-line picks, far fewer
   // outright errors, and book moves (already boosted by humanMovePrior) decide
   // which first move they play. Off-book "plausible" moves get almost no room.
@@ -843,22 +1101,51 @@ function humanPickMove(opts) {
   if (openingBook && hasBookCand) {
     const trust = humanBookTrust(params.elo);
     topProb = clamp(topProb + 0.12 * trust, 0.08, 0.92);
-    errorProb = clamp(errorProb * (1 - 0.4 * trust), 0.01, 0.7);
+    const damp = 1 - 0.4 * trust;
+    mistakeProb *= damp; blunderProb *= damp; slipProb *= damp;
     const nearHasBook = nearPool.some(it => o.bookWeights[it.uci] != null);
-    if (nearPool.length && !nearHasBook)
-      topProb = clamp(topProb + (1 - topProb - errorProb) * 0.72 * trust, 0.08, 0.92);
+    if (nearPool.length && !nearHasBook) {
+      const errNow = mistakeProb + blunderProb + slipProb;
+      topProb = clamp(topProb + Math.max(0, 1 - topProb - errNow) * 0.72 * trust, 0.08, 0.92);
+    }
   }
-  if (!errPool.length) { topProb += errorProb; errorProb = 0; }
-  else if (!nearPool.length) { topProb += (1 - topProb - errorProb) * 0.5; }
-  const nearProb = Math.max(0, 1 - topProb - errorProb);
+
+  // Weights of every category (sum starts at 1). A category with no available
+  // pick hands its allocation to the top-move pool rather than inflating a
+  // worse error band — in sharp positions with only catastrophic alternatives
+  // a human plays the best move more often, they do not blunder more.
+  let wTop = topProb;
+  let wNear = Math.max(0, 1 - topProb - mistakeProb - blunderProb - slipProb);
+  let wMis = mistakeProb, wBl = blunderProb;
+  if (!nearPool.length) { wTop += wNear; wNear = 0; }
+  if (!mistakePool.length) { wTop += wMis; wMis = 0; }
+  if (!blunderPool.length) { wTop += wBl; wBl = 0; }
   const u = rng();
-  let chosen;
-  if (u < topProb) chosen = pickWeighted(topPool, 10);
-  else if (u < topProb + nearProb && nearPool.length) chosen = pickWeighted(nearPool, 26);
-  else if (errPool.length) chosen = pickWeighted(errPool, 60 + 90 * (1 - (params.elo - 300) / 2300));
-  else if (nearPool.length) chosen = pickWeighted(nearPool, 26);
-  else chosen = pickWeighted(topPool, 10);
-  return { uci: chosen.uci, collapsed: false, lossCp: chosen.loss };
+  let chosen = null, chosenKind = 'top';
+  if (u < wTop) { chosen = pickWeighted(topPool, 10); chosenKind = 'top'; }
+  else if (u < wTop + wNear) { chosen = pickWeighted(nearPool, params.temperatureCp, 10); chosenKind = 'near'; }
+  else if (u < wTop + wNear + wMis) { chosen = pickWeighted(mistakePool, params.mistakeTempCp, 60); chosenKind = 'mistake'; }
+  else if (u < wTop + wNear + wMis + wBl) { chosen = pickWeighted(blunderPool, params.blunderTempCp, 200); chosenKind = 'blunder'; }
+  else {
+    // Plausible off-candidate slip (if any natural safe move exists).
+    const slips = boardBefore && side ? humanSlipMoves(boardBefore, side, {
+      elo: params.elo, style, considered: new Set(scored.map(s => s.uci)),
+      moveNumber: o.moveNumber, lastOppTo: o.lastOppTo,
+      lastOwnFrom: o.lastOwnFrom, lastOwnTo: o.lastOwnTo, castleLost: o.castleLost,
+    }) : [];
+    if (slips.length) {
+      let sum = 0;
+      const ws = slips.map(it => { sum += it.weight; return it.weight; });
+      let roll = rng() * sum, pickU = slips[slips.length - 1].uci;
+      for (let i = 0; i < slips.length; i++) {
+        roll -= ws[i];
+        if (roll <= 0) { pickU = slips[i].uci; break; }
+      }
+      return { uci: pickU, collapsed: true, kind: 'slip', lossCp: null };
+    }
+    chosen = pickWeighted(topPool, 10); chosenKind = 'top';
+  }
+  return { uci: chosen.uci, collapsed: false, kind: chosenKind, lossCp: chosen.loss };
 }
 
 // How long a human of this Elo "thinks" before playing a move. Humans never
@@ -1344,11 +1631,11 @@ function materialFor(board, color) {
 }
 
 // How much material the mover gives up by playing `uci`: net material balance
-// change at the moment the MOVED PIECE is captured in the engine line (or 0
-// if it survives the PV window). Tracking only the moved piece matters — the
-// old whole-balance dip counted unrelated captures elsewhere in the PV,
-// which branded normal moves (e.g. ...d6 while Nxe5 happens) as sacrifices.
-// An equal trade nets ~0; a true sacrifice nets >= 1.
+// for the mover once the moved piece's exchange is over. Track the moved piece
+// while it is on the board, then keep following recaptures on the square where
+// it was taken: an equal trade (Nf3 ...Bxf3 Qxf3) nets 0, a real piece
+// sacrifice nets the piece minus any recapture. Captures elsewhere in the PV
+// are still ignored, so ordinary developing/capturing moves never count.
 function moveSacrificesMaterial(boardBefore, uci, pvAfter) {
   if (!boardBefore || !uci || uci.length < 4) return 0;
   const from = sqToRC(uci.slice(0, 2));
@@ -1362,17 +1649,35 @@ function moveSacrificesMaterial(boardBefore, uci, pvAfter) {
   const startBalance = balanceFor(boardBefore);
   let board = applyUci(boardBefore, uci);
   let trackedSq = uci.slice(2, 4);
-  for (const m of (pvAfter || []).slice(0, 6)) {
+  let captured = false;
+  const pv = pvAfter || [];
+  for (let i = 0; i < pv.length && i < 6; i++) {
+    const m = pv[i];
     if (!m || m.length < 4) break;
     const f = sqToRC(m.slice(0, 2)), t = sqToRC(m.slice(2, 4));
     if (!board[f.r][f.f]) break; // unusable PV entry — stop
-    const isTrackedCapture = rcToSq(t.r, t.f) === trackedSq &&
-      pieceColor(board[f.r][f.f]) !== mover;
+    const toSq = rcToSq(t.r, t.f);
+    if (captured) {
+      // Once the tracked piece is gone, only the recapture exchange on its
+      // square matters (a quiet move or a capture elsewhere ends it).
+      if (toSq !== trackedSq) break;
+      board = applyUci(board, m);
+      continue;
+    }
+    const trc = sqToRC(trackedSq);
+    const tracked = board[trc.r][trc.f];
+    if (!tracked || pieceColor(tracked) !== mover) break;
+    const movedFromTracked = rcToSq(f.r, f.f) === trackedSq;
     board = applyUci(board, m);
-    if (isTrackedCapture) return Math.max(0, startBalance - balanceFor(board));
-    if (rcToSq(f.r, f.f) === trackedSq) trackedSq = m.slice(2, 4); // tracked piece moved on
+    if (movedFromTracked && board[t.r][t.f] && pieceColor(board[t.r][t.f]) === mover) {
+      trackedSq = toSq; // the tracked piece moved on (possibly promoting)
+      continue;
+    }
+    const after = board[trc.r][trc.f];
+    if (!after || pieceColor(after) !== mover) captured = true; // taken (incl. en passant)
   }
-  return 0;
+  if (!captured) return 0;
+  return Math.max(0, startBalance - balanceFor(board));
 }
 
 // Winning chance (0..1) of a position from `color`'s point of view, via the
@@ -1766,6 +2071,29 @@ function isValidFenPart(fenPart) {
     for (const c of rank) n += ('12345678'.includes(c) ? parseInt(c, 10) : 1);
     return n === 8;
   }) && /[Kk]/.test(fenPart);
+}
+
+// Full FEN from Chess.com's own game controller when the page exposes it
+// (`wc-chess-board.game.getFEN()`). Content scripts run in an isolated world,
+// so this can legitimately be unavailable — resolveFenExtras() falls back to
+// castling rights inferred from piece placement + tracked move revocation and
+// the en-passant square from the last observed double push. Anything read here
+// is still validated against the DOM board before use.
+function readPageFullFen() {
+  try {
+    const el = document.querySelector('wc-chess-board');
+    if (!el) return null;
+    const sources = [el.game, el.game && el.game.game];
+    for (const g of sources) {
+      if (!g) continue;
+      try {
+        if (typeof g.getFEN === 'function') { const f = g.getFEN(); if (typeof f === 'string' && f) return f; }
+        if (typeof g.getFen === 'function') { const f = g.getFen(); if (typeof f === 'string' && f) return f; }
+        if (typeof g.fen === 'string' && g.fen) return g.fen;
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return null;
 }
 
 /* ============================ TURN / MODE DETECTION ============================ */
@@ -2893,7 +3221,9 @@ function maybeAutoplay() {
     const moveNumber = S.historyFromStart ? Math.floor((S.uciHistory || []).length / 2) + 1 : null;
     const isCritical = complexity > 0.55 && (materialDiff == null || Math.abs(materialDiff) < 2.5);
     const isFirstMove = !!(S.historyFromStart && S.uciHistory && !S.uciHistory.length);
-    const isBlunder = !!(S.analysis && S.analysis.humanPick && S.analysis.humanPick.collapsed);
+    const hp = S.analysis && S.analysis.humanPick;
+    const isBlunder = !!(hp && (hp.collapsed || hp.kind === 'blunder' ||
+      (hp.lossCp != null && hp.lossCp >= 200)));
     const clocksNow = readClocks();
     delay = humanThinkDelayMs({
       elo: humanElo, mode: S.mode, complexity, isCapture, isCheck, isRecapture,
@@ -3238,7 +3568,10 @@ function sendEngineOptions(w) {
   w.postMessage('setoption name Skill Level value 20');
   w.postMessage('setoption name Hash value ' + (beastModeEnabled ? 256 : 128));
   w.postMessage('setoption name Threads value 1');
-  w.postMessage('setoption name MultiPV value 6');
+  // Human Mode uses a wider MultiPV list so the picker can choose between
+  // several human-plausible alternatives and mild errors instead of being
+  // forced into the only (often catastrophic) non-best line.
+  w.postMessage('setoption name MultiPV value ' + (humanModeEnabled ? 10 : 6));
   w.postMessage('isready');
 }
 
@@ -3545,7 +3878,14 @@ function startSearch() {
   if (!engine || !S.fenPart) return;
   S.seq++;
   const mySeq = S.seq;
-  const fen = `${S.fenPart} ${S.sideToMove} - - 0 1`;
+  // Real castling rights + en-passant square (never "- -"): with "- -" the
+  // engine cannot generate e1g1/e1c1/e8g8/e8c8, so it shuffles the king
+  // instead of castling, and it cannot see en-passant captures.
+  const fenExtras = resolveFenExtras({
+    board: S.board, fenPart: S.fenPart, side: S.sideToMove,
+    lost: S.castleLost, lastEp: S.epSquare, pageFen: readPageFullFen(),
+  });
+  const fen = engineFen(S.fenPart, S.sideToMove, { castling: fenExtras.castling, ep: fenExtras.ep });
   S.searching = true;
   S.searchFenPart = S.fenPart;
   S.searchSide = S.sideToMove;
@@ -3680,17 +4020,21 @@ function finishAnalysis(bestMove) {
         lastOppTo: S.oppLast && S.oppLast.uci ? S.oppLast.uci.slice(2, 4) : null,
         lastOwnFrom: previousOwn ? previousOwn.slice(0, 2) : null,
         lastOwnTo: previousOwn ? previousOwn.slice(2, 4) : null,
+        castleLost: S.castleLost || '',
       });
       if (humanPick && humanPick.uci) {
         bestMove = humanPick.uci;
         const line = candLines.find(c => c.uci === bestMove);
         if (line) { pickedScoreWhite = line.scoreWhite || scoreWhite; S.livePv = line.pv; }
+        // Off-candidate slip: the engine's PV belongs to a different move, so
+        // do not show its predicted reply as the reply to this one.
+        else { pickedScoreWhite = scoreWhite; S.livePv = [bestMove]; }
       }
     }
   }
   S.analysis = {
     fenPart: S.fenPart, sideToMove: S.sideToMove, bestMove,
-    engineBestMove, humanPick: humanPick ? { collapsed: !!humanPick.collapsed, lossCp: humanPick.lossCp } : null,
+    engineBestMove, humanPick: humanPick ? { collapsed: !!humanPick.collapsed, kind: humanPick.kind, lossCp: humanPick.lossCp } : null,
     pv: (S.livePv && S.livePv.length ? S.livePv : [bestMove]),
     scoreWhite, depth: S.liveDepth || effectiveDepth(),
     candidates: candLinesAll.map(c => ({ uci: c.uci, scoreWhite: c.scoreWhite, pv: c.pv })),
@@ -3838,6 +4182,10 @@ function tick() {
       S.oppLast = null;
       S.lastPlayed = null; setMoveBadge(null); // two plies: cannot grade one move
       S.uciHistory = []; S.historyFromStart = false; // missed a ply: no book claims
+      S.epSquare = '-'; // two unobserved plies: en-passant square unknown
+      // A king/rook that left its home square in the skipped plies is gone for
+      // good: record the revocation from placement so it cannot come back.
+      S.castleLost = mergeCastleLost(S.castleLost, castleRightsMissing(newBoard));
       const card = document.getElementById('cc-opp-last-card');
       if (card) card.style.display = 'none';
       console.log('[ChessCheat] Double ply detected (premove/fast reply) — side to move stays', S.sideToMove);
@@ -3847,6 +4195,11 @@ function tick() {
       S.sideToMove = oppColor(diff.mover); // THE reliable turn update
       S.turnConfirmed = true; S.turnSource = 'diff';
       console.log('[ChessCheat] Move detected:', diff.uci, 'by', diff.mover, '→ side to move', S.sideToMove);
+      // Castling rights the board alone cannot know (a king/rook that moved
+      // and came back home) + the en-passant square for the new position —
+      // S.board is still the PRE-move board here.
+      S.castleLost = mergeCastleLost(S.castleLost, castleRightsLostByMove(S.board, diff.uci));
+      S.epSquare = epSquareAfter(S.board, diff.uci);
       noteOpponentPace(diff.mover, now);
       // Opening-book history: only trustworthy when this game was observed
       // from the start position (a mid-game attach never claims "Book").
@@ -3868,7 +4221,7 @@ function tick() {
         const humanPickPrev = prevAnalysis && prevAnalysis.humanPick ? prevAnalysis.humanPick : null;
         const form = humanFormUpdate({ tilt: S.humanTilt || 0 },
           diff.mover === S.yourColor
-            ? { played: true, collapsed: !!(humanPickPrev && humanPickPrev.collapsed),
+            ? { played: true, collapsed: !!(humanPickPrev && (humanPickPrev.collapsed || humanPickPrev.kind === 'blunder')),
                 lossCp: humanPickPrev && humanPickPrev.lossCp != null ? humanPickPrev.lossCp : 0 }
             : { played: false });
         S.humanTilt = form.tilt;
@@ -3911,6 +4264,7 @@ function tick() {
       S.oppPaceMs = null; S.oppTurnStartedAt = 0; // new game/puzzle: pace re-learns
       S.humanTilt = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
       S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
+      S.castleLost = ''; S.epSquare = '-'; // brand-new position: fresh rights
       S.oppLast = null;
       S.lastPlayed = null; setMoveBadge(null); // brand-new position: no previous move here
       const card = document.getElementById('cc-opp-last-card');
@@ -4029,6 +4383,8 @@ function tick() {
       console.log('[ChessCheat] Settled move recovered:', settledDiff.uci, 'by', settledDiff.mover,
         '→ side to move', S.sideToMove);
       noteOpponentPace(settledDiff.mover, now);
+      S.castleLost = mergeCastleLost(S.castleLost, castleRightsLostByMove(cleanBoard, settledDiff.uci));
+      S.epSquare = epSquareAfter(cleanBoard, settledDiff.uci);
       if (S.historyFromStart) {
         S.uciHistory.push(settledDiff.uci);
         if (S.uciHistory.length > 20) S.historyFromStart = false;
@@ -4123,6 +4479,7 @@ async function startAnalysis() {
   S.oppPaceMs = null;
   S.humanTilt = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
   S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
+  S.castleLost = ''; S.epSquare = '-';
   S.oppTurnStartedAt = isYourTurn() ? 0 : Date.now(); // opponent moves first: start timing them now
   S.needsAnalysis = false;
   S.lastChangeAt = Date.now(); S.clockCheckAt = 0;

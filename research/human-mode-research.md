@@ -412,3 +412,106 @@ paired means @1400: opponent ~0.7s/move → our mean 927ms; opponent ~4s →
 rises 1649ms → 4227ms. Chrome-verified: vs 200ms-reply opponent our second
 think was 171ms; vs 3000ms-reply opponent it was 2300ms with the measured
 `opp pace ~2.7s/move` EMA in the log.
+
+### 10.1 Human Mode v4.6 — plausible mistakes, real castling, honest Brilliants
+
+Reported after v4.5: *"Bots too dumb for the elo humans at that elo range
+are not that dumb to make these stupid blunders, and it cant even castle it
+just moves king."* Three separate defects were behind that.
+
+**1. Mistakes were sampled from an absurd pool.** The old picker could only
+choose from engine MultiPV lines plus a uniform "slip" fallback, so the
+mistake/blunder pools included moves no human at that rating would ever
+consider (random king strolls, quiet rook shuffles in the opening, a
+non-castle king move standing in for castling, and off-candidate slips that
+simply hung a piece). v4.6:
+
+- Filters error candidates with `implausibleError`: non-castle king moves are
+  excluded unless in check or the endgame, and quiet non-check rook moves are
+  excluded inside 24 plies (or when it just repeats the previous own move).
+- Builds off-candidate slips only from `humanSlipMoves`: natural captures,
+  recaptures, checks, castling and developing moves, never non-castle king
+  moves, early quiet rook moves, or moves with `>=3` material immediately
+  hanging; pawn/small-exchange slips are allowed.
+- `humanPickMove` now returns `{uci, kind, lossCp, collapsed}` where `kind` is
+  `top | near | mistake | blunder | slip`; a slip is a genuine human
+  over-sight, not a bogus engine score. Slip moves are marked collapsed so
+  form-tilt logic still fires, but are not shown a fake engine PV/reply.
+- The harness uses `SLIP_CPL = 120` as the stylised cost of a slip and audits
+  forced slips on the start position and a castle-ready position (must be
+  legal, off-candidate, never a king/rook stroll).
+
+Measured harness @20,000 decisions per band:
+
+| Elo | Mean CPL | Top-move rate | Tail ≥300cp | Slip rate | Errors ≥60cp |
+|---:|---:|---:|---:|---:|---:|
+| 600 | 63.8 | 0.315 | 3.98% | 0.77% | 35.2% |
+| 1000 | 50.9 | 0.422 | 2.42% | 0.48% | 30.8% |
+| 1400 | 39.4 | 0.521 | 1.38% | 0.26% | 25.8% |
+| 1800 | 28.2 | 0.621 | 0.58% | 0.13% | 19.7% |
+| 2200 | 15.8 | 0.721 | 0.32% | 0.08% | 10.0% |
+
+(Monotonic in every column; top-move rates still match the §7.3 targets
+0.30/0.42/0.52/0.62/0.72.)
+
+Stylised 1000-game match sim (SLIP_CPL cost for slips):
+
+| Match | W/D/L | Score | Elo expectancy |
+|---|---|---:|---:|
+| 1200 vs 1200 | 446 / 88 / 466 | 0.490 | 0.500 |
+| 1200 vs 1600 | 272 / 81 / 647 | 0.313 | 0.091 |
+| 1600 vs 1200 | 700 / 65 / 235 | 0.733 | 0.909 |
+
+(The toy eval walk is harsher than real chess at ±400; the underdog/favourite
+bounds in the harness are deliberately wide, 0.15–0.40 and 0.60–0.85, and
+each side wins real games — no deterministic ladder.)
+
+**2. The bot could not castle — engine FEN had no castling rights.** The
+search FEN was built as `<board> <turn> - - 0 1`, so Stockfish literally
+could not generate `e1g1`/`e1c1`/`e8g8`/`e8c8` or en-passant captures; its
+"best" king move was a one-square shuffle. v4.6 adds pure helpers
+(`castlingField`, `castleRightsMissing`, `mergeCastleLost`,
+`castleRightsLostByMove`, `epSquareAfter`, `fullFenExtras`,
+`resolveFenExtras`, `engineFen`) and tracks revocations at runtime in
+`S.castleLost` / `S.epSquare` (updated on every detected move, double-ply
+snapshot, settled-diff recovery, new position and new game; page FEN used
+as best-effort cross-check). SF19 probe on
+`r1bqk2r/pppp1ppp/2n5/8/1bBPn3/2N2N2/PP3PPP/R1BQK2R w KQkq - 0 1` now
+returns `bestmove e1g1` as the top line, and playing it triggers actual
+castling.
+
+Chrome E2E (`castle-e2e.js`, 10 checks, all pass) on that position:
+
+- Beast mode: engine FEN carries `KQkq`, engine picks `e1g1`, autoplay plays
+  `e1g1`, detected as `e1g1 by w → side to move b`, board ends `Kg1`/`Rf1`,
+  `e1`/`h1` empty, fake-board rook hop `h1→f1` logged.
+- Human ~1400: castled with `e1g1` on attempt 1 (allowed up to 5); Human
+  ~2200: `d1c2` then `e1g1` on attempt 2; both boards verified `Kg1`/`Rf1`.
+- Every attempt: at most one castle, no non-castle king moves from `e1`.
+
+Chrome E2E multi-band Human run (`human-multi-e2e.js`, 5 isolated profiles in
+parallel, 4 of our moves each): 600 / 1000 / 1400 / 1800 / 2200 all passed —
+≥3/4 of our moves played, opponent replies arrived, `e1` never strolled,
+no early `a1`/`h1` rook moves, every think delay ≥80ms, and move detection
+saw every ply. Observed Human moves: 600 `d2d4 c1e3 d4e5 h2h3` (thinks
+692/344/414/811ms), 1000 `e2e4 g1f3 f3e5 e5d3` (1186/1137/348/367), 1400
+`c2c4 g1f3 f3e5 e5f3` (832/1411/407/612), 1800 `g1f3 f3e5 e2e4 f1b5`
+(4996/474/1230/584), 2200 `d2d4 d4e5 b1c3 c1f4` (2638/319/848/578).
+
+**3. False `Brilliant (!!)` badges from an exchange counted as a sacrifice.**
+A sequential Human 1800 Chrome run showed `Brilliant (!!)` for a routine
+exchange: after 1.e4 e5 2.d4 c5 3.dxe5 d6 4.Nf3, the engine PV is
+4...Nc6 5.Bb5 Bg4 6.Nc3 Bxf3 7.Qxf3. `moveSacrificesMaterial` returned as
+soon as the moved knight was captured by `Bxf3` (material −3) without
+following the `Qxf3` recapture, so an equal knight-for-bishop trade looked
+like a 3-pawn sacrifice. v4.6 tracks the moved piece until it leaves the
+board, then follows only recaptures on that square (including en passant);
+quiet moves or captures elsewhere end the exchange. Result: equal trades net
+0, a real `N` for pawn sacrifice nets 2, an unreclaimed piece nets its full
+value. Added unit regressions (the exact Nf3 PV → 0 → `classifyMove` returns
+`Best (★)`, not Brilliant; `...Nf6 exf6 gxf6` → 2; `Bxh7+ Kxh7` with no
+recapture → 3). Chrome E2E: targeted 1800 probe now logs
+`Best (★) at f3 | cpLoss 0 | epLoss 0.000 | sacrifice 0`, and 16 further
+full parallel 1800 games (including 12 more opponent `...Nf6` / white `Nf3`
+moves) showed no false Brilliant. `npm test`, `npm run test:human`,
+`npm run check`, and `castle-e2e.js` all pass after the change.
