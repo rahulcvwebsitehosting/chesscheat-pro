@@ -6,8 +6,8 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel};')();
-const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel } = api;
+const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel};')();
+const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, pickNewGameLabel } = api;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -489,6 +489,13 @@ check('legalMoves: pinned knight cannot move (only 4 king moves)',
 check('human go command: depth 24, 1s budget (700ms rush)',
   buildGoCommand({ human: true, mode: 'game' }) === 'go depth 24 movetime 1000' &&
   buildGoCommand({ human: true, mode: 'puzzle-rush' }) === 'go depth 24 movetime 700');
+check('human go command: 1-minute clocks shorten engine time (600ms, 350ms under 15s)',
+  humanMovetimeMs('game', 60000) === 600 && humanMovetimeMs('game', 55000) === 600 &&
+  humanMovetimeMs('game', 14999) === 350 &&
+  buildGoCommand({ human: true, mode: 'game', myTimeMs: 60000 }) === 'go depth 24 movetime 600' &&
+  buildGoCommand({ human: true, mode: 'game', myTimeMs: 12000 }) === 'go depth 24 movetime 350' &&
+  buildGoCommand({ human: true, mode: 'game', myTimeMs: 300000 }) === 'go depth 24 movetime 1000' &&
+  humanMovetimeMs('puzzle-rush', 60000) === 700 && humanMovetimeMs('puzzle', 60000) === 1000);
 check('beast still wins over human when both set',
   buildGoCommand({ human: true, beast: true, mode: 'game' }).startsWith('go depth 60'));
 

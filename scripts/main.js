@@ -591,12 +591,25 @@ function beastMovetimeMs(mode) {
   if (mode === 'puzzle') return 5000;
   return 5000;
 }
+// Human mode search budget. It needs enough depth for honest MultiPV
+// candidate grades, but in a 1-minute (bullet) game a full second of engine
+// time on every move burns the whole clock. Fast clock readings (<= 75s) get
+// a shorter budget; the last 15 seconds get shorter still.
+function humanMovetimeMs(mode, myTimeMs) {
+  if (mode === 'puzzle-rush') return 700;
+  if (mode !== 'game') return 1000;
+  if (myTimeMs != null) {
+    if (myTimeMs < 15000) return 350;
+    if (myTimeMs <= 75000) return 600;
+  }
+  return 1000;
+}
 // Build the UCI `go` command. Fast/Beast: high depth CAP + movetime budget
 // (the budget is the real limiter; the cap only guards quiet positions).
 // Balanced: fixed depth as before. Beast wins if both flags somehow set.
 function buildGoCommand(opts) {
   if (opts && opts.beast) return 'go depth 60 movetime ' + beastMovetimeMs(opts.mode);
-  if (opts && opts.human) return 'go depth 24 movetime ' + (opts.mode === 'puzzle-rush' ? 700 : 1000);
+  if (opts && opts.human) return 'go depth 24 movetime ' + humanMovetimeMs(opts.mode, opts.myTimeMs);
   if (opts && opts.fast) return 'go depth 30 movetime ' + fastMovetimeMs(opts.mode);
   return 'go depth ' + ((opts && opts.depth) || 11);
 }
@@ -1182,12 +1195,15 @@ function humanThinkDelayMs(opts) {
   median *= style.speed;
 
   // Clock pressure: absolute remaining time first, then relative to opponent.
+  // A clock at or under 75s means a 1-minute (bullet) game or a fast scramble,
+  // so scale think time down further and keep it quick for the whole game.
   let clockFactor = 1;
   const myMs = o.myTimeMs != null ? o.myTimeMs : null;
   const oppMs = o.oppTimeMs != null ? o.oppTimeMs : null;
+  const fastClock = myMs != null && myMs <= 75000;
   if (myMs != null) {
     if (myMs < 15000) clockFactor = 0.30;
-    else if (myMs < 60000) clockFactor = 0.55;
+    else if (fastClock) clockFactor = 0.45;
     else if (myMs < 180000) clockFactor = 0.8;
     if (oppMs != null && oppMs > 0) {
       const ratio = myMs / oppMs;
@@ -1206,20 +1222,24 @@ function humanThinkDelayMs(opts) {
   const sigma = 0.45;
   let delay = median * Math.exp(sigma * z - 0.5 * sigma * sigma);
   // An occasional deliberate tank, suppressed when short of time or when the
-  // move is a reflex (recapture/book). Personality scales how often.
+  // move is a reflex (recapture/book). Personality scales how often. In a
+  // fast clock (bullet) tanks stay short — long thinks there lose on time.
   const tankChance = (0.035 + complexity * 0.06) * style.patience;
-  if (clockFactor >= 0.55 && !o.isRecapture && !o.isBook && rng() < tankChance)
-    delay *= 1.9 + rng() * 2.3;
+  const timeShort = myMs != null && myMs < 15000;
+  if ((fastClock || clockFactor >= 0.55) && !timeShort && !o.isRecapture && !o.isBook && rng() < tankChance)
+    delay *= fastClock ? 1.35 + rng() * 1.25 : 1.9 + rng() * 2.3;
 
   // Pace matching: keep the opponent's tempo without flattening our own
   // variation — if they average 800ms/move we don't spend 3s, and if they
   // think for 4s we don't blitz every move. Clock drift correction: a big
   // time surplus gets spent a little each move so the clocks stay close.
+  // With a fast clock, a slow opponent must not drag our own clock down.
   if (o.oppPaceMs != null && o.oppPaceMs > 0) {
     let paceDelay = delay * 0.45 + o.oppPaceMs * 0.55;
+    if (fastClock) paceDelay = Math.min(paceDelay, delay * 1.25 + 100);
     if (myMs != null && oppMs != null) {
       const gap = myMs - oppMs;
-      if (gap > 30000) paceDelay += Math.min(2500, gap * 0.02);
+      if (gap > 30000) paceDelay += Math.min(fastClock ? 200 : 2500, gap * 0.02);
       else if (gap < -30000) paceDelay *= 0.8;
     }
     delay = paceDelay;
@@ -1227,6 +1247,9 @@ function humanThinkDelayMs(opts) {
   // Final human jitter (after pace blending, so times never march in lockstep).
   delay *= 0.85 + rng() * 0.32;
   const cap = o.mode === 'puzzle-rush' ? 2600 : o.mode === 'puzzle' ? 6000 : 9000;
+  // A single bullet move should never eat a large slice of the remaining
+  // clock (at most ~8% when under 75s, with a 400ms floor for quick turns).
+  if (fastClock) delay = Math.min(delay, Math.max(400, myMs * 0.08));
   const floorMs = (myMs != null && myMs < 15000) ? 80 : 160;
   return Math.round(Math.max(floorMs, Math.min(cap, delay)));
 }
@@ -3908,7 +3931,8 @@ function startSearch() {
   // table on every move is a silent multi-second stall.
   sendEngineOptions(engine);
   engine.postMessage('position fen ' + fen);
-  const goCmd = buildGoCommand({ fast: fastModeEnabled, beast: beastModeEnabled, human: humanModeEnabled, mode: S.mode, autoplay: autoplayEnabled, depth: effectiveDepth() });
+  const searchClocks = humanModeEnabled && S.mode === 'game' ? readClocks() : null;
+  const goCmd = buildGoCommand({ fast: fastModeEnabled, beast: beastModeEnabled, human: humanModeEnabled, mode: S.mode, autoplay: autoplayEnabled, depth: effectiveDepth(), myTimeMs: searchClocks ? searchClocks.mineMs : null });
   engine.postMessage(goCmd);
   console.log('[ChessCheat] Analyzing', fen, '|', goCmd);
 

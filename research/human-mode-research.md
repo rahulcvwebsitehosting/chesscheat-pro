@@ -515,3 +515,45 @@ recapture → 3). Chrome E2E: targeted 1800 probe now logs
 full parallel 1800 games (including 12 more opponent `...Nf6` / white `Nf3`
 moves) showed no false Brilliant. `npm test`, `npm run test:human`,
 `npm run check`, and `castle-e2e.js` all pass after the change.
+
+### 10.2 Human Mode v4.6.1 — 1-minute (bullet) games play faster
+
+Reported after v4.6: *"1 min matches must be played a bit more faster by
+human mode."* Two costs made bullet slow: a full 1s engine search per move
+and think times that only dropped *below* 60s remaining (so 1:00 was on the
+slow 0.8x tier), with long tanks and slow-opponent pace-matching able to
+stretch it further. v4.6.1:
+
+- **Think time:** any clock at or under 75s (the 1-minute range) uses a 0.45x
+  clock factor for the whole game instead of 0.8x at 1:00 / 0.55x below 1:00.
+  Fast-clock tanks are shortened (1.35–2.6x instead of 1.9–4.2x), a single
+  thought is capped at ~8% of remaining time (floor 400ms), and slow-opponent
+  pace matching is clamped so it cannot drag our bullet clock upward; the
+  banked-surplus spend is capped at 200ms.
+- **Search budget:** `humanMovetimeMs` gives Human Mode `go depth 24 movetime
+  600` in game mode when our clock is <=75s, `350` under 15s, and keeps 1000
+  otherwise (rush 700, puzzle 1000 unchanged). `startSearch` passes the live
+  `readClocks().mineMs` reading into `buildGoCommand`.
+- **Tests:** unit checks for the shorter `go` budget; harness checks that a
+  1:00/1:00 clock is clearly faster than a 5:00/5:00 clock, never spends >8%
+  of the clock on one think, stays >=160ms, and that a 4s/move opponent does
+  not slow bullet (while still stretching normal 5-minute play).
+
+Measured at 1400 Elo (4,000 samples per scenario): 1:00/1:00 mean think
+**505ms** (max 4,146ms) vs **1,196ms** at 5:00/5:00; with opponent pace
+0.9s/move bullet mean 632ms; with opponent pace 4s/move bullet mean 729ms
+vs 2,760ms at 5-minute clocks. Simulated across bands at 60s/equal (6,000
+samples each): 600/1000/1400/1800/2200 mean **297 / 373 / 453 / 534 / 616ms**
+(median 229 / 298 / 366 / 435 / 503ms). Engine search drops from 1000ms to
+600ms on those moves, so a full Human move in a 1-minute game is roughly
+1.0–1.2s instead of 1.6–2.2s.
+
+Chrome E2E (fake board with paired 1:00/1:00 clocks, 4 of our moves each):
+Human ~1400 logged `Analyzing ... | go depth 24 movetime 600` and
+`clock mine 60s opp 60s` with think times **383 / 160 / 599 / 473ms**
+(g1f3, Nxe5, e4, Bb5); Human ~2200 logged the same `movetime 600` search
+with **915 / 160 / 881 / 531ms** on the same moves. Both finished four full
+move cycles, and `castle-e2e.js` still passes **10/10** (Beast `e1g1`,
+Human ~1400/2200 castling to Kg1/Rf1). `npm test`, `npm run test:human`
+(20,000 decisions per band; new bullet clock assertions pass), and
+`npm run check` all pass.

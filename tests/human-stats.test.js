@@ -367,16 +367,16 @@ check('think shape: personality speed changes pace (fast < slow)',
 // Clock-aware think times: paired samples (same seed per scenario) at 1400 Elo.
 function sampleDelayMean(myMs, oppMs, oppPaceMs) {
   const rng = mulberry32(555);
-  let sum = 0, min = Infinity;
+  let sum = 0, min = Infinity, max = 0;
   const n = 4000;
   for (let i = 0; i < n; i++) {
     const d = humanThinkDelayMs({
       elo: 1400, mode: 'game', complexity: rng(), isCapture: rng() < 0.25,
       myTimeMs: myMs, oppTimeMs: oppMs, oppPaceMs, rng,
     });
-    sum += d; if (d < min) min = d;
+    sum += d; if (d < min) min = d; if (d > max) max = d;
   }
-  return { mean: sum / n, min };
+  return { mean: sum / n, min, max };
 }
 const delayAhead = sampleDelayMean(600000, 60000);
 const delayEqual = sampleDelayMean(300000, 300000);
@@ -392,6 +392,30 @@ check('clock: scramble (<15s) is fastest of all', delayScramble.mean < delayBehi
 check('clock: ahead on time thinks longer than equal clocks', delayAhead.mean > delayEqual.mean,
   Math.round(delayAhead.mean) + ' vs ' + Math.round(delayEqual.mean));
 check('clock: scramble minimum still >= 80ms (hurried, not instant)', delayScramble.min >= 80, delayScramble.min + 'ms');
+
+// 1-minute (bullet) matches: a 1:00 / 0:59 clock must already be quick, not
+// wait for a "low time" tier, and a slow opponent or time surplus must not
+// drag our think time back up to multi-second tanks.
+const delayOneMin = sampleDelayMean(60000, 60000);
+const delayOneMinPaced = sampleDelayMean(60000, 60000, 900);
+const delayOneMinSlowOpp = sampleDelayMean(55000, 55000, 4000);
+const delayFiveMinSlowOpp = sampleDelayMean(300000, 300000, 4000);
+console.log('Bullet @1400 (mean think): 1:00/1:00 ' + Math.round(delayOneMin.mean) +
+  'ms (max ' + delayOneMin.max + 'ms) | 1m vs 0.9s pace ' + Math.round(delayOneMinPaced.mean) +
+  'ms | 1m vs 4s pace ' + Math.round(delayOneMinSlowOpp.mean) +
+  'ms | 5m vs 4s pace ' + Math.round(delayFiveMinSlowOpp.mean) + 'ms');
+check('bullet: 1-minute equal clock thinks clearly faster than 5-minute equal clock',
+  delayOneMin.mean < delayEqual.mean * 0.6,
+  Math.round(delayOneMin.mean) + ' vs ' + Math.round(delayEqual.mean));
+check('bullet: 1-minute clock never burns >8% of remaining time on one think',
+  delayOneMin.max <= 4800, delayOneMin.max + 'ms');
+check('bullet: still never instant on a 1-minute clock', delayOneMin.min >= 160, delayOneMin.min + 'ms');
+check('bullet: slow opponent cannot drag our 1-minute think time up',
+  delayOneMinSlowOpp.mean < delayOneMinPaced.mean * 1.6,
+  Math.round(delayOneMinSlowOpp.mean) + ' vs ' + Math.round(delayOneMinPaced.mean));
+check('bullet: pace matching still stretches us at a normal 5-minute clock',
+  delayFiveMinSlowOpp.mean > delayOneMinSlowOpp.mean * 1.8,
+  Math.round(delayFiveMinSlowOpp.mean) + ' vs ' + Math.round(delayOneMinSlowOpp.mean));
 
 // Pace matching: our think time should track the opponent's average pace.
 const paceFast = sampleDelayMean(300000, 300000, 700);
