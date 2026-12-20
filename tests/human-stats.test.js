@@ -16,8 +16,8 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const api = new Function(m[1] + '\nreturn {parseBoard, humanPickMove, humanSlipMoves, legalMoves, humanBandParams, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle};')();
-const { parseBoard, humanPickMove, humanSlipMoves, legalMoves, humanBandParams, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle } = api;
+const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, humanPickMove, humanSlipMoves, legalMoves, humanBandParams, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle};')();
+const { parseBoard, applyUci, humanPickMove, humanSlipMoves, legalMoves, humanBandParams, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle } = api;
 
 // Deterministic PRNG (mulberry32) so the acceptance numbers are reproducible.
 function mulberry32(seed) {
@@ -283,6 +283,54 @@ console.log('first-move share @600 e4 ' + (share(open600, 'e2e4') * 100).toFixed
 check('opening: stronger players follow their repertoire more (off-book rarer)',
   offBook(open600) > offBook(open2200) + 0.03,
   (offBook(open600) * 100).toFixed(1) + '% vs ' + (offBook(open2200) * 100).toFixed(1) + '%');
+
+// --- Named opening repertoire: King's Gambit, Alien Gambit, Queen's Gambit,
+// English (1.c4) actually appear in Human Mode games. Opponent moves follow
+// the line and our engine candidate list deliberately OMITS the repertoire
+// move, so this only passes through the book-selection path.
+function simulateRepertoire(ourMoves, oppMoves, games, seed) {
+  const rng = mulberry32(seed);
+  let reached = 0;
+  for (let g = 0; g < games; g++) {
+    let board = start, history = [], ok = true;
+    for (let i = 0; i < ourMoves.length; i++) {
+      const expected = ourMoves[i];
+      const legal = legalMoves(board, 'w');
+      const nonBook = legal.filter(u => u !== expected).slice(0, 3);
+      const candidates = nonBook.map((u, j) => ({ uci: u, scoreWhite: { cp: 0.2 - j * 0.05 } }));
+      const bookW = humanBookWeights(history);
+      const pick = humanPickMove({
+        boardBefore: board, side: 'w', candidates, elo: 1400, rng, complexity: 0.5,
+        moveNumber: Math.floor(history.length / 2) + 1,
+        bookWeights: bookW, bookMoves: bookW ? Object.keys(bookW) : null,
+        history, collapseProb: 0,
+      });
+      if (!pick || pick.uci !== expected) { ok = false; break; }
+      board = applyUci(board, expected);
+      history.push(expected);
+      if (i < oppMoves.length) {
+        board = applyUci(board, oppMoves[i]);
+        history.push(oppMoves[i]);
+      }
+    }
+    if (ok) reached++;
+  }
+  return reached;
+}
+const repGames = 3000;
+const repEnglish = simulateRepertoire(['c2c4'], [], repGames, 9001);
+const repQueens = simulateRepertoire(['d2d4', 'c2c4'], ['d7d5'], repGames, 9002);
+const repKings = simulateRepertoire(['e2e4', 'f2f4'], ['e7e5'], repGames, 9003);
+const repAlien = simulateRepertoire(
+  ['e2e4', 'd2d4', 'b1c3', 'c3e4', 'e4g5', 'g5f7'],
+  ['c7c6', 'd7d5', 'd5e4', 'g8f6', 'h7h6'], repGames, 9004);
+console.log('Repertoire entries @1400 (out of ' + repGames + ' cooperative games): ' +
+  'English 1.c4 ' + repEnglish + ' | Queen\'s Gambit ' + repQueens +
+  ' | King\'s Gambit ' + repKings + ' | Alien Gambit ' + repAlien);
+check('repertoire: English 1.c4 appears in Human Mode games', repEnglish >= 20, repEnglish + '/' + repGames);
+check('repertoire: Queen\'s Gambit (d4 + c4) appears', repQueens >= 15, repQueens + '/' + repGames);
+check('repertoire: King\'s Gambit (e4 + f4) appears', repKings >= 10, repKings + '/' + repGames);
+check('repertoire: Alien Gambit (Caro-Kann 6.Nxf7 line) appears', repAlien >= 3, repAlien + '/' + repGames);
 
 // --- Tilt: errors cluster after a blunder instead of being uniform ---
 console.log('\nTilt clustering @1400 (same candidates, calm vs tilted):');

@@ -712,10 +712,11 @@ function humanNewStyle(rng) {
 }
 
 // Opening variety. Human games do not all start with the same engine move:
-// 1.e4 is the most common, then 1.d4, then the English/Réti; at higher Elo the
-// spread widens. Returns {uci: weight} for the side to move, or null when the
-// observed history is not a prefix of a known mainline (mid-game attach, or an
-// opponent who left the book). Only used when the game was seen from move 1.
+// 1.e4 is the most common, then 1.d4, the English (1.c4) and Réti (1.Nf3),
+// and named lines/gambits branch from there. Returns {uci: weight} for the side
+// to move, or null when the observed history is not a prefix of a known
+// mainline (mid-game attach, or an opponent who left the book). Only used when
+// the game was seen from move 1.
 const HUMAN_FIRST_MOVE_WEIGHT = {
   e2e4: 1.00, d2d4: 0.82, c2c4: 0.42, g1f3: 0.36, b1c3: 0.12,
 };
@@ -744,6 +745,26 @@ function humanBookWeights(history) {
 function humanBookTrust(elo) {
   const e = Math.max(300, Math.min(2600, Math.round(elo) || 1200));
   return Math.max(0.35, Math.min(1, 0.4 + 0.6 * (e - 400) / 1800));
+}
+
+// Signature openings Human Mode keeps in its repertoire: the King's Gambit,
+// Alien Gambit, Queen's Gambit, English (1.c4) and the popular online gambits
+// (Danish, Evans, Halloween, Fried Liver, Stafford, Budapest, Benko, …).
+// `history` is the observed UCI move list from the start position. Returns the
+// set of next moves that stay inside one of these named lines (empty when the
+// game has left them). Pure: unit-tested.
+function humanRepertoireMoves(history) {
+  const h = (history || []).filter(Boolean);
+  const out = new Set();
+  if (h.length > 16) return out;
+  const prefix = h.join(' ');
+  for (const line of HUMAN_REPERTOIRE_LINES) {
+    const rest = !prefix ? line : (line.startsWith(prefix + ' ') ? line.slice(prefix.length + 1) : '');
+    if (!rest) continue;
+    const next = rest.split(/\s+/)[0];
+    if (next) out.add(next);
+  }
+  return out;
 }
 
 // How natural a move looks to a human of `elo`, as a multiplicative prior on
@@ -994,8 +1015,10 @@ function humanSlipMoves(board, side, opts) {
 // bookWeights (humanBookWeights), moveNumber, materialDiff, lastOppTo,
 // lastOwnFrom, lastOwnTo, castleLost, collapseProb (slip override, tests)}.
 // Returns {uci, collapsed, kind, lossCp} or null when there are no candidates;
-// `kind` is 'top' | 'near' | 'mistake' | 'blunder' | 'slip' and `collapsed`
-// is true only for an off-candidate slip (no engine loss for those).
+// `kind` is 'top' | 'near' | 'mistake' | 'blunder' | 'slip' | 'book' (the
+// last one chosen directly from the opening repertoire, possibly outside the
+// engine's MultiPV candidates), and `collapsed` is true only for an
+// off-candidate slip (no engine loss for those).
 function humanPickMove(opts) {
   const o = opts || {};
   const boardBefore = o.boardBefore, side = o.side;
@@ -1020,6 +1043,43 @@ function humanPickMove(opts) {
   const bestCp = scored[0].cp;
   const complexity = clamp(o.complexity != null ? o.complexity : 0.5, 0, 1);
   const pressure = clamp(o.timePressure || 0, 0, 1);
+
+  // Opening repertoire: humans play known opening moves from memory, including
+  // named gambits the engine may not even show in its MultiPV window (2.f4
+  // King's Gambit, 6.Nxf7 Alien Gambit, …). This is the only path that may
+  // deliberately pick a legal book move outside the engine candidates. The
+  // chance scales with Elo (humanBookTrust) and is higher when the repertoire
+  // line is one of the signature openings above; otherwise it falls through to
+  // the normal human candidate sampler.
+  if (o.bookWeights && boardBefore && side && !o.noBook) {
+    const legal = legalMoves(boardBefore, side, { castleLost: o.castleLost });
+    if (legal.length) {
+      const legalSet = new Set(legal);
+      const bookChoices = Object.keys(o.bookWeights)
+        .filter(u => o.bookWeights[u] > 0 && legalSet.has(u));
+      if (bookChoices.length) {
+        const trust = humanBookTrust(params.elo);
+        const signature = humanRepertoireMoves(o.history);
+        const hasSignature = bookChoices.some(u => signature.has(u));
+        const bookProb = clamp(trust * (hasSignature ? 0.78 : 0.46), 0, 0.85);
+        if (rng() < bookProb) {
+          let sum = 0;
+          const ws = bookChoices.map(u => {
+            // A signature/gambit line gets extra pull when several book
+            // continuations exist (a King's Gambit player plays f4).
+            const w = o.bookWeights[u] * (signature.has(u) ? 1.35 : 1);
+            sum += w; return w;
+          });
+          let roll = rng() * sum, chosenBook = bookChoices[bookChoices.length - 1];
+          for (let i = 0; i < bookChoices.length; i++) {
+            roll -= ws[i];
+            if (roll <= 0) { chosenBook = bookChoices[i]; break; }
+          }
+          return { uci: chosenBook, collapsed: false, kind: 'book', lossCp: null, book: true };
+        }
+      }
+    }
+  }
 
   // Plausible off-candidate "slips" (see humanSlipMoves) are more likely in
   // messy positions, in time trouble, and while tilted — but they are ALWAYS
@@ -1579,38 +1639,93 @@ const MOVE_BADGES = {
   blunder:    { symbol: '??', label: 'Blunder' },
 };
 
-// A compact opening book of mainstream lines in UCI. Membership is checked
-// against the observed move history, so a game attached mid-play (no history)
-// never claims a move is "Book". Every line is legality-tested in
+// Human Mode's signature opening repertoire. These are the recognisable
+// standard and "viral" lines a human actually plays online — King's Gambit,
+// Alien Gambit, Queen's Gambit, English (1.c4), Danish, Evans, Halloween,
+// Fried Liver, Stafford, Budapest, Benko, Smith-Morra, … Kept in a separate
+// list so Human Mode can deliberately enter them (see humanRepertoireMoves)
+// while they are also part of OPENING_BOOK_LINES for Book grading.
+const HUMAN_REPERTOIRE_LINES = [
+  // King's Gambit (the "regular kings" gambit: 1.e4 e5 2.f4)
+  'e2e4 e7e5 f2f4 e5f4 g1f3 g7g5',              // King's Knight Gambit
+  'e2e4 e7e5 f2f4 e5f4 f1c4 g8f6',              // Bishop's Gambit
+  'e2e4 e7e5 f2f4 e5f4 g1f3 d7d6',              // Modern Defense
+  'e2e4 e7e5 f2f4 e5f4 g1f3 g8f6',              // KGA 3...Nf6
+  'e2e4 e7e5 f2f4 d7d5 e4d5 e5e4',              // Falkbeer Countergambit
+  // Alien Gambit against the Caro-Kann (1.e4 c6 2.d4 d5 3.Nc3/Nd2 dxe4
+  // 4.Nxe4 Nf6 5.Ng5 h6 6.Nxf7 Kxf7 7.Nf3) — the viral Witty_Alien line
+  'e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 g8f6 e4g5 h7h6 g5f7 e8f7 g1f3',
+  'e2e4 c7c6 d2d4 d7d5 b1d2 d5e4 d2e4 g8f6 e4g5 h7h6 g5f7 e8f7 g1f3',
+  // Queen's Gambit (the "queens" opening: 1.d4 d5 2.c4)
+  'd2d4 d7d5 c2c4 e7e6 b1c3 g8f6',              // QGD
+  'd2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5 f8e7',    // Orthodox
+  'd2d4 d7d5 c2c4 e7e6 b1c3 c7c5',              // Tarrasch
+  'd2d4 d7d5 c2c4 c7c6 g1f3 g8f6',              // Slav
+  'd2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 d5c4',    // Slav main line
+  'd2d4 d7d5 c2c4 d5c4 g1f3 g8f6',              // QGA
+  'd2d4 d7d5 c2c4 d5c4 g1f3 g8f6 e2e3 e7e6 f1c4 c7c5',
+  'd2d4 d7d5 c2c4 e7e5 d4e5 d5d4',              // Albin Countergambit
+  'd2d4 d7d5 c2c4 e7e5 d4e5 d5d4 g1f3 b8c6',
+  // English Opening (the "c4" opening: 1.c4)
+  'c2c4 e7e5 b1c3 g8f6 g1f3 b8c6',              // English
+  'c2c4 g8f6 b1c3 e7e6 g1f3 d7d5',
+  'c2c4 e7e5 b1c3 g8f6 g2g3 d7d5 c4d5 f6d5 f1g2',
+  'c2c4 c7c5 g1f3 g8f6 b1c3 b8c6 g2g3',         // Symmetrical English
+  'c2c4 g7g6 b1c3 f8g7 g2g3 g8f6 f1g2 e8g8',    // English vs Modern
+  'c2c4 f7f5',                                  // English vs Dutch
+  // Viral / club gambits
+  'e2e4 e7e5 d2d4 e5d4 c2c3 d4c3 f1c4 c3b2 c1b2', // Danish Gambit
+  'e2e4 e7e5 g1f3 b8c6 f3e5 c6e5 d2d4',          // Halloween Gambit
+  'e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5 d7d5 e4d5 f6d5 g5f7 e8f7 d1f3', // Fried Liver
+  'e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5 f8c5',     // Traxler Counterattack
+  'e2e4 e7e5 g1f3 g8f6 f3e5 b8c6 e5c6 d7c6',     // Stafford Gambit
+  'd2d4 e7e5 d4e5 b8c6 g1f3 d8e7',               // Englund Gambit
+  'd2d4 g8f6 c2c4 e7e5 d4e5 f6g4',               // Budapest Gambit
+  'd2d4 g8f6 c2c4 c7c5 d4d5 b7b5',               // Benko Gambit
+  'e2e4 c7c5 d2d4 c5d4 c2c3 d4c3 b1c3',          // Smith-Morra Gambit
+  'e2e4 e7e5 g1f3 f7f5',                         // Latvian Gambit
+  'e2e4 e7e5 g1f3 d7d5',                         // Elephant Gambit
+  'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4 c5b4',     // Evans Gambit
+  'e2e4 e7e5 b1c3 g8f6 f2f4 d7d5',               // Vienna Gambit
+  'd2d4 d7d5 e2e4 d5e4 b1c3 g8f6',               // Blackmar-Diemer Gambit
+  'b1c3 d7d5 e2e4 d5e4 c3e4',                    // Dunst Opening
+  // King's Indian Attack / King's Indian setups
+  'g1f3 d7d5 g2g3 g8f6 f1g2 e7e6 e1g1 f8e7',
+];
+
+// A compact opening book of mainstream and viral lines in UCI. Membership is
+// checked against the observed move history, so a game attached mid-play (no
+// history) never claims a move is "Book". Every line is legality-tested in
 // tests/explain.test.js, and transpositions are the one thing this misses —
 // the book only covers move-order-exact mainlines.
 const OPENING_BOOK_LINES = [
   'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5',              // Italian
+  'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6', // Italian Pianissimo
   'e2e4 e7e5 g1f3 b8c6 f1c4 g8f6',              // Two Knights
   'e2e4 e7e5 g1f3 b8c6 f1b5 a7a6',              // Ruy Lopez
   'e2e4 e7e5 g1f3 b8c6 f1b5 g8f6',
+  'e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7', // Ruy Morphy
   'e2e4 e7e5 g1f3 b8c6 d2d4 e5d4',              // Scotch
   'e2e4 e7e5 g1f3 g8f6 f3e5 d7d6',              // Petrov
   'e2e4 e7e5 g1f3 d7d6 d2d4 g8f6',              // Philidor
-  'e2e4 e7e5 b1c3 g8f6 f2f4 d7d5',              // Vienna
-  'e2e4 e7e5 f2f4 e5f4 g1f3 g7g5',              // King's Gambit
   'e2e4 e7e5 d2d4 e5d4 c2c3 d4c3',              // Center Game
   'e2e4 e7e5 g1f3 b8c6 b1c3 g8f6',              // Four Knights
   'e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4',         // Open Sicilian
   'e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4',
+  'e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6', // Najdorf
+  'e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 g7g6', // Dragon
   'e2e4 c7c5 b1c3 b8c6 g1f3 g7g6',              // Closed Sicilian
   'e2e4 c7c5 c2c3 d7d5 e4d5 d8d5',              // Alapin
   'e2e4 e7e6 d2d4 d7d5 b1c3 g8f6',              // French
   'e2e4 e7e6 d2d4 d7d5 e4e5 c7c5',
+  'e2e4 e7e6 d2d4 d7d5 b1c3 f8b4',              // French Winawer
   'e2e4 c7c6 d2d4 d7d5 b1c3 d5e4',              // Caro-Kann
   'e2e4 c7c6 d2d4 d7d5 e4e5 c8f5',
+  'e2e4 c7c6 d2d4 d7d5 e4e5 c8f5 g1f3 e7e6',    // Caro Advance
   'e2e4 d7d5 e4d5 d8d5 b1c3 d5a5',              // Scandinavian
   'e2e4 d7d6 d2d4 g8f6 b1c3 g7g6',              // Pirc
   'e2e4 g8f6 e4e5 f6d5 d2d4 d7d6',              // Alekhine
   'e2e4 g7g6 d2d4 f8g7 b1c3 d7d6',              // Modern
-  'd2d4 d7d5 c2c4 e7e6 b1c3 g8f6',              // Queen's Gambit Declined
-  'd2d4 d7d5 c2c4 c7c6 g1f3 g8f6',              // Slav
-  'd2d4 d7d5 c2c4 d5c4 g1f3 g8f6',              // Queen's Gambit Accepted
   'd2d4 d7d5 g1f3 g8f6 c1f4 c7c5',              // London
   'd2d4 d7d5 c1f4 g8f6 e2e3 c7c5',
   'd2d4 g8f6 c2c4 g7g6 b1c3 f8g7',              // King's Indian
@@ -1620,14 +1735,10 @@ const OPENING_BOOK_LINES = [
   'd2d4 g8f6 c2c4 g7g6 b1c3 d7d5',              // Grünfeld
   'd2d4 g8f6 c2c4 c7c5 d4d5 e7e6',              // Benoni
   'd2d4 f7f5 g2g3 g8f6 f1g2 e7e6',              // Dutch
-  'c2c4 e7e5 b1c3 g8f6 g1f3 b8c6',              // English
-  'c2c4 g8f6 b1c3 e7e6 g1f3 d7d5',
   'g1f3 d7d5 c2c4 e7e6 b2b3 g8f6',              // Réti
   'g1f3 g8f6 c2c4 g7g6 b1c3 f8g7',
-  'd2d4 d7d5 e2e4 d5e4 b1c3 g8f6',              // Blackmar-Diemer
-  'b1c3 d7d5 e2e4 d5e4 c3e4',                   // Dunst
   'e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5c6 d7c6',    // Ruy exchange
-  'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4 c5b4',    // Evans Gambit
+  ...HUMAN_REPERTOIRE_LINES,
 ];
 const OPENING_BOOK = (() => {
   const set = new Set();
@@ -4096,6 +4207,7 @@ function finishAnalysis(bestMove) {
         style: S.humanStyle,
         bookMoves: bookW ? Object.keys(bookW) : null,
         bookWeights: bookW,
+        history: (S.historyFromStart && S.uciHistory) ? S.uciHistory : null,
         moveNumber: S.historyFromStart ? Math.floor((S.uciHistory || []).length / 2) + 1 : null,
         materialDiff,
         lastOppTo: S.oppLast && S.oppLast.uci ? S.oppLast.uci.slice(2, 4) : null,
@@ -4107,9 +4219,10 @@ function finishAnalysis(bestMove) {
         bestMove = humanPick.uci;
         const line = candLines.find(c => c.uci === bestMove);
         if (line) { pickedScoreWhite = line.scoreWhite || scoreWhite; S.livePv = line.pv; }
-        // Off-candidate slip: the engine's PV belongs to a different move, so
-        // do not show its predicted reply as the reply to this one.
-        else { pickedScoreWhite = scoreWhite; S.livePv = [bestMove]; }
+        // Off-candidate slip or repertoire move: the engine's PV belongs to a
+        // different move, so do not show its predicted reply or claim its eval
+        // as the evaluation "after" this move.
+        else { pickedScoreWhite = null; S.livePv = [bestMove]; }
       }
     }
   }

@@ -592,3 +592,51 @@ match, clicking Rematch instead.
   buttons (clicked nothing), localized data-cy new-game button, bot
   `New Bot`, and `Play 3 min`. `npm test`, `npm run test:human` and
   `npm run check` pass.
+
+### 10.4 Human Mode v4.7.0 — viral gambits and named openings in the repertoire
+
+Requested: *"The human mode openings must include viral gambits like regular
+kings or alien or queens or c4 etc stuff like this to make it look more
+standard and human."*
+
+- **Expanded opening book:** `OPENING_BOOK_LINES` now covers the named
+  openings people actually play online, not just dry mainlines:
+  - **King's Gambit** (`1.e4 e5 2.f4`) — King's Knight, Bishop's Gambit,
+    Modern Defense, 3...Nf6, Falkbeer Countergambit.
+  - **Alien Gambit** (`1.e4 c6 2.d4 d5 3.Nc3/Nd2 dxe4 4.Nxe4 Nf6 5.Ng5 h6
+    6.Nxf7 Kxf7 7.Nf3`), both knight move orders.
+  - **Queen's Gambit** (`1.d4 d5 2.c4`) — QGD, Orthodox, Tarrasch, Slav,
+    Slav main line, QGA, Albin Countergambit.
+  - **English Opening** (`1.c4`) — classical, reversed Sicilian, symmetrical,
+    vs Modern, vs Dutch.
+  - **Viral/club gambits** — Danish, Evans, Halloween, Fried Liver, Traxler,
+    Stafford, Englund, Budapest, Benko, Smith-Morra, Latvian, Elephant,
+    Vienna Gambit, Blackmar-Diemer, Dunst; plus King's Indian Attack and
+    deeper mainlines (Najdorf, Dragon, Ruy Morphy, Italian Pianissimo,
+    French Winawer, Caro Advance).
+- **Repertoire selection:** `HUMAN_REPERTOIRE_LINES` tags the signature
+  lines. `humanPickMove` now gets a real opening-repertoire path: when the
+  observed history is still in the book, it can choose a legal book move
+  directly from `bookWeights`, *even when the engine's MultiPV window omits
+  it* (King's Gambit 2.f4 and Alien 6.Nxf7 are routinely outside top 10).
+  The chance scales with `humanBookTrust(elo)` (trust ≈0.47/0.73/1.00 at
+  600/1400/2200; signature book pick chance `trust × 0.78` ≈0.36/0.57/0.78),
+  is boosted for signature/gambit lines, and otherwise falls through to the
+  normal human candidate sampler. Off-book or mid-game
+  histories return `null` from `humanBookWeights`, so no fake book moves are
+  ever invented. Off-candidate repertoire picks no longer claim the engine's
+  best-line eval as their own in the explanation.
+- **Verification:** `npm test` checks King's Gambit, Alien, Queen's Gambit,
+  English and the viral lines are in the book and in
+  `humanRepertoireMoves`, every signature line is in `OPENING_BOOK_LINES`,
+  every line is legal from the start, and that `humanPickMove` returns
+  `2.f4` and `6.Nxf7` as `kind: 'book'` while the engine candidates omit
+  them. `npm run test:human` adds a cooperative-opening simulation at 1400
+  Elo where candidates omit the repertoire move: out of 3000 games,
+  **English 1.c4 appeared 259×, Queen's Gambit 131×, King's Gambit 109×,
+  Alien Gambit 12×**. Full `npm run test:human` (20,000 decisions per band),
+  `npm test`, `npm run check` and castling Chrome E2E (10/10) remain green.
+  A fake-board Chrome E2E of Human Mode at ~600 Elo played **1.e4 e5 2.f4**
+  (King's Gambit) on its first cycle even though the engine's best move was
+  `g1f3`, graded it **Book**, autoplayed it, and kept the move/analysis cycle
+  going.
