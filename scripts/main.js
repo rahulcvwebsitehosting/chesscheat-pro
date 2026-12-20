@@ -97,7 +97,10 @@ const S = {
   oppPaceMs: null,        // EMA of opponent think times (Human Mode pace matching)
   oppTurnStartedAt: 0,    // when the opponent's current turn began (pace measurement)
   humanTilt: 0,           // 0..1 Human Mode "form": rises after a blunder (see humanFormUpdate)
+  humanStreak: 0,         // consecutive Human Mode bad moves (feeds humanFormUpdate)
   humanStyle: null,       // per-game Human Mode personality (humanNewStyle)
+  humanPlan: null,        // active short human plan (humanPlanUpdate: develop/attack/defend/convert/…)
+  humanPrevThinkMs: 0,    // previous own think time (AR(1) autocorrelation in humanThinkDelayMs)
   rankPushKey: '',        // identity of the game-over modal last acted on (click once per game)
   rankPushClickedAt: 0,   // last Rank Push click time (cooldown between retries)
   evalScore: null,        // latest {cp}|{mate} in White's POV (board eval rail)
@@ -634,18 +637,29 @@ function buildGoCommand(opts) {
 // spread tightens with rating and the total error rate falls.
 function humanBandParams(elo) {
   const e = Math.max(300, Math.min(2600, Math.round(elo) || 1200));
-  // [elo, nearTempCp, slipProb, captureBonus, checkBonus, topProb,
-  //  mistakeProb, blunderProb, mistakeTempCp, blunderTempCp] — anchors
-  // interpolated linearly. `errorProb` is the combined real-error share
-  // (mistake + blunder); `collapseProb` is the plausible-slip share (kept
-  // under its historical name). Every error knob falls as Elo rises.
+  // Empirical Human Mode anchors (interpolated linearly). The first 10
+  // columns are the original move-quality parameters; the rest come from the
+  // v5 research pass (research/human-mode-research.md §10.5):
+  //  quickRate: reflex/near-instant moves (rises with Elo: pattern
+  //    recognition; chess.com 3+0 instant-move rate 32% @1200 -> 53% @2800)
+  //  thinkSigma: log-normal spread; stronger players are MORE variable
+  //    (time-management variability rises ~53% across the rating ladder)
+  //  openingErrMul / endgameErrMul: phase error multipliers relative to the
+  //    middlegame. Openings get safer as Elo rises; endgames stay a human
+  //    blind spot (blunder rate 45.9% @low -> 39% even @1700, vs opening
+  //    19.6% -> 7.1%).
+  //  bookDepth: plies a typical player follows theory
+  //  thinkBaseMs: quiet-middlegame think scale (plus clock/time-control scale)
   const anchors = [
-    [600,  46, 0.0080, 0.9,  0.7,  0.32, 0.300, 0.038, 110, 120],
-    [1000, 41, 0.0050, 0.6,  0.5,  0.42, 0.280, 0.024, 100, 105],
-    [1400, 36, 0.0030, 0.4,  0.35, 0.52, 0.240, 0.014, 90,  90],
-    [1800, 31, 0.0015, 0.25, 0.25, 0.62, 0.190, 0.007, 80,  78],
-    [2200, 26, 0.0006, 0.12, 0.15, 0.72, 0.100, 0.003, 70, 66],
-    [2600, 22, 0.0002, 0.08, 0.10, 0.78, 0.065, 0.0012, 60, 55],
+    // elo, nearTemp, slipProb, captureBonus, checkBonus, topProb,
+    // mistakeProb, blunderProb, mistakeTemp, blunderTemp,
+    // quickRate, thinkSigma, openingErrMul, endgameErrMul, bookDepth, thinkBaseMs
+    [600,  46, 0.0080, 0.90, 0.70, 0.32, 0.300, 0.0380, 110, 120, 0.07, 0.40, 0.72, 1.08,  8,  430],
+    [1000, 41, 0.0050, 0.60, 0.50, 0.42, 0.280, 0.0240, 100, 105, 0.10, 0.46, 0.64, 1.16, 12,  590],
+    [1400, 36, 0.0030, 0.40, 0.35, 0.52, 0.240, 0.0140,  90,  90, 0.13, 0.51, 0.55, 1.22, 16,  760],
+    [1800, 31, 0.0015, 0.25, 0.25, 0.62, 0.190, 0.0070,  80,  78, 0.16, 0.56, 0.46, 1.28, 20,  950],
+    [2200, 26, 0.0006, 0.12, 0.15, 0.72, 0.100, 0.0030,  70,  66, 0.20, 0.60, 0.38, 1.33, 24, 1160],
+    [2600, 22, 0.0002, 0.08, 0.10, 0.78, 0.065, 0.0012,  60,  55, 0.24, 0.64, 0.34, 1.36, 28, 1380],
   ];
   let lo = anchors[0], hi = anchors[0];
   if (e >= anchors[anchors.length - 1][0]) { lo = hi = anchors[anchors.length - 1]; }
@@ -671,6 +685,39 @@ function humanBandParams(elo) {
     mistakeTempCp: lerp(lo[8], hi[8]),
     blunderTempCp: lerp(lo[9], hi[9]),
     errorTempCp: lerp(lo[9], hi[9]),     // historical alias (= blunder severity)
+    quickRate: lerp(lo[10], hi[10]),
+    thinkSigma: lerp(lo[11], hi[11]),
+    openingErrMul: lerp(lo[12], hi[12]),
+    endgameErrMul: lerp(lo[13], hi[13]),
+    bookDepth: Math.round(lerp(lo[14], hi[14])),
+    thinkBaseMs: lerp(lo[15], hi[15]),
+  };
+}
+function humanBookDepthPlies(elo) {
+  return humanBandParams(elo).bookDepth;
+}
+// Structured profile (one source of truth per Elo) used by panel logs and
+// tests to describe the human bot: opening mix, error rates, book depth,
+// thinking variability, phase weaknesses.
+function humanProfileSummary(elo) {
+  const p = humanBandParams(elo);
+  const fm = humanFirstMoveShares(p.elo);
+  const pct = (v) => Math.round(v * 100);
+  return {
+    elo: p.elo,
+    firstMove: {
+      e4: pct(fm.e2e4 || 0), d4: pct(fm.d2d4 || 0),
+      c4: pct(fm.c2c4 || 0), nf3: pct(fm.g1f3 || 0),
+      other: pct(1 - (fm.e2e4 || 0) - (fm.d2d4 || 0) - (fm.c2c4 || 0) - (fm.g1f3 || 0)),
+    },
+    topMoveRate: +p.topProb.toFixed(2),
+    mistakeRate: +(p.mistakeProb + p.blunderProb).toFixed(3),
+    blunderRate: +p.blunderProb.toFixed(3),
+    slipRate: +p.collapseProb.toFixed(4),
+    bookDepthPlies: p.bookDepth,
+    thinkSigma: +p.thinkSigma.toFixed(2),
+    quickRate: +p.quickRate.toFixed(2),
+    phase: { openingErr: +p.openingErrMul.toFixed(2), endgameErr: +p.endgameErrMul.toFixed(2) },
   };
 }
 
@@ -698,9 +745,12 @@ function isOpeningPhase(board, moveNumber) {
 
 // Per-game "personality": two players at the same rating are not the same
 // player. Speed changes how fast they move all game; aggression changes how
-// much they chase captures/checks; errorBias nudges them above/below their
-// band; patience changes how often they stop and tank. Regenerated for every
-// new game so no two games feel identical, even at the same Elo.
+// much they chase captures/checks/attacks; errorBias nudges them above/below
+// their band; patience changes long thinks; planStickiness keeps a plan alive
+// for more moves; gambitTendency biases club/trap lines; openingSeed picks a
+// primary first move for this game (so a player tends to stick to a
+// repertoire instead of picking a random first move every game). Regenerated
+// for every new game so no two games feel identical, even at the same Elo.
 function humanNewStyle(rng) {
   const r = typeof rng === 'function' ? rng : Math.random;
   return {
@@ -708,34 +758,226 @@ function humanNewStyle(rng) {
     aggression: 0.72 + r() * 0.56, // 0.72 .. 1.28
     errorBias: 0.82 + r() * 0.36,  // 0.82 .. 1.18
     patience: 0.80 + r() * 0.50,   // 0.80 .. 1.30
+    planStickiness: 0.75 + r() * 0.55, // 0.75 .. 1.30
+    gambitTendency: 0.50 + r() * 1.10, // 0.50 .. 1.60
+    openingSeed: r(),              // 0..1, picks this game's primary first move
   };
 }
 
-// Opening variety. Human games do not all start with the same engine move:
-// 1.e4 is the most common, then 1.d4, the English (1.c4) and Réti (1.Nf3),
-// and named lines/gambits branch from there. Returns {uci: weight} for the side
-// to move, or null when the observed history is not a prefix of a known
-// mainline (mid-game attach, or an opponent who left the book). Only used when
-// the game was seen from move 1.
-const HUMAN_FIRST_MOVE_WEIGHT = {
-  e2e4: 1.00, d2d4: 0.82, c2c4: 0.42, g1f3: 0.36, b1c3: 0.12,
+// --- Empirical opening repertoire by Elo ------------------------------------
+// Source: Lumen Lab's count of 174,931,775 rated Lichess blitz/rapid/classical
+// games (Aug-Oct 2026), plus the 2.4B-game opening explorer study. Players do
+// NOT pick uniformly from an opening book: 1.e4 dominates at every level and
+// falls with rating (66.1% <1200 -> 52.3% 2000+), 1.d4 rises (21.6 -> 30.2),
+// while 1.Nf3 / 1.c4 stay small and grow only at the top (2.6 -> 6.3 / 1.4 ->
+// 5.2). Low-rated players also have a real tail of e3/g3/d3/f4/b3/Nc3/b4/g4.
+// Nodes are [400, 600, 1000, 1400, 1800, 2200, 2400]; rows are interpolated
+// and normalised, so the first-move mix changes smoothly with the Elo slider.
+const HUMAN_OPENING_ELO_NODES = [400, 600, 1000, 1400, 1800, 2200, 2400];
+const HUMAN_FIRST_MOVE_TABLE = {
+  e2e4: [0.690, 0.670, 0.655, 0.641, 0.598, 0.523, 0.485],
+  d2d4: [0.190, 0.205, 0.220, 0.240, 0.267, 0.302, 0.325],
+  g1f3: [0.018, 0.022, 0.024, 0.024, 0.031, 0.063, 0.075],
+  c2c4: [0.010, 0.012, 0.017, 0.023, 0.035, 0.052, 0.060],
+  e2e3: [0.040, 0.030, 0.024, 0.018, 0.012, 0.0067, 0.0050],
+  g2g3: [0.012, 0.011, 0.011, 0.012, 0.011, 0.0096, 0.0090],
+  b2b3: [0.007, 0.008, 0.009, 0.010, 0.012, 0.013, 0.014],
+  d2d3: [0.008, 0.007, 0.006, 0.005, 0.004, 0.004, 0.0035],
+  f2f4: [0.006, 0.007, 0.008, 0.009, 0.012, 0.011, 0.011],
+  b1c3: [0.006, 0.007, 0.006, 0.004, 0.004, 0.0056, 0.0060],
+  b2b4: [0.004, 0.004, 0.004, 0.004, 0.004, 0.0036, 0.0030],
+  g2g4: [0.004, 0.004, 0.003, 0.0025, 0.002, 0.0019, 0.0015],
+  c2c3: [0.006, 0.005, 0.005, 0.004, 0.004, 0.003, 0.003],
+  b1a3: [0.003, 0.0025, 0.0015, 0.001, 0.0008, 0.0005, 0.0004],
+  a2a3: [0.002, 0.0015, 0.001, 0.0008, 0.0007, 0.0006, 0.0005],
+  h2h3: [0.002, 0.0015, 0.001, 0.0008, 0.0007, 0.0006, 0.0005],
 };
-function humanBookWeights(history) {
-  const h = (history || []).filter(Boolean);
-  if (h.length > 16) return null;
-  if (!h.length) return Object.assign({}, HUMAN_FIRST_MOVE_WEIGHT);
-  const prefix = h.join(' ');
-  const out = {};
-  for (const line of OPENING_BOOK_LINES) {
-    if (!line.startsWith(prefix + ' ')) continue;
-    const next = line.slice(prefix.length + 1).split(/\s+/)[0];
-    if (next) out[next] = (out[next] || 0) + 1;
+// First-reply / early-opening frequencies (same Elo nodes). These are the
+// positions where humans differ most from a line-count book: 1...e5 is the
+// default at low Elo; the Sicilian grows from ~6% of 1.e4 games to ~31% at
+// 2000+; Scandinavian is a beginner favourite; Bishop's Opening / 2.Qh5 are
+// common below 1400 and nearly vanish at the top.
+const HUMAN_REPLY_TABLE = {
+  e2e4: {
+    e7e5: [0.560, 0.580, 0.570, 0.540, 0.490, 0.400, 0.380],
+    c7c5: [0.070, 0.080, 0.100, 0.120, 0.165, 0.230, 0.255],
+    d7d5: [0.120, 0.110, 0.100, 0.095, 0.090, 0.075, 0.070],
+    e7e6: [0.018, 0.020, 0.026, 0.033, 0.045, 0.060, 0.065],
+    c7c6: [0.022, 0.025, 0.032, 0.040, 0.050, 0.060, 0.065],
+    g8f6: [0.014, 0.016, 0.020, 0.024, 0.030, 0.036, 0.040],
+    d7d6: [0.022, 0.019, 0.016, 0.013, 0.010, 0.008, 0.007],
+    g7g6: [0.014, 0.015, 0.016, 0.017, 0.019, 0.022, 0.023],
+    b8c6: [0.022, 0.018, 0.013, 0.010, 0.007, 0.005, 0.004],
+    b7b6: [0.010, 0.010, 0.010, 0.008, 0.006, 0.004, 0.003],
+  },
+  'e2e4 e7e5': {
+    g1f3: [0.450, 0.460, 0.490, 0.540, 0.580, 0.620, 0.625],
+    f1c4: [0.170, 0.155, 0.140, 0.140, 0.135, 0.120, 0.115],
+    b1c3: [0.090, 0.085, 0.080, 0.075, 0.070, 0.068, 0.067],
+    d2d4: [0.070, 0.070, 0.072, 0.075, 0.080, 0.088, 0.090],
+    d1h5: [0.090, 0.070, 0.040, 0.015, 0.004, 0.001, 0.0006],
+    f2f4: [0.020, 0.024, 0.028, 0.032, 0.034, 0.020, 0.017],
+  },
+  'e2e4 e7e5 g1f3': {
+    b8c6: [0.730, 0.720, 0.700, 0.675, 0.635, 0.585, 0.565],
+    g8f6: [0.095, 0.100, 0.110, 0.125, 0.145, 0.165, 0.180],
+    d7d6: [0.085, 0.082, 0.080, 0.078, 0.075, 0.070, 0.068],
+    d7d5: [0.003, 0.003, 0.003, 0.003, 0.003, 0.0025, 0.002],
+    f7f5: [0.010, 0.008, 0.006, 0.004, 0.003, 0.002, 0.001],
+    f7f6: [0.020, 0.018, 0.010, 0.004, 0.0005, 0, 0], // Damiano: low-Elo blunder
+  },
+  'e2e4 c7c5': {
+    g1f3: [0.650, 0.680, 0.710, 0.740, 0.760, 0.780, 0.785],
+    b1c3: [0.120, 0.110, 0.095, 0.080, 0.070, 0.065, 0.064],
+    c2c3: [0.080, 0.080, 0.080, 0.080, 0.080, 0.075, 0.074],
+    d2d4: [0.110, 0.100, 0.085, 0.072, 0.062, 0.055, 0.052],
+    d2d3: [0.030, 0.024, 0.018, 0.012, 0.008, 0.005, 0.004],
+  },
+  'e2e4 e7e6': {
+    d2d4: [0.780, 0.800, 0.830, 0.860, 0.880, 0.900, 0.905],
+    d2d3: [0.050, 0.040, 0.030, 0.022, 0.015, 0.010, 0.009],
+    b1c3: [0.030, 0.028, 0.024, 0.020, 0.016, 0.012, 0.011],
+    f1e2: [0.020, 0.017, 0.014, 0.012, 0.010, 0.008, 0.007],
+  },
+  'e2e4 c7c6': {
+    d2d4: [0.800, 0.820, 0.850, 0.875, 0.895, 0.910, 0.915],
+    e4e5: [0.080, 0.070, 0.055, 0.045, 0.038, 0.032, 0.030],
+    b1c3: [0.040, 0.035, 0.028, 0.022, 0.018, 0.015, 0.014],
+  },
+  d2d4: {
+    d7d5: [0.430, 0.420, 0.405, 0.395, 0.390, 0.390, 0.390],
+    g8f6: [0.300, 0.315, 0.335, 0.355, 0.375, 0.400, 0.410],
+    e7e6: [0.085, 0.090, 0.095, 0.100, 0.105, 0.105, 0.105],
+    d7d6: [0.060, 0.055, 0.048, 0.040, 0.032, 0.024, 0.021],
+    f7f5: [0.025, 0.028, 0.032, 0.036, 0.040, 0.036, 0.034],
+    g7g6: [0.020, 0.022, 0.026, 0.032, 0.040, 0.052, 0.056],
+    e7e5: [0.025, 0.022, 0.019, 0.016, 0.012, 0.010, 0.009],
+    c7c5: [0.010, 0.010, 0.011, 0.012, 0.012, 0.011, 0.011],
+    c7c6: [0.010, 0.010, 0.011, 0.012, 0.013, 0.014, 0.014],
+    b7b6: [0.008, 0.007, 0.006, 0.005, 0.004, 0.003, 0.003],
+  },
+  'd2d4 d7d5': {
+    c2c4: [0.650, 0.680, 0.710, 0.740, 0.765, 0.790, 0.795],
+    g1f3: [0.150, 0.140, 0.125, 0.110, 0.100, 0.092, 0.090],
+    c1f4: [0.100, 0.100, 0.095, 0.090, 0.085, 0.080, 0.079],
+    e2e4: [0.025, 0.025, 0.023, 0.021, 0.019, 0.017, 0.016],
+    b1c3: [0.025, 0.022, 0.020, 0.018, 0.016, 0.015, 0.014],
+  },
+  'd2d4 g8f6': {
+    c2c4: [0.640, 0.660, 0.690, 0.715, 0.740, 0.765, 0.770],
+    g1f3: [0.100, 0.095, 0.090, 0.085, 0.080, 0.076, 0.075],
+    c1g5: [0.060, 0.058, 0.055, 0.050, 0.045, 0.040, 0.039],
+    c1f4: [0.070, 0.068, 0.065, 0.062, 0.058, 0.054, 0.052],
+    e2e3: [0.050, 0.047, 0.043, 0.040, 0.036, 0.032, 0.031],
+  },
+  c2c4: {
+    e7e5: [0.310, 0.330, 0.340, 0.340, 0.330, 0.310, 0.300],
+    g8f6: [0.260, 0.270, 0.280, 0.290, 0.300, 0.310, 0.315],
+    c7c5: [0.160, 0.160, 0.165, 0.170, 0.175, 0.180, 0.182],
+    e7e6: [0.070, 0.070, 0.072, 0.075, 0.078, 0.080, 0.081],
+    g7g6: [0.065, 0.065, 0.068, 0.070, 0.072, 0.075, 0.076],
+    c7c6: [0.030, 0.030, 0.031, 0.032, 0.033, 0.034, 0.034],
+    f7f5: [0.030, 0.028, 0.025, 0.022, 0.020, 0.018, 0.017],
+    b7b6: [0.025, 0.022, 0.018, 0.015, 0.012, 0.010, 0.009],
+  },
+  g1f3: {
+    d7d5: [0.400, 0.410, 0.420, 0.430, 0.430, 0.420, 0.415],
+    g8f6: [0.360, 0.360, 0.355, 0.350, 0.350, 0.355, 0.357],
+    c7c5: [0.070, 0.075, 0.080, 0.085, 0.090, 0.095, 0.097],
+  },
+};
+function humanInterpRow(nodes, row, elo) {
+  if (elo <= nodes[0]) return row[0];
+  if (elo >= nodes[nodes.length - 1]) return row[row.length - 1];
+  for (let i = 0; i < nodes.length - 1; i++) {
+    if (elo >= nodes[i] && elo <= nodes[i + 1]) {
+      const t = (elo - nodes[i]) / (nodes[i + 1] - nodes[i]);
+      return row[i] + (row[i + 1] - row[i]) * t;
+    }
   }
-  const keys = Object.keys(out);
+  return row[row.length - 1];
+}
+// How much this player likes club gambits/traps vs mainlines. Low Elo and
+// high gambitTendency personalities enter them more; strong players mostly
+// stay in mainlines (though they still play King's Gambit ~1% of games).
+function humanGambitInterest(elo, style) {
+  const e = Math.max(300, Math.min(2600, Math.round(elo) || 1200));
+  const t = Math.max(0, Math.min(1, (e - 400) / 2000));
+  const base = 1.35 - 0.65 * t; // ~1.24 @600 .. ~0.72 @2200
+  const g = style && style.gambitTendency != null ? 0.55 + 0.55 * style.gambitTendency : 1;
+  return Math.max(0.40, Math.min(1.70, base * g));
+}
+const HUMAN_GAMBIT_LINE_RE = /^e2e4 e7e5 f2f4|^e2e4 c7c6 d2d4 d7d5 b1[cd][23]|^e2e4 e7e5 d2d4 e5d4 c2c3|^e2e4 e7e5 g1f3 b8c6 f3e5|^e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5|^e2e4 e7e5 g1f3 g8f6 f3e5|^d2d4 e7e5|^d2d4 g8f6 c2c4 e7e5|^d2d4 g8f6 c2c4 c7c5 d4d5 b7b5|^e2e4 c7c5 d2d4 c5d4 c2c3|^e2e4 e7e5 g1f3 f7f5|^e2e4 e7e5 g1f3 d7d5|^e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4|^e2e4 e7e5 b1c3 g8f6 f2f4|^d2d4 d7d5 e2e4|^d2d4 d7d5 c2c4 e7e5/;
+function humanIsGambitLine(line) { return HUMAN_GAMBIT_LINE_RE.test(line); }
+function humanFirstMoveShares(elo) {
+  const e = Math.max(300, Math.min(2600, Math.round(elo) || 1200));
+  const raw = {};
+  let total = 0;
+  for (const u of Object.keys(HUMAN_FIRST_MOVE_TABLE)) {
+    const v = Math.max(0, humanInterpRow(HUMAN_OPENING_ELO_NODES, HUMAN_FIRST_MOVE_TABLE[u], e));
+    raw[u] = v; total += v;
+  }
+  if (total <= 0) return { e2e4: 1 };
+  const out = {};
+  for (const u of Object.keys(raw)) out[u] = raw[u] / total;
+  return out;
+}
+function humanPrimaryFirstFromSeed(elo, seed) {
+  const shares = humanFirstMoveShares(elo);
+  let x = Math.max(0, Math.min(0.999999, seed == null ? 0.5 : seed));
+  for (const u of Object.keys(shares)) {
+    x -= shares[u];
+    if (x <= 0) return u;
+  }
+  return 'e2e4';
+}
+// Returns {uci: weight} for the side to move, or null when the observed
+// history is not a prefix of a known mainline (mid-game attach, or an
+// opponent who left the book). `elo` and `style` are optional for backwards
+// compatibility (default ~1400, neutral personality).
+function humanBookWeights(history, elo, style) {
+  const h = (history || []).filter(Boolean);
+  const e = Math.max(300, Math.min(2600, Math.round(elo) || 1400));
+  if (h.length > 16) return null;
+  let out = null;
+  if (!h.length) {
+    out = humanFirstMoveShares(e);
+  } else {
+    const prefix = h.join(' ');
+    const table = HUMAN_REPLY_TABLE[prefix];
+    if (table) {
+      out = {};
+      for (const u of Object.keys(table)) {
+        const v = humanInterpRow(HUMAN_OPENING_ELO_NODES, table[u], e);
+        if (v >= 0.0003) out[u] = v;
+      }
+      if (!Object.keys(out).length) return null;
+    } else {
+      out = {};
+      const gambitMul = humanGambitInterest(e, style);
+      for (const line of OPENING_BOOK_LINES) {
+        if (!line.startsWith(prefix + ' ')) continue;
+        const next = line.slice(prefix.length + 1).split(/\s+/)[0];
+        if (!next) continue;
+        const add = humanIsGambitLine(line) ? gambitMul : 1;
+        out[next] = (out[next] || 0) + add;
+      }
+      const keys = Object.keys(out);
+      if (!keys.length) return null;
+      // Line-count fallback off the empirical table: keep the spread mild.
+      for (const k of keys) out[k] = 0.7 + Math.min(1.2, out[k] * 0.25);
+    }
+  }
+  const keys = Object.keys(out || {});
   if (!keys.length) return null;
-  // More mainlines sharing a move = more popular, but keep the spread small:
-  // every book move is plausible for some human.
-  for (const k of keys) out[k] = 0.7 + Math.min(1.2, out[k] * 0.25);
+  // Per-game repertoire consistency: this game's primary first move gets a
+  // boost. Across games the openingSeed is uniform so the overall distribution
+  // still matches the empirical shares above, but one game looks like one
+  // player's repertoire rather than a fresh random draw on move 1.
+  if (!h.length && style && style.openingSeed != null) {
+    const primary = humanPrimaryFirstFromSeed(e, style.openingSeed);
+    if (out[primary] != null) out[primary] *= 2.6;
+  }
   return out;
 }
 
@@ -767,6 +1009,253 @@ function humanRepertoireMoves(history) {
   return out;
 }
 
+// --- Human plans, threats and "going with the flow" -------------------------
+// Bots are often spotted because they lack fear and switch between unrelated
+// engine plans every move. Real players pick a simple plan (develop, attack a
+// king, improve the worst piece, defend, simplify when ahead, complicate when
+// behind, activate the king in the endgame), stick with it for several moves
+// even when a slightly better engine move appears, and react when their own
+// king or pieces are under threat.
+function humanPhaseOf(board, moveNumber, explicit) {
+  if (explicit) return explicit;
+  if (moveNumber != null) {
+    if (moveNumber <= 10) return 'opening';
+    if (moveNumber > 30) return 'endgame';
+    return 'middlegame';
+  }
+  if (board && boardNonPawnMaterial(board) <= 20) return 'endgame';
+  return 'neutral';
+}
+// Loose danger estimate: how exposed is our king, and how much material is
+// currently en prise to a cheaper/undefended attacker? Used by the plan
+// chooser and the "fear" part of the human prior.
+function humanThreatInfo(board, side) {
+  const out = { danger: 0, kingDanger: 0, hangingValue: 0, inCheck: false };
+  if (!board || !side) return out;
+  const enemy = oppColor(side);
+  out.inCheck = isInCheck(board, side);
+  const king = findKing(board, side);
+  if (king) {
+    let attackedRing = 0;
+    for (let dr = -1; dr <= 1; dr++) for (let df = -1; df <= 1; df++) {
+      if (!dr && !df) continue;
+      const rr = king.r + dr, ff = king.f + df;
+      if (!inBoard(rr, ff)) continue;
+      const p = board[rr][ff];
+      if ((!p || pieceColor(p) === side) && isAttacked(board, rr, ff, enemy)) attackedRing++;
+    }
+    const kingAttackers = attackedBy(board, king.r, king.f, enemy).length;
+    out.kingDanger = Math.min(1, kingAttackers * 0.20 + attackedRing * 0.07 + (out.inCheck ? 0.25 : 0));
+  }
+  let hang = 0;
+  for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
+    const p = board[r][f];
+    if (!p || pieceColor(p) !== side) continue;
+    const t = p.toLowerCase();
+    if (t === 'p' || t === 'k') continue;
+    const val = PIECE_VALUE[t] || 0;
+    const att = attackedBy(board, r, f, enemy);
+    if (!att.length) continue;
+    const def = attackedBy(board, r, f, side);
+    if (!def.length) hang += val;
+    else {
+      const minAtt = Math.min(...att.map(x => PIECE_VALUE[x.toLowerCase()] || 0));
+      if (minAtt < val) hang += val - minAtt;
+    }
+  }
+  out.hangingValue = hang;
+  out.danger = Math.max(0, Math.min(1, out.kingDanger + Math.min(0.55, hang / 14)));
+  return out;
+}
+// Decide (or keep) a short human plan. `prevPlan` is the plan from our last
+// turn; it survives 2-5 full moves so the bot finishes an idea instead of
+// hopping to a new engine plan every move. Pure and idempotent for the same
+// move number (re-analysing the same position returns the same plan).
+function humanPlanUpdate(prevPlan, board, side, opts) {
+  const o = opts || {};
+  const style = o.style || {};
+  const band = humanBandParams(o.elo);
+  const moveNumber = o.moveNumber != null ? o.moveNumber : null;
+  const nonPawn = board ? boardNonPawnMaterial(board) : 32;
+  const phase = o.phase || (moveNumber != null
+    ? (moveNumber <= 12 ? 'opening' : moveNumber > 30 || nonPawn <= 20 ? 'endgame' : 'middlegame')
+    : (nonPawn <= 20 ? 'endgame' : nonPawn >= 34 ? 'opening' : 'middlegame'));
+  const startMove = moveNumber != null ? moveNumber
+    : (o.ply != null ? Math.floor(o.ply / 2) + 1 : 1);
+  if (!board || !side) {
+    return { kind: 'improve', side, startMove, untilMove: startMove + 2, targetSide: 'center', phase };
+  }
+  if (prevPlan && prevPlan.side === side && prevPlan.startMove === startMove &&
+      prevPlan.untilMove >= startMove) return prevPlan;
+  const enemy = oppColor(side);
+  const threat = o.threatBefore || humanThreatInfo(board, side);
+  const mat = o.materialDiff != null ? o.materialDiff
+    : (materialFor(board, side) - materialFor(board, enemy));
+  const ek = findKing(board, enemy);
+  let enemyShield = 0;
+  if (ek) {
+    const dir = side === 'w' ? 1 : -1; // enemy pawns sit on the rank in front of their king
+    for (let f = Math.max(0, ek.f - 1); f <= Math.min(7, ek.f + 1); f++) {
+      const p = board[ek.r + dir] && board[ek.r + dir][f];
+      if (p && p.toLowerCase() === 'p' && pieceColor(p) === enemy) enemyShield++;
+    }
+  }
+  const enemyHomeRow = side === 'w' ? 0 : 7;
+  const enemyExposed = !!ek && (enemyShield <= 1 || ek.r !== enemyHomeRow);
+  const aggression = style.aggression != null ? style.aggression : 1;
+  let desired = 'improve';
+  if (threat.inCheck || threat.danger >= 0.55) desired = 'defend';
+  else if (phase === 'opening') desired = 'develop';
+  else if (mat >= 2.2) desired = 'convert';
+  else if (mat <= -2.2) desired = 'complicate';
+  else if (phase === 'endgame') desired = 'endgame';
+  else if (enemyExposed && aggression >= 0.80) desired = 'attack';
+  else if (aggression >= 1.18 && (startMove % 4) === 0) desired = 'attack';
+  let kind = desired;
+  let keptPrev = null;
+  const stick = style.planStickiness != null ? style.planStickiness : 1;
+  if (prevPlan && prevPlan.side === side && prevPlan.untilMove >= startMove) {
+    const urgent = desired === 'defend' ||
+      (desired === 'convert' && prevPlan.kind !== 'convert') ||
+      (desired === 'complicate' && prevPlan.kind !== 'complicate');
+    const phaseChanged = (prevPlan.kind === 'develop' && phase !== 'opening') ||
+      (prevPlan.kind === 'endgame' && phase !== 'endgame') ||
+      (prevPlan.kind === 'attack' && phase === 'endgame');
+    const defendResolved = prevPlan.kind === 'defend' && desired !== 'defend';
+    if (!urgent && !phaseChanged && !defendResolved) { kind = prevPlan.kind; keptPrev = prevPlan; }
+  }
+  const dur = Math.max(2, Math.round((2 + 3 * stick) *
+    (kind === 'defend' ? 0.7 : kind === 'convert' ? 1.15 : 1)));
+  // Keeping a plan preserves its original start/expiry so it cannot renew
+  // forever; the expiry is what makes the bot eventually move on.
+  return {
+    kind, side,
+    startMove: keptPrev ? keptPrev.startMove : startMove,
+    untilMove: keptPrev ? keptPrev.untilMove : startMove + dur,
+    targetSide: ek ? (ek.f >= 4 ? 'kingside' : 'queenside') : 'center',
+    phase,
+  };
+}
+function humanPlanPrior(plan, boardBefore, after, uci, side, opts) {
+  const o = opts || {};
+  if (!plan || !plan.kind || !boardBefore || !after || !uci) return 1;
+  const band = humanBandParams(o.elo);
+  const eNorm = Math.max(0, Math.min(1, (band.elo - 400) / 1800));
+  const F = sqToRC(uci.slice(0, 2)), T = sqToRC(uci.slice(2, 4));
+  const mover = boardBefore[F.r] && boardBefore[F.r][F.f];
+  if (!mover || pieceColor(mover) !== side) return 1;
+  const type = mover.toLowerCase();
+  const target = boardBefore[T.r] && boardBefore[T.r][T.f];
+  const targetType = target ? target.toLowerCase() : '';
+  const isCapture = !!target && pieceColor(target) !== side;
+  const isCastle = type === 'k' && Math.abs(T.f - F.f) === 2;
+  const givesCheck = isInCheck(after, oppColor(side));
+  const enemy = oppColor(side);
+  const ek = findKing(boardBefore, enemy);
+  let m = 1;
+  const kind = plan.kind;
+  if (kind === 'develop') {
+    if ((type === 'n' || type === 'b') && (F.r === 0 || F.r === 7)) m *= 1.06;
+    if (isCastle) m *= 1.10;
+  } else if (kind === 'attack') {
+    if (ek) {
+      const d0 = Math.max(Math.abs(F.r - ek.r), Math.abs(F.f - ek.f));
+      const d1 = Math.max(Math.abs(T.r - ek.r), Math.abs(T.f - ek.f));
+      if (d1 < d0) m *= 1.10;
+      else if (d1 > d0 && !isCapture && !givesCheck) m *= 0.90;
+      const atk = attackSquares(after, T.r, T.f);
+      if (atk.some(s => Math.abs(s.r - ek.r) <= 1 && Math.abs(s.f - ek.f) <= 1)) m *= 1.14;
+      if (type === 'p') {
+        const dir = side === 'w' ? -1 : 1;
+        if (Math.abs(T.f - ek.f) <= 1 && (T.r - F.r) === dir) m *= 1.10;
+      }
+      if (type === 'q' && !isCapture && !givesCheck && d1 > d0) m *= 0.86;
+    }
+    if (givesCheck) m *= 1.06;
+  } else if (kind === 'improve') {
+    const central = T.f >= 2 && T.f <= 5 && T.r >= 2 && T.r <= 5;
+    if ((type === 'n' || type === 'b') && central) m *= 1.06;
+    if ((type === 'n' || type === 'b') && (T.f === 0 || T.f === 7)) m *= 0.90;
+    if (type === 'r') {
+      let ownP = 0, oppP = 0;
+      for (let r = 0; r < 8; r++) {
+        const p = after[r][T.f];
+        if (p && p.toLowerCase() === 'p') { if (pieceColor(p) === side) ownP++; else oppP++; }
+      }
+      if (ownP === 0 && oppP === 0) m *= 1.12;
+      else if (oppP === 0) m *= 1.06;
+      if (!isCapture && !givesCheck && (T.r === 0 || T.r === 7)) m *= 0.90;
+    }
+    if (type === 'p' && T.f >= 2 && T.f <= 5) {
+      const dir = side === 'w' ? -1 : 1;
+      if ((T.r - F.r) === dir) m *= 1.04;
+    }
+  } else if (kind === 'defend') {
+    const before = o.threatBefore || humanThreatInfo(boardBefore, side);
+    const afterThreat = humanThreatInfo(after, side);
+    const relief = before.danger - afterThreat.danger;
+    if (relief >= 0.08) m *= 1.30;
+    else if (relief >= 0.03) m *= 1.12;
+    if (before.hangingValue >= 3) {
+      const fromAttacked = attackedBy(boardBefore, F.r, F.f, enemy).length > 0;
+      if (fromAttacked && type !== 'k' &&
+          (relief > 0 || !isAttacked(after, T.r, T.f, enemy))) m *= 1.22;
+      if (isCapture && target && pieceColor(target) === enemy && relief > 0) m *= 1.15;
+    }
+    if (before.inCheck && !isInCheck(after, side)) m *= 1.15;
+    if (relief < 0.01 && !givesCheck && !isCapture && before.danger >= 0.45) m *= 0.65;
+    if (isCastle) m *= 1.20;
+  } else if (kind === 'convert') {
+    const isTrade = isCapture && (PIECE_VALUE[targetType] || 0) >= (PIECE_VALUE[type] || 0);
+    if (isTrade) m *= 1.18;
+    else if (isCapture) m *= 1.10;
+    if (givesCheck) m *= 1.06;
+    if (type === 'p') m *= 1.04;
+    if (type === 'q' && !isCapture && !givesCheck) m *= 0.92;
+    if (isCastle) m *= 1.08;
+  } else if (kind === 'complicate') {
+    if (givesCheck) m *= 1.14;
+    if (isCapture) m *= 1.06;
+    if (ek) {
+      const d0 = Math.max(Math.abs(F.r - ek.r), Math.abs(F.f - ek.f));
+      const d1 = Math.max(Math.abs(T.r - ek.r), Math.abs(T.f - ek.f));
+      if (d1 < d0) m *= 1.10;
+      if (!isCapture && !givesCheck && type !== 'p' && d1 > d0) m *= 0.92;
+    }
+  } else if (kind === 'endgame') {
+    const dir = side === 'w' ? -1 : 1;
+    if (type === 'k') {
+      const centerT = T.f >= 2 && T.f <= 5 && T.r >= 2 && T.r <= 5;
+      const centerF = F.f >= 2 && F.f <= 5 && F.r >= 2 && F.r <= 5;
+      if (centerT && !centerF) m *= 1.08 + 0.14 * eNorm;
+      else if (!centerT && centerF) m *= 0.94;
+    }
+    if (type === 'p' && T.f === F.f) {
+      let passed = true;
+      for (let r = T.r + dir; r >= 0 && r < 8; r += dir) {
+        for (let df = -1; df <= 1; df++) {
+          const f2 = T.f + df;
+          const q = (f2 >= 0 && f2 < 8) ? after[r][f2] : null;
+          if (q && q.toLowerCase() === 'p' && pieceColor(q) === enemy) passed = false;
+        }
+      }
+      if (passed) m *= 1.12 + 0.10 * eNorm;
+    }
+    if (type === 'r' && T.r === (side === 'w' ? 1 : 6)) m *= 1.06;
+  }
+  // Fear response applies under every non-forcing plan: if our king or a
+  // piece is seriously threatened, moves that reduce the danger are preferred
+  // and oblivious quiet moves on the other wing are damped.
+  const beforeThreat = o.threatBefore || humanThreatInfo(boardBefore, side);
+  if (beforeThreat.danger >= 0.35 && kind !== 'defend') {
+    const afterThreat = humanThreatInfo(after, side);
+    const relief = beforeThreat.danger - afterThreat.danger;
+    if (relief >= 0.08) m *= 1.16;
+    else if (relief < 0.02 && !givesCheck && !isCapture && kind !== 'attack' && kind !== 'complicate') m *= 0.82;
+  }
+  return m;
+}
+
 // How natural a move looks to a human of `elo`, as a multiplicative prior on
 // the engine candidates. This is what stops Human Mode from playing "engine
 // moves" that no human would consider in that position: early king/queen
@@ -791,10 +1280,13 @@ function humanMovePrior(opts) {
   const isEp = type === 'p' && F.f !== T.f && !target;
   const isCastle = type === 'k' && Math.abs(T.f - F.f) === 2;
   const inCheckNow = isInCheck(board, side);
-  const givesCheck = isInCheck(applyUci(board, uci), oppColor(side));
+  const after = applyUci(board, uci);
+  const givesCheck = isInCheck(after, oppColor(side));
   const moveNumber = o.moveNumber != null ? o.moveNumber : 1;
-  const opening = moveNumber <= 12;
+  const nonPawn = boardNonPawnMaterial(board);
+  const opening = moveNumber <= 12 && nonPawn >= 30;
   const early = moveNumber <= 16;
+  const endgame = moveNumber > 30 || nonPawn <= 20;
   let w = 1;
 
   // Material: humans grab, especially at low Elo, and prefer recaptures.
@@ -820,18 +1312,29 @@ function humanMovePrior(opts) {
   // full mainline; a 2200 stays in theory much longer.
   if (opening) {
     const trust = humanBookTrust(band.elo);
-    if (o.bookWeights)
-      w *= o.bookWeights[uci] != null
-        ? 1 + trust * (0.6 + o.bookWeights[uci])
-        : (1 - trust * 0.45);
-    else if (o.bookMoves && o.bookMoves.length)
-      w *= o.bookMoves.indexOf(uci) >= 0 ? (1 + trust * 1.4) : (1 - trust * 0.45);
+    if (o.bookWeights) {
+      const bw = o.bookWeights[uci];
+      if (bw != null && bw > 0) {
+        // Scale the opening bonus by the move's share of the empirical opening
+        // mix: 1.e4 (share 1.0) gets the full boost, 1.a3 (share ~0.002) is
+        // treated as the rare sideline it is instead of being boosted like a
+        // mainline just because it appears in the book.
+        const vals = Object.keys(o.bookWeights).map(k => o.bookWeights[k]);
+        const maxW = Math.max.apply(null, vals.concat([1e-9]));
+        const rel = bw / maxW;
+        w *= 1 + trust * (0.35 + 0.85 * Math.sqrt(rel));
+        if (rel < 0.05) w *= 0.55;
+      } else {
+        w *= (1 - trust * 0.72);
+      }
+    } else if (o.bookMoves && o.bookMoves.length)
+      w *= o.bookMoves.indexOf(uci) >= 0 ? (1 + trust * 1.4) : (1 - trust * 0.60);
     if ((type === 'n' || type === 'b') && (F.r === 0 || F.r === 7)) w *= 1.28;
     if (type === 'q') w *= 0.45 + 0.4 * Math.min(1, Math.max(0, (band.elo - 400) / 2000));
     if (type === 'k' && !isCastle) w *= inCheckNow ? 1 : 0.18;
     if (type === 'r') w *= (isCapture || givesCheck) ? 0.85 : 0.5;
     if (type === 'p' && (F.f === 0 || F.f === 7) && T.f === F.f && !isCapture) w *= 0.75;
-  } else if (!inCheckNow && type === 'k' && !isCastle && !isCapture && !givesCheck && moveNumber <= 30) {
+  } else if (!endgame && !inCheckNow && type === 'k' && !isCastle && !isCapture && !givesCheck) {
     // Aimless king strolls outside the endgame are a bot tell, not a human plan.
     w *= 0.35;
   }
@@ -850,12 +1353,23 @@ function humanMovePrior(opts) {
   if ((type === 'n' || type === 'b') && T.f >= 2 && T.f <= 5 && T.r >= 2 && T.r <= 5) w *= 1.12;
 
   // Endgame king activity: strong players walk the king in, weak ones forget.
-  if (moveNumber > 30 && type === 'k' && !isCastle)
+  if (endgame && type === 'k' && !isCastle)
     w *= 0.7 + 0.5 * Math.min(1, Math.max(0, (band.elo - 600) / 1600));
   // Clearly lost: humans look for complications (checks) rather than quiet.
   if (o.materialDiff != null && o.materialDiff <= -3 && !isCapture && !givesCheck) w *= 0.85;
 
-  return Math.max(0.05, Math.min(4, w));
+  // Plan / flow prior: stick to one idea for several moves, react to threats
+  // (fear), simplify when winning, complicate when losing, activate the king
+  // and push passed pawns in the endgame.
+  const plan = o.plan || humanPlanUpdate(null, board, side, {
+    elo: band.elo, style, moveNumber: o.moveNumber, phase: o.phase,
+    materialDiff: o.materialDiff, threatBefore: o.threatBefore,
+  });
+  w *= humanPlanPrior(plan, board, after, uci, side, {
+    elo: band.elo, threatBefore: o.threatBefore,
+  });
+
+  return Math.max(0.04, Math.min(6, w));
 }
 
 // Tilt / momentum. Humans do not blunder at a constant rate: one bad move
@@ -870,6 +1384,10 @@ function humanFormUpdate(form, ev) {
   let streak = (form && form.streak) || 0;
   if (e.collapsed || loss >= 200) {
     tilt = Math.min(1, tilt * 0.55 + 0.5 + (e.collapsed ? 0.1 : 0));
+    streak += 1;
+  } else if (e.played && loss >= 60) {
+    // A normal mistake (not a full blunder) also rattles a human a little.
+    tilt = Math.min(1, tilt * 0.80 + 0.16);
     streak += 1;
   } else if (e.played) {
     tilt = Math.max(0, tilt * 0.72 - 0.015);
@@ -1026,7 +1544,8 @@ function humanPickMove(opts) {
   if (!candsIn.length) return null;
   const rng = typeof o.rng === 'function' ? o.rng : Math.random;
   const params = humanBandParams(o.elo);
-  const style = Object.assign({ aggression: 1, errorBias: 1, speed: 1, patience: 1 }, o.style || {});
+  const style = Object.assign({ aggression: 1, errorBias: 1, speed: 1, patience: 1,
+    planStickiness: 1, gambitTendency: 1 }, o.style || {});
   const tilt = Math.max(0, Math.min(1, o.tilt != null ? o.tilt : (o.form && o.form.tilt) || 0));
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const scoreCp = (c) => { const v = scoreForColor(c.scoreWhite, side); return v == null ? 0 : v * 100; };
@@ -1043,14 +1562,27 @@ function humanPickMove(opts) {
   const bestCp = scored[0].cp;
   const complexity = clamp(o.complexity != null ? o.complexity : 0.5, 0, 1);
   const pressure = clamp(o.timePressure || 0, 0, 1);
+  const moveNumber = o.moveNumber != null ? o.moveNumber : null;
+  const phase = o.phase || humanPhaseOf(boardBefore, moveNumber, null);
+  const threatBefore = boardBefore && side ? humanThreatInfo(boardBefore, side) : null;
+  // Human plan: keep the previous idea alive when it still makes sense, and
+  // fall back to a sensible opening/middlegame/endgame plan otherwise.
+  const plan = (boardBefore && side)
+    ? humanPlanUpdate(o.plan || null, boardBefore, side, {
+        elo: params.elo, style, moveNumber, phase: o.phase,
+        materialDiff: o.materialDiff, threatBefore,
+        ply: o.history ? o.history.length : null,
+      })
+    : null;
 
-  // Opening repertoire: humans play known opening moves from memory, including
-  // named gambits the engine may not even show in its MultiPV window (2.f4
-  // King's Gambit, 6.Nxf7 Alien Gambit, …). This is the only path that may
-  // deliberately pick a legal book move outside the engine candidates. The
-  // chance scales with Elo (humanBookTrust) and is higher when the repertoire
-  // line is one of the signature openings above; otherwise it falls through to
-  // the normal human candidate sampler.
+  // Opening repertoire: humans play known opening moves from memory, weighted
+  // by what players of this Elo actually choose (first moves/replies match
+  // the Lichess 174M-game frequencies; named gambits are rare and
+  // personality-dependent). This is the only path that may deliberately pick
+  // a legal book move outside the engine candidates. It is still allowed
+  // when the history leaves the engine's MultiPV window, and it uses the
+  // Elo-dependent book depth: beginners leave theory after a few plies,
+  // stronger players follow it much longer.
   if (o.bookWeights && boardBefore && side && !o.noBook) {
     const legal = legalMoves(boardBefore, side, { castleLost: o.castleLost });
     if (legal.length) {
@@ -1059,15 +1591,13 @@ function humanPickMove(opts) {
         .filter(u => o.bookWeights[u] > 0 && legalSet.has(u));
       if (bookChoices.length) {
         const trust = humanBookTrust(params.elo);
-        const signature = humanRepertoireMoves(o.history);
-        const hasSignature = bookChoices.some(u => signature.has(u));
-        const bookProb = clamp(trust * (hasSignature ? 0.78 : 0.46), 0, 0.85);
+        const histLen = (o.history || []).length;
+        const inDepth = histLen < humanBookDepthPlies(params.elo);
+        const bookProb = clamp((0.56 + 0.40 * trust) * (inDepth ? 1 : 0.55), 0, 0.94);
         if (rng() < bookProb) {
           let sum = 0;
           const ws = bookChoices.map(u => {
-            // A signature/gambit line gets extra pull when several book
-            // continuations exist (a King's Gambit player plays f4).
-            const w = o.bookWeights[u] * (signature.has(u) ? 1.35 : 1);
+            const w = Math.max(0.0001, o.bookWeights[u]);
             sum += w; return w;
           });
           let roll = rng() * sum, chosenBook = bookChoices[bookChoices.length - 1];
@@ -1075,26 +1605,36 @@ function humanPickMove(opts) {
             roll -= ws[i];
             if (roll <= 0) { chosenBook = bookChoices[i]; break; }
           }
-          return { uci: chosenBook, collapsed: false, kind: 'book', lossCp: null, book: true };
+          return { uci: chosenBook, collapsed: false, kind: 'book', lossCp: null, book: true, plan };
         }
       }
     }
   }
+
+  // Phase / time-pressure / fatigue error multipliers. `neutral` (unknown
+  // phase, e.g. the fixed-position acceptance harness) leaves the calibrated
+  // baseline untouched.
+  const phaseErr = phase === 'opening' ? params.openingErrMul
+    : phase === 'endgame' ? params.endgameErrMul : 1;
+  const fatigue = moveNumber != null ? clamp((moveNumber - 30) / 50, 0, 1) : 0;
+  const compScale = 0.85 + 0.30 * complexity;
 
   // Plausible off-candidate "slips" (see humanSlipMoves) are more likely in
   // messy positions, in time trouble, and while tilted — but they are ALWAYS
   // natural human moves, never a random legal move or king/rook shuffle.
   let slipP = o.collapseProb != null ? o.collapseProb
     : params.collapseProb * (0.5 + complexity) * (1 + 2 * pressure) *
-      style.errorBias * (1 + 0.9 * tilt);
+      style.errorBias * (1 + 0.9 * tilt) * phaseErr * (1 + 0.25 * fatigue);
   slipP = clamp(slipP, 0, 0.3);
 
-  // Natural-move prior for every engine candidate.
+  // Natural-move prior for every engine candidate (includes plan/flow and fear).
   const priorOf = (uci) => humanMovePrior({
-    boardBefore, uci, side, elo: params.elo, style,
+    boardBefore, uci, side, elo: params.elo, style, plan,
     bookMoves: o.bookMoves, bookWeights: o.bookWeights, moveNumber: o.moveNumber,
+    phase: phase === 'neutral' ? undefined : phase,
     materialDiff: o.materialDiff, lastOppTo: o.lastOppTo,
     lastOwnFrom: o.lastOwnFrom, lastOwnTo: o.lastOwnTo,
+    threatBefore,
   });
 
   // Engine candidates are classified into severity pools. Error candidates
@@ -1102,9 +1642,9 @@ function humanPickMove(opts) {
   // shuffles) are kept out of the error pools entirely: humans do not make
   // those "mistakes", they make smaller understandable ones.
   const inCheckNow = boardBefore && side ? isInCheck(boardBefore, side) : false;
-  const endgamePhase = o.moveNumber != null ? o.moveNumber > 30
+  const endgamePhase = moveNumber != null ? (moveNumber > 30 || (boardBefore && boardNonPawnMaterial(boardBefore) <= 20))
     : (boardBefore ? boardNonPawnMaterial(boardBefore) <= 20 : false);
-  const openingPhase = o.moveNumber != null ? o.moveNumber <= 16
+  const openingPhase = moveNumber != null ? moveNumber <= 16
     : (boardBefore ? boardNonPawnMaterial(boardBefore) >= 34 : false);
   const implausibleError = (uci) => {
     if (!boardBefore || !side) return false;
@@ -1138,7 +1678,7 @@ function humanPickMove(opts) {
     let sum = 0;
     const ws = arr.map(it => {
       // Within a band, prefer the smaller loss (above the band floor) but let
-      // the human move prior speak — captures/checks/book get their due.
+      // the human move prior speak — captures/checks/book/plan get their due.
       const w = it.prior * Math.exp(-Math.max(0, it.loss - base) / Math.max(1, temp));
       sum += w;
       return w;
@@ -1154,11 +1694,15 @@ function humanPickMove(opts) {
 
   // Tilt shifts mass from the top pool into the error pools; a confident run
   // does the opposite. Error bands are separate so catastrophes stay rare at
-  // every Elo even when the engine's list of alternatives is sharp.
-  let topProb = clamp(params.topProb * (1 - 0.35 * tilt), 0.08, 0.92);
-  const errScale = style.errorBias * (1 + 0.8 * tilt);
+  // every Elo even when the engine's list of alternatives is sharp. Time
+  // pressure and fatigue add errors (especially blunders) the way they do for
+  // humans; a quiet book opening damps them.
+  let topProb = clamp(params.topProb * (1 - 0.35 * tilt) *
+    (1 - 0.10 * pressure) * (1 - 0.05 * fatigue), 0.08, 0.92);
+  const errScale = style.errorBias * (1 + 0.8 * tilt) * phaseErr *
+    compScale * (1 + 1.25 * pressure) * (1 + 0.25 * fatigue);
   let mistakeProb = params.mistakeProb * errScale;
-  let blunderProb = params.blunderProb * errScale;
+  let blunderProb = params.blunderProb * errScale * (1 + 0.35 * pressure);
   let slipProb = clamp(slipP, 0, 0.25);
   const errBudget = Math.max(0, 0.94 - topProb);
   const errTot = mistakeProb + blunderProb + slipProb;
@@ -1169,7 +1713,7 @@ function humanPickMove(opts) {
   // In the opening, humans follow a repertoire: more top-line picks, far fewer
   // outright errors, and book moves (already boosted by humanMovePrior) decide
   // which first move they play. Off-book "plausible" moves get almost no room.
-  const openingBook = !!(o.bookWeights && o.moveNumber != null && o.moveNumber <= 8);
+  const openingBook = !!(o.bookWeights && moveNumber != null && moveNumber <= 8);
   const hasBookCand = !!(o.bookWeights && scored.some(s => o.bookWeights[s.uci] != null));
   if (openingBook && hasBookCand) {
     const trust = humanBookTrust(params.elo);
@@ -1214,24 +1758,34 @@ function humanPickMove(opts) {
         roll -= ws[i];
         if (roll <= 0) { pickU = slips[i].uci; break; }
       }
-      return { uci: pickU, collapsed: true, kind: 'slip', lossCp: null };
+      return { uci: pickU, collapsed: true, kind: 'slip', lossCp: null, plan };
     }
     chosen = pickWeighted(topPool, 10); chosenKind = 'top';
   }
-  return { uci: chosen.uci, collapsed: false, kind: chosenKind, lossCp: chosen.loss };
+  return { uci: chosen.uci, collapsed: false, kind: chosenKind, lossCp: chosen.loss, plan };
 }
 
-// How long a human of this Elo "thinks" before playing a move. Humans never
-// move instantly (except premoves, which we don't simulate): recaptures and
-// forced captures are quick, quiet/critical positions take longer, stronger
-// players think longer on average, and there is always jitter plus an
-// occasional long think. Puzzle Rush scales everything down. Clock-aware:
-// running low on time (absolutely, or relative to the opponent) speeds a
-// human up sharply and suppresses long thinks; being ahead on the clock
-// buys longer thinks. opts {elo, mode, complexity (0..1), isCapture,
-// isCheck, isRecapture, myTimeMs, oppTimeMs, rng}. Returns milliseconds;
-// the floor is 160ms (80ms only in a genuine scramble, <15s left) — slower
-// than that still isn't instant, and faster reads as a bot.
+// How long a human of this Elo "thinks" before playing a move. Research
+// (Chess.com 3+0 study, Oxi 30k-position study, 12M-game clock analysis):
+//  - humans are heavily right-skewed (log-normal): mostly quick, occasional
+//    genuine tanks
+//  - inverted-U by phase: opening fast (and faster still at high Elo),
+//    middlegame slowest, endgame quicker
+//  - stronger players have MORE timing variability (higher sigma, more
+//    reflex/instant moves) and a longer critical-think tail
+//  - think times are autocorrelated (AR(1), rho ~0.35-0.42): quick streaks
+//    and slow streaks happen
+//  - easy recaptures/book moves are near-instant; blunders are banged out;
+//    critical positions get a real think
+//  - time trouble (<20-30s) speeds up and suppresses long thinks; being
+//    ahead on the clock buys longer thinks
+//  - longer time controls use more real clock per move (time-management is
+//    the strongest rating signal in the 1M-game Lichess study)
+// opts: {elo, mode, complexity, isCapture, isCheck, isRecapture, isBook,
+// isFirstMove, isCritical, moveNumber, phase, materialDiff, isBlunder, tilt,
+// style, myTimeMs, oppTimeMs, oppPaceMs, prevThinkMs, rng}. Returns ms.
+// The floor is 160ms (80ms only in a genuine scramble, <15s left), so moves
+// are never truly instant, while a reflex mixture makes many moves 160-420ms.
 function humanThinkDelayMs(opts) {
   const o = opts || {};
   const params = humanBandParams(o.elo);
@@ -1240,31 +1794,54 @@ function humanThinkDelayMs(opts) {
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const complexity = clamp(o.complexity != null ? o.complexity : 0.5, 0, 1);
   const modeScale = o.mode === 'puzzle-rush' ? 0.45 : o.mode === 'puzzle' ? 0.8 : 1;
-  const base = 430 + (params.elo - 300) / 2300 * 950; // ~0.43s @300 … ~1.38s @2600
+  const myMs = o.myTimeMs != null ? o.myTimeMs : null;
+  const oppMs = o.oppTimeMs != null ? o.oppTimeMs : null;
+  const fastClock = myMs != null && myMs <= 75000;
+  const timeShort = myMs != null && myMs < 15000;
+  const floorMs = timeShort ? 80 : 160;
+  const eNorm = clamp((params.elo - 400) / 2000, 0, 1);
+  const base = params.thinkBaseMs; // ~430ms @600 .. ~1160ms @2200 .. 1380 @2600
   let median = base * (0.6 + complexity * 1.35) * modeScale;
+
+  // Inverted-U phase timing: opening fast (more so at high Elo — pattern
+  // recognition), middlegame slowest, endgame faster again. When no phase is
+  // supplied (fixed-position tests/harness) this stays 1.0.
+  if (o.phase === 'opening') median *= 0.86 - 0.28 * eNorm;
+  else if (o.phase === 'middlegame') median *= 1.04;
+  else if (o.phase === 'endgame') median *= 0.64 - 0.04 * eNorm;
+
   // Book/opening moves are fast — humans know them; recaptures are reflexes.
-  if (o.isBook || (o.moveNumber != null && o.moveNumber <= 2)) median *= 0.55;
+  const earlyMove = o.moveNumber != null && o.moveNumber <= 2;
+  if (o.isBook || earlyMove) median *= 0.55;
   if (o.isFirstMove) median *= 1.15; // settling into the game
   if (o.isRecapture) median *= 0.30;
   else if (o.isCapture || o.isCheck) median *= 0.68;
   // Critical positions get a real think; dead-won/dead-lost ones get rushed.
   if (o.isCritical) median *= 1.55;
   if (o.materialDiff != null && Math.abs(o.materialDiff) >= 3) median *= 0.82;
-  if (o.isBlunder) median *= 0.7; // humans bang out their blunders
+  if (o.isBlunder) median *= 0.72; // humans bang out their blunders
   if (o.tilt) median *= (1 - 0.18 * clamp(o.tilt, 0, 1)); // frustrated = quicker
   median *= style.speed;
 
+  // Time-control scale: with 5/10-minute clocks humans think noticeably longer
+  // per move than in 3+0, without touching the 1-minute bullet scaling below.
+  let tcFactor = 1;
+  if (myMs != null && !fastClock) {
+    tcFactor = clamp(1 + (myMs - 75000) / 300000 * 0.85, 1, 2.7);
+  } else if (myMs == null) {
+    tcFactor = o.mode === 'game' ? 1.15 : 1;
+  }
+  median *= tcFactor;
+
   // Clock pressure: absolute remaining time first, then relative to opponent.
-  // A clock at or under 75s means a 1-minute (bullet) game or a fast scramble,
-  // so scale think time down further and keep it quick for the whole game.
+  // <30s is the documented panic zone (Oxi: humans play faster and worse
+  // under 20s); <=75s is the 1-minute bullet range.
   let clockFactor = 1;
-  const myMs = o.myTimeMs != null ? o.myTimeMs : null;
-  const oppMs = o.oppTimeMs != null ? o.oppTimeMs : null;
-  const fastClock = myMs != null && myMs <= 75000;
   if (myMs != null) {
     if (myMs < 15000) clockFactor = 0.30;
+    else if (myMs < 30000) clockFactor = 0.45;
     else if (fastClock) clockFactor = 0.45;
-    else if (myMs < 180000) clockFactor = 0.8;
+    else if (myMs < 180000) clockFactor = 0.85;
     if (oppMs != null && oppMs > 0) {
       const ratio = myMs / oppMs;
       if (ratio < 0.5) clockFactor *= 0.55;
@@ -1275,27 +1852,62 @@ function humanThinkDelayMs(opts) {
   }
   median *= clockFactor;
 
+  // Reflex / near-instant mixture: humans "just play" obvious moves, book
+  // moves, recaptures and forced replies. The rate rises with Elo (instant
+  // moves 32% @1200 -> 53% @2800 in 3+0) and in fast clocks / simple endgames.
+  let quickChance = params.quickRate;
+  if (o.isBook || earlyMove) quickChance += 0.20;
+  if (o.isRecapture) quickChance += 0.34;
+  else if (o.isCapture || o.isCheck) quickChance += 0.14;
+  if (o.isFirstMove) quickChance *= 0.45;
+  if (o.isCritical) quickChance *= 0.30;
+  if (o.isBlunder) quickChance += 0.10;
+  if (timeShort || fastClock) quickChance += 0.14;
+  if (o.phase === 'opening') quickChance += 0.04;
+  if (o.phase === 'endgame') quickChance += 0.05;
+  quickChance = clamp(quickChance, 0.02, 0.62);
+  const quick = rng() < quickChance;
+  let delay;
+  if (quick) {
+    // Snap/reflex move: very short but still above the human floor.
+    delay = floorMs + rng() * (timeShort ? 140 : 260);
+    if (fastClock) delay = Math.min(delay, Math.max(400, myMs * 0.08));
+    return Math.round(Math.max(floorMs, Math.min(900, delay)));
+  }
+
   // Log-normal think time: real human clocks are right-skewed with a heavy
   // tail — mostly quick, sometimes a genuine tank — not a symmetric bell.
+  // Sigma rises with Elo (time-management variability +53% across the ladder).
   const u1 = Math.max(1e-6, rng()), u2 = rng();
   const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-  const sigma = 0.45;
-  let delay = median * Math.exp(sigma * z - 0.5 * sigma * sigma);
+  const sigma = params.thinkSigma;
+  delay = median * Math.exp(sigma * z - 0.5 * sigma * sigma);
+
   // An occasional deliberate tank, suppressed when short of time or when the
-  // move is a reflex (recapture/book). Personality scales how often. In a
-  // fast clock (bullet) tanks stay short — long thinks there lose on time.
-  const tankChance = (0.035 + complexity * 0.06) * style.patience;
-  const timeShort = myMs != null && myMs < 15000;
+  // move is a reflex (recapture/book). Stronger players tank a little more
+  // selectively; personality scales how often. In a fast clock (bullet)
+  // tanks stay short — long thinks there lose on time.
+  const tankChance = (0.025 + complexity * 0.05) * style.patience * (0.8 + 0.4 * eNorm);
   if ((fastClock || clockFactor >= 0.55) && !timeShort && !o.isRecapture && !o.isBook && rng() < tankChance)
     delay *= fastClock ? 1.35 + rng() * 1.25 : 1.9 + rng() * 2.3;
 
+  // AR(1) autocorrelation: people have quick streaks and slow streaks. Each
+  // move's log-time is pulled toward the previous own think time
+  // (rho ~0.34 @600 -> ~0.42 @2200), without flattening the move-level noise.
+  if (o.prevThinkMs != null && o.prevThinkMs > 0) {
+    const rho = 0.32 + 0.10 * eNorm;
+    const prev = clamp(o.prevThinkMs, 100, 30000);
+    delay = Math.exp((1 - rho) * Math.log(Math.max(40, delay)) + rho * Math.log(prev));
+  }
+
   // Pace matching: keep the opponent's tempo without flattening our own
-  // variation — if they average 800ms/move we don't spend 3s, and if they
-  // think for 4s we don't blitz every move. Clock drift correction: a big
-  // time surplus gets spent a little each move so the clocks stay close.
-  // With a fast clock, a slow opponent must not drag our own clock down.
+  // variation — if they average 800ms/move we don't spend 5s, and if they
+  // think for 4s we don't blitz every move. Blend is deliberately under half
+  // so the two players' timing patterns never synchronise. Clock drift
+  // correction: a big time surplus gets spent a little each move. With a
+  // fast clock, a slow opponent must not drag our own clock down.
   if (o.oppPaceMs != null && o.oppPaceMs > 0) {
-    let paceDelay = delay * 0.45 + o.oppPaceMs * 0.55;
+    let paceDelay = delay * 0.62 + o.oppPaceMs * 0.38;
     if (fastClock) paceDelay = Math.min(paceDelay, delay * 1.25 + 100);
     if (myMs != null && oppMs != null) {
       const gap = myMs - oppMs;
@@ -1306,11 +1918,11 @@ function humanThinkDelayMs(opts) {
   }
   // Final human jitter (after pace blending, so times never march in lockstep).
   delay *= 0.85 + rng() * 0.32;
-  const cap = o.mode === 'puzzle-rush' ? 2600 : o.mode === 'puzzle' ? 6000 : 9000;
+  const cap = o.mode === 'puzzle-rush' ? 2600 : o.mode === 'puzzle' ? 6000
+    : (myMs != null && myMs > 180000 ? 12000 : 9000);
   // A single bullet move should never eat a large slice of the remaining
   // clock (at most ~8% when under 75s, with a 400ms floor for quick turns).
   if (fastClock) delay = Math.min(delay, Math.max(400, myMs * 0.08));
-  const floorMs = (myMs != null && myMs < 15000) ? 80 : 160;
   return Math.round(Math.max(floorMs, Math.min(cap, delay)));
 }
 
@@ -1738,6 +2350,45 @@ const OPENING_BOOK_LINES = [
   'g1f3 d7d5 c2c4 e7e6 b2b3 g8f6',              // Réti
   'g1f3 g8f6 c2c4 g7g6 b1c3 f8g7',
   'e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5c6 d7c6',    // Ruy exchange
+  // Popular replies / early systems (empirical opening weights cover these)
+  'e2e4 e7e5 f1c4 g8f6 d2d3 c7c6',              // Bishop's Opening
+  'e2e4 e7e5 d1h5 b8c6 f1c4 g7g6 g1f3 f8g7',    // Wayward Queen Attack (sound ...g6)
+  'e2e4 e7e5 g1f3 f7f6 d2d4 d7d6',              // Damiano Defense
+  'e2e4 e7e5 g1f3 d7d5 e4d5 d8d5',              // Elephant (queen recapture)
+  'e2e4 c7c5 d2d3 g8f6 g1f3 d7d6',              // Sicilian 2.d3
+  'e2e4 e7e6 d2d3 d7d5 b1d2 g8f6',              // French 2.d3
+  'e2e4 e7e6 b1c3 d7d5 d2d4 g8f6',              // French 2.Nc3
+  'e2e4 e7e6 f1e2 d7d5 e4e5 c7c5',              // French 2.Be2
+  'e2e4 c7c6 b1c3 d7d5 g1f3 c8g4',              // Caro-Kann 2.Nc3
+  'e2e4 b8c6 d2d4 d7d5',                        // Nimzowitsch Defense
+  'e2e4 b7b6 d2d4 c8b7 b1c3 e7e6',              // Owen Defense
+  'd2d4 e7e6 c2c4 d7d5 b1c3 g8f6',              // Queen's Pawn 1...e6
+  'd2d4 d7d6 c2c4 g8f6 b1c3 e7e5',              // Old Indian
+  'd2d4 g7g6 c2c4 f8g7 b1c3 d7d6',              // Modern Defense / Indian setup
+  'd2d4 c7c5 d4d5 e7e6 c2c4 g8f6',              // Benoni / Czech setup
+  'd2d4 c7c6 c2c4 d7d5 g1f3 g8f6',              // Slav via 1...c6
+  'd2d4 b7b6 c2c4 c8b7 b1c3 e7e6',              // Queen's Indian setup
+  'd2d4 d7d5 b1c3 g8f6 c1f4',                   // Chigorin/London hybrid
+  'd2d4 g8f6 g1f3 e7e6 c2c4 d7d5',              // Indian move order
+  'd2d4 g8f6 c1g5 e7e6 e2e3 c7c5',              // Trompowsky Attack
+  'd2d4 g8f6 c1f4 e7e6 e2e3 c7c5',              // London vs Indian
+  'd2d4 g8f6 e2e3 e7e6 f1d3 c7c5',              // Colle System
+  'c2c4 e7e6 g1f3 d7d5 b1c3 g8f6',              // English 1...e6
+  'c2c4 c7c6 g1f3 d7d5 b1c3 g8f6',              // English 1...c6
+  'c2c4 b7b6 b1c3 c8b7 g1f3 g8f6',              // English 1...b6
+  'g1f3 c7c5 c2c4 g8f6 b1c3 e7e6',              // Réti vs Sicilian
+  // Low-rated first-move tail (small but real shares in the Lichess data)
+  'e2e3 d7d5 d2d4 g8f6 b1d2 e7e6',              // Van't Kruijs / Colle
+  'g2g3 d7d5 f1g2 g8f6 g1f3 e7e6',              // Hungarian / King's Fianchetto
+  'b2b3 d7d5 c1b2 g8f6 g1f3 e7e6',              // Nimzo-Larsen Attack
+  'd2d3 d7d5 g1f3 g8f6 b1d2 e7e6',              // Mieses Opening
+  'f2f4 d7d5 g1f3 g8f6 e2e3 c7c5',              // Bird Opening
+  'b2b4 d7d5 c1b2 g8f6 e2e3 e7e6',              // Polish Opening
+  'g2g4 d7d5 f1g2 c8g4 c2c4',                   // Grob Opening
+  'c2c3 d7d5 d2d4 g8f6 g1f3 e7e6',              // Saragossa-ish 1.c3
+  'b1a3 d7d5 d2d4 g8f6 g1f3 e7e6',              // Durkin-ish 1.Na3
+  'a2a3 d7d5 d2d4 g8f6 g1f3 e7e6',              // Anderssen's Opening
+  'h2h3 d7d5 d2d4 g8f6 g1f3 e7e6',              // Clemenz Opening
   ...HUMAN_REPERTOIRE_LINES,
 ];
 const OPENING_BOOK = (() => {
@@ -3014,19 +3665,57 @@ async function dragMove(uci, kind) {
 
   const src = targetAt(from);
   if (!src) return false;
-  fireTypes(src, ['pointerover', 'mouseover'], a.x, a.y, 0);
-  fireTypes(src, k.down, a.x, a.y, 1);
-  await sleep(60); // let the drag "grab" register before moving
-  // A tiny move inside the source square crosses Chess.com's drag threshold.
-  fireTypes(boardEl, k.move, a.x + 3, a.y, 1);
-  await sleep(25);
-  for (const t of [0.3, 0.55, 0.8, 1]) {
-    const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
-    fireTypes(boardEl, k.move, x, y, 1);
-    await sleep(35);
+  const humanLike = humanModeEnabled && S.mode === 'game';
+  if (humanLike) {
+    // Human Mode: curved, jittered drag with variable micro-pauses. Platform
+    // behavioural analysis flags perfectly straight, constant-speed synthetic
+    // pointers; a little arc/overshoot + hand tremor looks like a person.
+    const jx = (Math.random() - 0.5) * 4, jy = (Math.random() - 0.5) * 4;
+    fireTypes(src, ['pointerover', 'mouseover'], a.x + jx, a.y + jy, 0);
+    await sleep(35 + Math.random() * 90);
+    fireTypes(src, k.down, a.x + jx, a.y + jy, 1);
+    await sleep(45 + Math.random() * 80);
+    fireTypes(boardEl, k.move, a.x + 3 + Math.random() * 3, a.y + (Math.random() - 0.5) * 3, 1);
+    await sleep(18 + Math.random() * 30);
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len, ny = dx / len;
+    const arc = (Math.random() < 0.5 ? -1 : 1) * (0.05 + Math.random() * 0.11) * Math.min(len, 260);
+    const steps = 9 + Math.floor(Math.random() * 6);
+    let px = a.x, py = a.y;
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const e = t * t * (3 - 2 * t); // ease-in-out
+      const belly = Math.sin(Math.PI * e);
+      const decay = i === steps ? 0 : (1 - e) * 2.2;
+      px = a.x + dx * e + nx * arc * belly + (Math.random() - 0.5) * decay;
+      py = a.y + dy * e + ny * arc * belly + (Math.random() - 0.5) * decay;
+      fireTypes(boardEl, k.move, px, py, 1);
+      await sleep(7 + Math.random() * 20);
+    }
+    await sleep(20 + Math.random() * 55); // brief hover before release
+  } else {
+    fireTypes(src, ['pointerover', 'mouseover'], a.x, a.y, 0);
+    fireTypes(src, k.down, a.x, a.y, 1);
+    await sleep(60); // let the drag "grab" register before moving
+    // A tiny move inside the source square crosses Chess.com's drag threshold.
+    fireTypes(boardEl, k.move, a.x + 3, a.y, 1);
+    await sleep(25);
+    for (const t of [0.3, 0.55, 0.8, 1]) {
+      const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
+      fireTypes(boardEl, k.move, x, y, 1);
+      await sleep(35);
+    }
   }
   const drop = targetAt(dropSq); // re-resolve: the source press re-rendered pieces
-  fireTypes(drop, k.up, b.x, b.y, 0);
+  if (humanLike) {
+    const rx = b.x + (Math.random() - 0.5) * 3, ry = b.y + (Math.random() - 0.5) * 3;
+    fireTypes(drop, k.move, rx, ry, 1);
+    await sleep(8 + Math.random() * 18);
+    fireTypes(drop, k.up, rx, ry, 0);
+  } else {
+    fireTypes(drop, k.up, b.x, b.y, 0);
+  }
   // Promotion? Chess.com opens a picker; click the requested piece.
   if (uci[4]) await tryPromotionPicker(uci, prePieces, expectedFenAfter(S.board, uci));
   return true;
@@ -3044,22 +3733,26 @@ async function clickMove(uci, kind) {
   if (!a || !b) return false;
   const prePieces = uci[4] ? existingBoardPieces() : null;
   const k = INPUT_KINDS[kind] || INPUT_KINDS.both;
+  const humanLike = humanModeEnabled && S.mode === 'game';
   // Resolve (and dispatch to) each target immediately before using it — the
   // first click makes Chess.com re-render, which detaches the old nodes.
   for (const [sq, p] of [[from, a], [secondSq, b]]) {
     const el = targetAt(sq);
     if (!el) continue;
-    fireTypes(el, ['pointerover', 'mouseover'], p.x, p.y, 0);
-    fireTypes(el, k.down, p.x, p.y, 1);
-    await sleep(70);
-    fireTypes(el, k.up, p.x, p.y, 0);
+    const jx = humanLike ? (Math.random() - 0.5) * 4 : 0;
+    const jy = humanLike ? (Math.random() - 0.5) * 4 : 0;
+    fireTypes(el, ['pointerover', 'mouseover'], p.x + jx, p.y + jy, 0);
+    if (humanLike) await sleep(12 + Math.random() * 28);
+    fireTypes(el, k.down, p.x + jx, p.y + jy, 1);
+    await sleep(humanLike ? (55 + Math.random() * 70) : 70);
+    fireTypes(el, k.up, p.x + jx, p.y + jy, 0);
     try {
       el.dispatchEvent(new MouseEvent('click', {
         bubbles: true, composed: true, cancelable: true, view: window,
-        clientX: p.x, clientY: p.y, button: 0,
+        clientX: p.x + jx, clientY: p.y + jy, button: 0,
       }));
     } catch (e) {}
-    await sleep(140); // selection/picker needs a beat to register
+    await sleep(humanLike ? (110 + Math.random() * 80) : 140); // selection/picker needs a beat to register
   }
   if (uci[4]) await tryPromotionPicker(uci, prePieces, expectedFenAfter(S.board, uci));
   return true;
@@ -3362,8 +4055,19 @@ function maybeAutoplay() {
     const isRecapture = isCapture && !!(S.oppLast && S.oppLast.uci && S.oppLast.uci.slice(2, 4) === uci.slice(2, 4));
     const materialDiff = S.board
       ? materialFor(S.board, S.sideToMove) - materialFor(S.board, oppColor(S.sideToMove)) : null;
-    const bookW = (S.historyFromStart && S.uciHistory) ? humanBookWeights(S.uciHistory) : null;
+    const bookW = (S.historyFromStart && S.uciHistory)
+      ? humanBookWeights(S.uciHistory, humanElo, S.humanStyle) : null;
     const moveNumber = S.historyFromStart ? Math.floor((S.uciHistory || []).length / 2) + 1 : null;
+    const nonPawnNow = S.board ? boardNonPawnMaterial(S.board) : null;
+    // Phase for timing: opening fast, middlegame slowest, endgame quick.
+    // When attached mid-game, infer from material rather than guessing.
+    let thinkPhase;
+    if (moveNumber != null) {
+      thinkPhase = moveNumber <= 10 ? 'opening'
+        : (moveNumber > 30 || (nonPawnNow != null && nonPawnNow <= 20)) ? 'endgame' : 'middlegame';
+    } else if (nonPawnNow != null) {
+      thinkPhase = nonPawnNow <= 20 ? 'endgame' : (nonPawnNow >= 34 ? 'opening' : 'middlegame');
+    }
     const isCritical = complexity > 0.55 && (materialDiff == null || Math.abs(materialDiff) < 2.5);
     const isFirstMove = !!(S.historyFromStart && S.uciHistory && !S.uciHistory.length);
     const hp = S.analysis && S.analysis.humanPick;
@@ -3373,11 +4077,15 @@ function maybeAutoplay() {
     delay = humanThinkDelayMs({
       elo: humanElo, mode: S.mode, complexity, isCapture, isCheck, isRecapture,
       isBook: !!(bookW && bookW[uci]), isFirstMove, moveNumber, isCritical,
+      phase: thinkPhase, prevThinkMs: S.humanPrevThinkMs || 0,
       materialDiff, isBlunder, tilt: S.humanTilt || 0, style: S.humanStyle,
       myTimeMs: clocksNow.mineMs, oppTimeMs: clocksNow.oppMs,
       oppPaceMs: S.mode === 'game' ? S.oppPaceMs : null,
     });
-    console.log('[ChessCheat] Human mode: thinking ' + delay + 'ms before ' + uci + ' (complexity ' + complexity.toFixed(2) + ')' +
+    S.humanPrevThinkMs = delay;
+    console.log('[ChessCheat] Human mode: thinking ' + delay + 'ms before ' + uci + ' (complexity ' + complexity.toFixed(2) +
+      (thinkPhase ? ', ' + thinkPhase : '') +
+      (S.humanPlan && S.humanPlan.kind ? ', plan ' + S.humanPlan.kind : '') + ')' +
       (clocksNow.mineMs != null ? ' | clock mine ' + Math.round(clocksNow.mineMs / 1000) + 's opp ' +
         (clocksNow.oppMs != null ? Math.round(clocksNow.oppMs / 1000) + 's' : '?') : '') +
       (S.mode === 'game' && S.oppPaceMs != null ? ' | opp pace ~' + Math.round(S.oppPaceMs / 100) / 10 + 's/move' : ''));
@@ -4198,9 +4906,21 @@ function finishAnalysis(bestMove) {
       // observed move history and material balance (only trusted from move 1).
       const previousOwn = (S.historyFromStart && S.uciHistory && S.uciHistory.length >= 2)
         ? S.uciHistory[S.uciHistory.length - 2] : null;
-      const bookW = (S.historyFromStart && S.uciHistory) ? humanBookWeights(S.uciHistory) : null;
+      const bookW = (S.historyFromStart && S.uciHistory)
+        ? humanBookWeights(S.uciHistory, humanElo, S.humanStyle) : null;
       const materialDiff = S.board
         ? materialFor(S.board, S.sideToMove) - materialFor(S.board, oppColor(S.sideToMove)) : null;
+      const moveNumber = S.historyFromStart ? Math.floor((S.uciHistory || []).length / 2) + 1 : null;
+      const nonPawnPick = S.board ? boardNonPawnMaterial(S.board) : null;
+      // Phase error multipliers only when the phase is known: from the move
+      // counter, or endgame from material. Mid-game attach stays neutral.
+      let pickPhase;
+      if (moveNumber != null) {
+        pickPhase = moveNumber <= 10 ? 'opening'
+          : (moveNumber > 30 || (nonPawnPick != null && nonPawnPick <= 20)) ? 'endgame' : 'middlegame';
+      } else if (nonPawnPick != null && nonPawnPick <= 20) {
+        pickPhase = 'endgame';
+      }
       humanPick = humanPickMove({
         boardBefore: S.board, side: S.sideToMove, candidates: candLines,
         elo: humanElo, complexity, timePressure, tilt: S.humanTilt || 0,
@@ -4208,7 +4928,9 @@ function finishAnalysis(bestMove) {
         bookMoves: bookW ? Object.keys(bookW) : null,
         bookWeights: bookW,
         history: (S.historyFromStart && S.uciHistory) ? S.uciHistory : null,
-        moveNumber: S.historyFromStart ? Math.floor((S.uciHistory || []).length / 2) + 1 : null,
+        moveNumber,
+        phase: pickPhase,
+        plan: S.humanPlan || null,
         materialDiff,
         lastOppTo: S.oppLast && S.oppLast.uci ? S.oppLast.uci.slice(2, 4) : null,
         lastOwnFrom: previousOwn ? previousOwn.slice(0, 2) : null,
@@ -4217,6 +4939,7 @@ function finishAnalysis(bestMove) {
       });
       if (humanPick && humanPick.uci) {
         bestMove = humanPick.uci;
+        if (humanPick.plan) S.humanPlan = humanPick.plan;
         const line = candLines.find(c => c.uci === bestMove);
         if (line) { pickedScoreWhite = line.scoreWhite || scoreWhite; S.livePv = line.pv; }
         // Off-candidate slip or repertoire move: the engine's PV belongs to a
@@ -4228,7 +4951,7 @@ function finishAnalysis(bestMove) {
   }
   S.analysis = {
     fenPart: S.fenPart, sideToMove: S.sideToMove, bestMove,
-    engineBestMove, humanPick: humanPick ? { collapsed: !!humanPick.collapsed, kind: humanPick.kind, lossCp: humanPick.lossCp } : null,
+    engineBestMove, humanPick: humanPick ? { collapsed: !!humanPick.collapsed, kind: humanPick.kind, lossCp: humanPick.lossCp, plan: humanPick.plan ? humanPick.plan.kind : null } : null,
     pv: (S.livePv && S.livePv.length ? S.livePv : [bestMove]),
     scoreWhite, depth: S.liveDepth || effectiveDepth(),
     candidates: candLinesAll.map(c => ({ uci: c.uci, scoreWhite: c.scoreWhite, pv: c.pv })),
@@ -4413,12 +5136,13 @@ function tick() {
       // re-analysis of the same position, which would inflate tilt).
       if (humanModeEnabled) {
         const humanPickPrev = prevAnalysis && prevAnalysis.humanPick ? prevAnalysis.humanPick : null;
-        const form = humanFormUpdate({ tilt: S.humanTilt || 0 },
+        const form = humanFormUpdate({ tilt: S.humanTilt || 0, streak: S.humanStreak || 0 },
           diff.mover === S.yourColor
             ? { played: true, collapsed: !!(humanPickPrev && (humanPickPrev.collapsed || humanPickPrev.kind === 'blunder')),
-                lossCp: humanPickPrev && humanPickPrev.lossCp != null ? humanPickPrev.lossCp : 0 }
+                lossCp: humanPickPrev && humanPickPrev.lossCp != null ? humanPickPrev.lossCp
+                  : (humanPickPrev && (humanPickPrev.collapsed || humanPickPrev.kind === 'blunder') ? 250 : 0) }
             : { played: false });
-        S.humanTilt = form.tilt;
+        S.humanTilt = form.tilt; S.humanStreak = form.streak;
       }
       // The old badge described the position before this move — hide it while
       // the new position is analysed; the fresh badge replaces it once graded.
@@ -4456,7 +5180,7 @@ function tick() {
       S.yourColor = S.bottomColor; // solver/player colour for THIS puzzle
       S.preAmbiguousBoard = null;
       S.oppPaceMs = null; S.oppTurnStartedAt = 0; // new game/puzzle: pace re-learns
-      S.humanTilt = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
+      S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
       S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
       S.castleLost = ''; S.epSquare = '-'; // brand-new position: fresh rights
       S.oppLast = null;
@@ -4671,7 +5395,7 @@ async function startAnalysis() {
   S.lastAutoplayedKey = null; S.playScheduledFor = null; S.playing = false; S.playingSince = 0; S.lastAutoplayFailAt = 0;
   S.preAmbiguousBoard = null;
   S.oppPaceMs = null;
-  S.humanTilt = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
+  S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
   S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
   S.castleLost = ''; S.epSquare = '-';
   S.oppTurnStartedAt = isYourTurn() ? 0 : Date.now(); // opponent moves first: start timing them now
@@ -4679,6 +5403,12 @@ async function startAnalysis() {
   S.lastChangeAt = Date.now(); S.clockCheckAt = 0;
   console.log('[ChessCheat] Start — mode:', S.mode, '| bottom:', S.bottomColor,
     '| side to move:', S.sideToMove, '| your turn:', isYourTurn(), '| FEN:', fenPart);
+  if (humanModeEnabled) {
+    try {
+      console.log('[ChessCheat] Human profile ~' + humanElo + ':', JSON.stringify(humanProfileSummary(humanElo)),
+        '| style:', JSON.stringify(S.humanStyle));
+    } catch (e) {}
+  }
 
   if (!(await initEngine())) return { status: false, error: 'Stockfish engine failed to load on this page.' + (S.engineLastError ? '\n\n' + S.engineLastError + '\n\nPlease reload the extension (chrome://extensions → Reload) and refresh this page, then try again.' : '') };
   updateBadges();

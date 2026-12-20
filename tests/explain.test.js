@@ -6,8 +6,8 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel};')();
-const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel } = api;
+const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel};')();
+const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel } = api;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -374,6 +374,26 @@ check('humanThinkDelay: banked clock time gets spent (ahead => slower)',
 check('humanThinkDelay: behind on clock + slow pace still hurries',
   humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, oppPaceMs: 4000, myTimeMs: 60000, oppTimeMs: 300000, rng: halfRng }) <
   humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, oppPaceMs: 4000, rng: halfRng }));
+const constRng42 = () => 0.42;
+const thinkWithPrev = (prev) => humanThinkDelayMs({
+  elo: 1400, mode: 'game', complexity: 0.5, myTimeMs: 300000, oppTimeMs: 300000,
+  prevThinkMs: prev, rng: constRng42,
+});
+const tPrevLow = thinkWithPrev(200), tPrevHigh = thinkWithPrev(2500);
+check('humanThinkDelay: AR(1) previous think pulls the next think (slow streak stays slower)',
+  tPrevHigh > tPrevLow * 1.2, tPrevLow + 'ms vs ' + tPrevHigh + 'ms');
+const thinkPhase = (phase, moveNumber, elo) => humanThinkDelayMs({
+  elo, mode: 'game', complexity: 0.5, phase, moveNumber,
+  myTimeMs: 300000, oppTimeMs: 300000, rng: constRng42,
+});
+const tOpen1400 = thinkPhase('opening', 4, 1400), tMid1400 = thinkPhase('middlegame', 16, 1400);
+const tEnd1400 = thinkPhase('endgame', 36, 1400);
+check('humanThinkDelay: inverted-U phase timing (opening + endgame quicker than middlegame)',
+  tOpen1400 < tMid1400 && tEnd1400 < tMid1400, [tOpen1400, tMid1400, tEnd1400].join(' / '));
+const ratioOpen600 = thinkPhase('opening', 4, 600) / thinkPhase('middlegame', 16, 600);
+const ratioOpen2200 = thinkPhase('opening', 4, 2200) / thinkPhase('middlegame', 16, 2200);
+check('humanThinkDelay: stronger players spend proportionally less time in the opening',
+  ratioOpen2200 < ratioOpen600 * 0.85, ratioOpen600.toFixed(2) + ' vs ' + ratioOpen2200.toFixed(2));
 
 // --- Rank push: new-game label priority (same mode first) ---
 check('rankPush: New Game beats Rematch',
@@ -511,6 +531,120 @@ check('human params: catastrophe severity temp falls with Elo (mild errors domin
   hp2200.blunderTempCp > 0 && Number.isFinite(hp600.errorTempCp));
 check('human params: Elo clamped to 300..2600',
   humanBandParams(50).elo === 300 && humanBandParams(9999).elo === 2600);
+check('human params: v5 timing/opening profile fields interpolate and stay sane',
+  (() => {
+    const p600 = humanBandParams(600), p1400 = humanBandParams(1400), p2200 = humanBandParams(2200);
+    return p600.quickRate < p1400.quickRate && p1400.quickRate < p2200.quickRate &&
+      p600.thinkSigma < p1400.thinkSigma && p1400.thinkSigma < p2200.thinkSigma &&
+      p600.bookDepth < p1400.bookDepth && p1400.bookDepth < p2200.bookDepth &&
+      p600.openingErrMul > p1400.openingErrMul && p1400.openingErrMul > p2200.openingErrMul &&
+      p600.endgameErrMul < p1400.endgameErrMul && p1400.endgameErrMul < p2200.endgameErrMul &&
+      p1400.quickRate > 0.05 && p1400.quickRate < 0.4 &&
+      p1400.thinkSigma > 0.3 && p1400.thinkSigma < 0.8;
+  })());
+// --- v5: empirical opening mix by Elo (Lumen Lab 174.9M-game study) ---
+check('profile: first moves follow real human shares (e4 falls, d4/c4/Nf3 rise with Elo)',
+  (() => {
+    const s600 = humanFirstMoveShares(600), s1400 = humanFirstMoveShares(1400), s2200 = humanFirstMoveShares(2200);
+    const sum = Object.values(s600).reduce((a, b) => a + b, 0);
+    return Math.abs(sum - 1) < 1e-9 &&
+      s600.e2e4 > 0.60 && s600.e2e4 < 0.72 && s600.d2d4 > 0.15 && s600.d2d4 < 0.27 &&
+      s600.c2c4 < 0.04 && s600.g1f3 < 0.06 && s600.e2e3 > 0.02 && s600.g2g3 > 0.005 &&
+      s1400.e2e4 > 0.60 && s1400.e2e4 < 0.68 && s1400.d2d4 > 0.20 && s1400.d2d4 < 0.28 &&
+      s2200.e2e4 < 0.58 && s2200.d2d4 > 0.27 && s2200.c2c4 > s600.c2c4 * 2 &&
+      s2200.g1f3 > s600.g1f3 * 1.5 && s2200.e2e3 < s600.e2e3 * 0.5;
+  })());
+check('profile: structured human bot summary matches the band table',
+  (() => {
+    const s600 = humanProfileSummary(600), s1400 = humanProfileSummary(1400), s2200 = humanProfileSummary(2200);
+    return s600.elo === 600 && s2200.elo === 2200 &&
+      s600.firstMove.e4 > s1400.firstMove.e4 && s1400.firstMove.e4 > s2200.firstMove.e4 &&
+      s600.bookDepthPlies < s1400.bookDepthPlies && s1400.bookDepthPlies < s2200.bookDepthPlies &&
+      s600.thinkSigma < s2200.thinkSigma && s600.quickRate < s2200.quickRate &&
+      s600.phase.endgameErr < s2200.phase.endgameErr &&
+      s600.firstMove.e4 + s600.firstMove.d4 + s600.firstMove.c4 + s600.firstMove.nf3 + s600.firstMove.other >= 99;
+  })());
+check('openings: black reply mix shifts from 1...e5 to the Sicilian as Elo rises',
+  (() => {
+    const w600 = humanBookWeights(['e2e4'], 600);
+    const w2200 = humanBookWeights(['e2e4'], 2200);
+    const norm = (w, u) => w[u] / Object.values(w).reduce((a, b) => a + b, 0);
+    return w600 && w2200 &&
+      norm(w600, 'e7e5') > 0.55 && norm(w2200, 'e7e5') < 0.50 &&
+      norm(w2200, 'c7c5') > norm(w600, 'c7c5') * 2.5 &&
+      norm(w600, 'd7d5') > 0.08 && norm(w2200, 'd7d5') < 0.12;
+  })());
+check('openings: low-Elo 2.Qh5 (Wayward Queen) is common-ish then vanishes at high Elo',
+  (() => {
+    const w600 = humanBookWeights(['e2e4', 'e7e5'], 600);
+    const w1400 = humanBookWeights(['e2e4', 'e7e5'], 1400);
+    const w2200 = humanBookWeights(['e2e4', 'e7e5'], 2200);
+    const norm = (w, u) => w[u] / Object.values(w).reduce((a, b) => a + b, 0);
+    return norm(w600, 'd1h5') > 0.05 && norm(w1400, 'd1h5') < norm(w600, 'd1h5') &&
+      norm(w2200, 'd1h5') < 0.01 && norm(w2200, 'g1f3') > 0.60;
+  })());
+check('openings: book depth rises with Elo (8 -> 16 -> 24 plies)',
+  humanBookDepthPlies(600) === 8 && humanBookDepthPlies(1400) === 16 &&
+  humanBookDepthPlies(2200) === 24 &&
+  humanBookDepthPlies(600) < humanBookDepthPlies(1000) &&
+  humanBookDepthPlies(1000) < humanBookDepthPlies(1400) &&
+  humanBookDepthPlies(1400) < humanBookDepthPlies(1800));
+// --- v5: human plans, fear and flow ---
+const queenHang = parseBoard('4k3/8/8/4p3/3Q4/8/8/4K3');
+check('threats: detects a hanging queen (danger >= 0.5, material at risk)',
+  (() => {
+    const t = humanThreatInfo(queenHang, 'w');
+    return t.danger >= 0.5 && t.hangingValue >= 8;
+  })());
+check('plan: hanging queen triggers defend; plan persists and keeps its expiry',
+  (() => {
+    const pDef = humanPlanUpdate(null, queenHang, 'w', { elo: 1400, moveNumber: 20, materialDiff: 0 });
+    const pStart = humanPlanUpdate(null, start, 'w', { elo: 1400, moveNumber: 4, materialDiff: 0 });
+    const same = humanPlanUpdate(pStart, start, 'w', { elo: 1400, moveNumber: 4, materialDiff: 0 });
+    const next = humanPlanUpdate(pStart, start, 'w', { elo: 1400, moveNumber: 5, materialDiff: 0 });
+    const later = humanPlanUpdate(pStart, start, 'w', { elo: 1400, moveNumber: pStart.untilMove + 1, materialDiff: 0 });
+    return pDef.kind === 'defend' && pStart.kind === 'develop' && same === pStart &&
+      next.kind === pStart.kind && next.startMove === pStart.startMove &&
+      next.untilMove === pStart.untilMove && later.untilMove > pStart.untilMove;
+  })());
+check('plan: material advantage chooses convert; deficit chooses complicate',
+  (() => {
+    const up = parseBoard('4k3/8/8/8/8/8/8/3QK3');
+    const down = parseBoard('r3k3/8/8/8/8/8/8/4K3');
+    return humanPlanUpdate(null, up, 'w', { elo: 1400, moveNumber: 25 }).kind === 'convert' &&
+      humanPlanUpdate(null, down, 'w', { elo: 1400, moveNumber: 25 }).kind === 'complicate';
+  })());
+const attackBoard = parseBoard('r2qk2r/8/8/8/8/8/8/R2QK2R');
+check('plan: exposed enemy king triggers attack for an aggressive personality',
+  humanPlanUpdate(null, attackBoard, 'w', { elo: 1400, moveNumber: 20, materialDiff: 0,
+    style: { aggression: 1.15 } }).kind === 'attack');
+check('plan: endgame plan prefers pushing a passed pawn / active king over retreat',
+  (() => {
+    const eg = parseBoard('4k3/8/8/8/4P3/8/4K3/8');
+    const plan = humanPlanUpdate(null, eg, 'w', { elo: 1400, moveNumber: 40, materialDiff: 0 });
+    const push = humanMovePrior({ boardBefore: eg, uci: 'e4e5', side: 'w', elo: 1400,
+      moveNumber: 40, materialDiff: 0, plan });
+    const retreat = humanMovePrior({ boardBefore: eg, uci: 'e2d1', side: 'w', elo: 1400,
+      moveNumber: 40, materialDiff: 0, plan });
+    return plan.kind === 'endgame' && push > retreat;
+  })());
+check('plan: defend prior saves the hanging queen instead of ignoring it',
+  (() => {
+    const plan = humanPlanUpdate(null, queenHang, 'w', { elo: 1400, moveNumber: 20, materialDiff: 0 });
+    const save = humanMovePrior({ boardBefore: queenHang, uci: 'd4d2', side: 'w', elo: 1400,
+      moveNumber: 20, materialDiff: 0, plan });
+    const ignore = humanMovePrior({ boardBefore: queenHang, uci: 'e1f1', side: 'w', elo: 1400,
+      moveNumber: 20, materialDiff: 0, plan });
+    return save > ignore * 1.5;
+  })());
+check('plan: attack prior rewards a checking capture near the enemy king over a king shuffle',
+  (() => {
+    const plan = { kind: 'attack', side: 'w', targetSide: 'kingside' };
+    const after = applyUci(attackBoard, 'a1a8');
+    const pCheck = humanPlanPrior(plan, attackBoard, after, 'a1a8', 'w', { elo: 1400 });
+    const pQuiet = humanPlanPrior(plan, attackBoard, applyUci(attackBoard, 'e1d1'), 'e1d1', 'w', { elo: 1400 });
+    return pCheck > pQuiet;
+  })());
 check('legalMoves: start position has 20 white moves', legalMoves(start, 'w').length === 20,
   legalMoves(start, 'w').join(','));
 check('legalMoves: promotion position has 9 moves (4 promo + 5 king)',
@@ -644,6 +778,39 @@ const capRateHigh = captureRate(2400, 12);
 check('humanPick: low Elo grabs the capture more often than high Elo',
   capRateLow > capRateHigh + 0.04, capRateLow.toFixed(3) + ' vs ' + capRateHigh.toFixed(3));
 
+// --- Context-dependent human errors: phase, time pressure, fatigue ---
+function lcg(seed) {
+  let a = seed >>> 0;
+  return () => { a = (Math.imul(a, 1664525) + 1013904223) >>> 0; return a / 4294967296; };
+}
+function contextErrRate(opts) {
+  const rng = lcg(9107);
+  const elo = opts.elo != null ? opts.elo : 1400;
+  let err = 0;
+  const n = 4000;
+  for (let i = 0; i < n; i++) {
+    const p = humanPickMove(Object.assign({
+      boardBefore: start, side: 'w', candidates: candSet, elo, rng, complexity: 0.5,
+    }, opts));
+    if (!p) continue;
+    const loss = p.kind === 'slip' ? 120 : (p.lossCp || 0);
+    if (loss > 60) err++;
+  }
+  return err / n;
+}
+const errCalmP = contextErrRate({ timePressure: 0 });
+const errPanicP = contextErrRate({ timePressure: 1 });
+const errOpenP = contextErrRate({ moveNumber: 5, phase: 'opening' });
+const errEndP = contextErrRate({ moveNumber: 35, phase: 'endgame' });
+const errEnd600 = contextErrRate({ elo: 600, moveNumber: 35, phase: 'endgame' });
+const errEnd2200 = contextErrRate({ elo: 2200, moveNumber: 35, phase: 'endgame' });
+check('context: time pressure makes the same human blunder more often',
+  errPanicP > errCalmP * 1.35, (errCalmP * 100).toFixed(1) + '% vs ' + (errPanicP * 100).toFixed(1) + '%');
+check('context: opening is safer than the endgame for the same Elo',
+  errOpenP < errEndP, (errOpenP * 100).toFixed(1) + '% vs ' + (errEndP * 100).toFixed(1) + '%');
+check('context: stronger players still handle endgames better than weaker ones',
+  errEnd2200 < errEnd600, (errEnd600 * 100).toFixed(1) + '% vs ' + (errEnd2200 * 100).toFixed(1) + '%');
+
 // --- Human-ness helpers: book variety, natural-move priors, tilt, style ---
 check('human params: top-move share rises and error share falls with Elo',
   hp1000.topProb > hp600.topProb && hp2200.topProb > hp1000.topProb &&
@@ -659,7 +826,8 @@ check('book: after 1.e4 black has replies (e5/c5/e6/c6), no invented moves',
   bookAfterE4.e7e6 > 0 && bookAfterE4.c7c6 > 0 &&
   Object.keys(bookAfterE4).every(u => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(u)));
 check('book: off-book history returns null (no fake theory claims)',
-  humanBookWeights(['e2e4', 'e7e5', 'd1h5']) === null);
+  humanBookWeights(['e2e4', 'e7e5', 'd1h5', 'a7a6']) === null &&
+  humanBookWeights(['e2e4', 'e7e5', 'g1f3', 'c7c5']) === null);
 
 // Signature/viral opening repertoire: King's Gambit, Alien Gambit, Queen's
 // Gambit, English (1.c4) and the popular online gambits must be in the book
@@ -769,7 +937,10 @@ check('style: personality knobs stay in sane human ranges',
   style.speed >= 0.78 && style.speed <= 1.40 &&
   style.aggression >= 0.72 && style.aggression <= 1.28 &&
   style.errorBias >= 0.82 && style.errorBias <= 1.18 &&
-  style.patience >= 0.80 && style.patience <= 1.30,
+  style.patience >= 0.80 && style.patience <= 1.30 &&
+  style.planStickiness >= 0.75 && style.planStickiness <= 1.30 &&
+  style.gambitTendency >= 0.50 && style.gambitTendency <= 1.60 &&
+  style.openingSeed >= 0 && style.openingSeed <= 1,
   JSON.stringify(style));
 
 

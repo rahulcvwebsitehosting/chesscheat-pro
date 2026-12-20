@@ -16,8 +16,8 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, humanPickMove, humanSlipMoves, legalMoves, humanBandParams, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle};')();
-const { parseBoard, applyUci, humanPickMove, humanSlipMoves, legalMoves, humanBandParams, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanFormUpdate, humanNewStyle } = api;
+const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, humanPickMove, humanSlipMoves, legalMoves, humanBandParams, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, humanFormUpdate, humanNewStyle};')();
+const { parseBoard, applyUci, humanPickMove, humanSlipMoves, legalMoves, humanBandParams, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, humanFormUpdate, humanNewStyle } = api;
 
 // Deterministic PRNG (mulberry32) so the acceptance numbers are reproducible.
 function mulberry32(seed) {
@@ -332,6 +332,115 @@ check('repertoire: Queen\'s Gambit (d4 + c4) appears', repQueens >= 15, repQueen
 check('repertoire: King\'s Gambit (e4 + f4) appears', repKings >= 10, repKings + '/' + repGames);
 check('repertoire: Alien Gambit (Caro-Kann 6.Nxf7 line) appears', repAlien >= 3, repAlien + '/' + repGames);
 
+// --- v5 opening mix: empirical human repertoire by Elo ---
+// Realistic top-engine opening candidates (scores near equal) + per-game
+// personality + Elo-aware book weights, exactly as the runtime calls it.
+const realisticOpenCands = [
+  ['e2e4', 0.20], ['d2d4', 0.18], ['g1f3', 0.15], ['c2c4', 0.13], ['g2g3', 0.05],
+  ['e2e3', 0.04], ['b2b3', 0.00], ['d2d3', -0.05], ['f2f4', -0.08], ['b1c3', -0.10],
+].map(([uci, cp]) => ({ uci, scoreWhite: { cp } }));
+function simulateFirstMoves(elo, seed, games) {
+  const rng = mulberry32(seed);
+  const counts = {};
+  for (let i = 0; i < games; i++) {
+    const style = humanNewStyle(rng);
+    const bw = humanBookWeights([], elo, style);
+    const p = humanPickMove({
+      boardBefore: start, side: 'w', candidates: realisticOpenCands, elo, rng,
+      complexity: 0.5, moveNumber: 1, bookWeights: bw, bookMoves: Object.keys(bw), style,
+    });
+    if (p) counts[p.uci] = (counts[p.uci] || 0) + 1;
+  }
+  const share = (u) => (counts[u] || 0) / games;
+  return { counts, share };
+}
+const fm600 = simulateFirstMoves(600, 5001, 4000);
+const fm1400 = simulateFirstMoves(1400, 5002, 4000);
+const fm2200 = simulateFirstMoves(2200, 5003, 4000);
+const fmPct = (r) => ['e2e4', 'd2d4', 'g1f3', 'c2c4', 'e2e3', 'g2g3']
+  .map(u => u.slice(0, 2) + u.slice(2, 4) + ' ' + (r.share(u) * 100).toFixed(1) + '%').join(' | ');
+console.log('\nHuman opening mix with engine candidates:');
+console.log('  600 : ' + fmPct(fm600));
+console.log('  1400: ' + fmPct(fm1400));
+console.log('  2200: ' + fmPct(fm2200));
+check('openings: 1.e4 is a clear majority at every Elo (52-70%)',
+  [fm600, fm1400, fm2200].every(r => r.share('e2e4') > 0.50 && r.share('e2e4') < 0.72),
+  [fm600, fm1400, fm2200].map(r => (r.share('e2e4') * 100).toFixed(1)).join('/'));
+check('openings: 1.d4 is the clear #2 (15-35%) at every Elo',
+  [fm600, fm1400, fm2200].every(r => r.share('d2d4') > 0.15 && r.share('d2d4') < 0.35),
+  [fm600, fm1400, fm2200].map(r => (r.share('d2d4') * 100).toFixed(1)).join('/'));
+check('openings: 1.c4 + 1.Nf3 stay minority moves and grow with Elo',
+  fm600.share('c2c4') + fm600.share('g1f3') < 0.08 &&
+  fm2200.share('c2c4') + fm2200.share('g1f3') > (fm600.share('c2c4') + fm600.share('g1f3')) * 1.5 &&
+  fm2200.share('c2c4') > 0.025 && fm2200.share('g1f3') > 0.035,
+  (fm600.share('c2c4') + fm600.share('g1f3')).toFixed(3) + ' -> ' +
+  (fm2200.share('c2c4') + fm2200.share('g1f3')).toFixed(3));
+check('openings: 1.e4 share falls from low Elo to 2200',
+  fm2200.share('e2e4') < fm600.share('e2e4') - 0.02,
+  (fm600.share('e2e4') * 100).toFixed(1) + '% -> ' + (fm2200.share('e2e4') * 100).toFixed(1) + '%');
+check('openings: low-Elo side moves (1.e3/1.g3) are more common than at 2200',
+  fm600.share('e2e3') > fm2200.share('e2e3') && fm600.share('g2g3') > fm2200.share('g2g3'),
+  [fm600.share('e2e3'), fm2200.share('e2e3')].map(v => (v * 100).toFixed(1)).join(' vs '));
+
+// --- v5 plan / flow: a human sticks to a plan and reacts to threats ---
+console.log('\nPlan / flow decisions (same evaluation, 2000 picks):');
+const queenHangBoard = parseBoard('4k3/8/8/4p3/3Q4/8/8/4K3');
+const defendPlan = humanPlanUpdate(null, queenHangBoard, 'w', { elo: 1400, moveNumber: 20, materialDiff: 0 });
+{
+  const rng = mulberry32(6101);
+  let saved = 0, ignored = 0;
+  for (let i = 0; i < 4000; i++) {
+    const p = humanPickMove({
+      boardBefore: queenHangBoard, side: 'w',
+      candidates: [
+        { uci: 'd4d2', scoreWhite: { cp: 0.20 } },
+        { uci: 'e1f1', scoreWhite: { cp: 0.20 } },
+      ],
+      elo: 1400, rng, complexity: 0.4, moveNumber: 20, phase: 'middlegame',
+      materialDiff: 0, plan: defendPlan, collapseProb: 0,
+    });
+    if (!p) continue;
+    if (p.uci === 'd4d2') saved++; else if (p.uci === 'e1f1') ignored++;
+  }
+  console.log('  hanging queen: saved ' + saved + ' vs ignored ' + ignored);
+  check('plan: when the queen is hanging, the human saves it far more often than not',
+    saved > ignored * 2 && saved + ignored === 4000, saved + ' vs ' + ignored);
+  check('plan: picked move carries the active human plan object',
+    humanPickMove({
+      boardBefore: queenHangBoard, side: 'w',
+      candidates: [{ uci: 'd4d2', scoreWhite: { cp: 0.2 } }],
+      elo: 1400, rng: mulberry32(1), complexity: 0.4, moveNumber: 20,
+      phase: 'middlegame', materialDiff: 0, plan: defendPlan, collapseProb: 0,
+    }).plan.kind === 'defend');
+}
+
+// --- v5 context errors (statistical) ---
+console.log('\nContext error rates @1400 (4000 decisions each):');
+function ctxErr(opts, seed) {
+  const rng = mulberry32(seed);
+  let err = 0;
+  for (let i = 0; i < 4000; i++) {
+    const p = humanPickMove(Object.assign({
+      boardBefore: start, side: 'w', candidates, elo: 1400, rng, complexity: 0.5,
+    }, opts));
+    if (!p) continue;
+    const loss = p.kind === 'slip' ? SLIP_CPL : (p.lossCp || 0);
+    if (loss > 60) err++;
+  }
+  return err / 4000;
+}
+const ctxCalm = ctxErr({ timePressure: 0 }, 7101);
+const ctxPressure = ctxErr({ timePressure: 1 }, 7102);
+const ctxOpen = ctxErr({ phase: 'opening', moveNumber: 5 }, 7103);
+const ctxEnd = ctxErr({ phase: 'endgame', moveNumber: 35 }, 7104);
+console.log('  calm ' + (ctxCalm * 100).toFixed(1) + '% | time trouble ' + (ctxPressure * 100).toFixed(1) +
+  '% | opening ' + (ctxOpen * 100).toFixed(1) + '% | endgame ' + (ctxEnd * 100).toFixed(1) + '%');
+check('context: time trouble raises the error rate substantially',
+  ctxPressure > ctxCalm * 1.35, (ctxCalm * 100).toFixed(1) + '% -> ' + (ctxPressure * 100).toFixed(1) + '%');
+check('context: opening play is cleaner than endgame play at the same Elo',
+  ctxOpen < ctxEnd * 0.75,
+  (ctxOpen * 100).toFixed(1) + '% vs ' + (ctxEnd * 100).toFixed(1) + '%');
+
 // --- Tilt: errors cluster after a blunder instead of being uniform ---
 console.log('\nTilt clustering @1400 (same candidates, calm vs tilted):');
 function errorRate(tilt, seed) {
@@ -411,6 +520,80 @@ check('think shape: first move of the game is not instant', tFirst > tQuiet * 1.
 check('think shape: personality speed changes pace (fast < slow)',
   tFastGuy < tSlowGuy * 0.7, tFastGuy + ' vs ' + tSlowGuy);
 
+// --- v5 timing by phase and rating: inverted U, more variability up the ladder ---
+console.log('\nThink timing by phase and rating (5-minute clock, 4000 samples each):');
+function thinkProfile(elo, phase, moveNumber, seed) {
+  const rng = mulberry32(seed);
+  const ds = [];
+  for (let i = 0; i < 4000; i++) {
+    const r = rng();
+    ds.push(humanThinkDelayMs({
+      elo, mode: 'game', complexity: rng(), phase, moveNumber,
+      isCapture: r < 0.25, isCheck: r >= 0.25 && r < 0.35, isRecapture: r >= 0.35 && r < 0.45,
+      myTimeMs: 300000, oppTimeMs: 300000, rng,
+    }));
+  }
+  ds.sort((a, b) => a - b);
+  const mean = ds.reduce((s, d) => s + d, 0) / ds.length;
+  const sd = Math.sqrt(ds.reduce((s, d) => s + (d - mean) * (d - mean), 0) / ds.length);
+  return { mean, sd, median: ds[ds.length >> 1], p95: ds[Math.floor(ds.length * 0.95)], cv: sd / mean };
+}
+const phaseTiming = {};
+for (const elo of BANDS) {
+  const op = thinkProfile(elo, 'opening', 4, elo * 17 + 1);
+  const mid = thinkProfile(elo, 'middlegame', 16, elo * 17 + 2);
+  const end = thinkProfile(elo, 'endgame', 36, elo * 17 + 3);
+  phaseTiming[elo] = { op, mid, end };
+  console.log('  ' + elo + ': opening ' + Math.round(op.mean) + 'ms | middlegame ' + Math.round(mid.mean) +
+    'ms | endgame ' + Math.round(end.mean) + 'ms | mid CV ' + mid.cv.toFixed(2) +
+    ' | p95/median ' + (mid.p95 / mid.median).toFixed(2));
+}
+for (const elo of BANDS) {
+  const t = phaseTiming[elo];
+  check('timing elo ' + elo + ': inverted-U phase (opening & endgame faster than middlegame)',
+    t.op.mean < t.mid.mean && t.end.mean < t.mid.mean,
+    Math.round(t.op.mean) + ' / ' + Math.round(t.mid.mean) + ' / ' + Math.round(t.end.mean));
+}
+check('timing: timing variability (CV) rises with Elo',
+  phaseTiming[2200].mid.cv > phaseTiming[600].mid.cv * 1.2,
+  phaseTiming[600].mid.cv.toFixed(2) + ' -> ' + phaseTiming[2200].mid.cv.toFixed(2));
+check('timing: long-think tail (p95/median) is heavier at 2200 than 600',
+  phaseTiming[2200].mid.p95 / phaseTiming[2200].mid.median >
+  phaseTiming[600].mid.p95 / phaseTiming[600].mid.median,
+  (phaseTiming[600].mid.p95 / phaseTiming[600].mid.median).toFixed(2) + ' vs ' +
+  (phaseTiming[2200].mid.p95 / phaseTiming[2200].mid.median).toFixed(2));
+check('timing: high Elo spends proportionally less time in the opening vs middlegame',
+  phaseTiming[2200].op.mean / phaseTiming[2200].mid.mean <
+  phaseTiming[600].op.mean / phaseTiming[600].mid.mean * 0.9,
+  (phaseTiming[600].op.mean / phaseTiming[600].mid.mean).toFixed(2) + ' vs ' +
+  (phaseTiming[2200].op.mean / phaseTiming[2200].mid.mean).toFixed(2));
+
+// AR(1): consecutive own think times correlate (quick/slow streaks).
+function thinkAutocorr(elo) {
+  const rng = mulberry32(elo + 880);
+  let prev = 0; const xs = [], ys = [];
+  for (let i = 0; i < 4000; i++) {
+    const d = humanThinkDelayMs({
+      elo, mode: 'game', complexity: rng(), phase: 'middlegame',
+      myTimeMs: 300000, oppTimeMs: 300000, prevThinkMs: prev, rng,
+    });
+    if (prev > 0) { xs.push(Math.log(prev)); ys.push(Math.log(d)); }
+    prev = d;
+  }
+  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+  let num = 0, dx = 0, dy = 0;
+  for (let i = 0; i < xs.length; i++) {
+    num += (xs[i] - mx) * (ys[i] - my); dx += (xs[i] - mx) ** 2; dy += (ys[i] - my) ** 2;
+  }
+  return num / Math.sqrt(dx * dy);
+}
+const ac600 = thinkAutocorr(600), ac1400 = thinkAutocorr(1400), ac2200 = thinkAutocorr(2200);
+console.log('AR(1) log-think lag correlation: 600 ' + ac600.toFixed(2) + ' | 1400 ' + ac1400.toFixed(2) +
+  ' | 2200 ' + ac2200.toFixed(2));
+check('timing: think times are autocorrelated (AR(1) lag corr 0.15..0.75)',
+  [ac600, ac1400, ac2200].every(v => v > 0.15 && v < 0.75),
+  [ac600, ac1400, ac2200].map(v => v.toFixed(2)).join(' / '));
 
 // Clock-aware think times: paired samples (same seed per scenario) at 1400 Elo.
 function sampleDelayMean(myMs, oppMs, oppPaceMs) {
