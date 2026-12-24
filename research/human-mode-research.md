@@ -996,3 +996,46 @@ an honest local replica, not byte-identical to Chess.com's private server.
   played game payload and completes its review; zero page exceptions.
 - Regressions: `castle-e2e.js` 10/10 PASS, `brilliant-e2e.js` 6/6 PASS,
   `human-e2e.js` multi-move cycle PASS.
+
+### 10.9 v6.0.1 - Brilliant mode highlights, speed and eval-bar fixes
+
+Reported: *"Moves squares are not being highlighted in brilliant mode and it
+feels like its taking longer to play"* and *"The eval bar isnt correct either
+also analysis is not a replica of chess.com fix"*.
+
+Root causes:
+1. **Highlights vanished** as soon as a move landed: `updateBadges()` cleared
+   `.cheat-highlight` whenever it was no longer our turn, and
+   `renderHighlightBoxes()` returned early without a fresh suggestion during
+   the next 8s search; the class emitted for the last move was also
+   `lastmove-square` while CSS/E2E expected `.lastmove`.
+2. **Slow Brilliant tempo:** `MultiPV 20` + `8s` + 450-1100ms autoplay beat +
+   drag meant ~10-12s per move.
+3. **Eval bar used a linear centipawn ramp** (`50 + clamp(cp,-10,10)*5`),
+   which disagrees with Chess.com's win-percentage curve (+1.0 should be ~59%,
+   +3.0 ~75%, +5.0 ~86%), was cleared to `null` on every board change, and
+   was not refreshed from the chosen/played move's score in `finishAnalysis`.
+
+Fixes:
+- **Persistent highlights:** added `S.lastMoveHighlight` (set on every
+  detected/autoplayed move, reset on new position/game). `renderHighlightBoxes`
+  now paints the last move in yellow (`.cheat-highlight.lastmove`) during
+  opponent turns and searches, and paints the current suggestion in green/gold
+  on our turn, deduplicating squares so the suggestion wins on overlaps.
+  Removed the blanket clear in `updateBadges()`.
+- **Faster Brilliant mode without losing brilliants:** `MultiPV 12` at `5s`
+  (2.5s Rush, 4s Puzzles, 600/350ms bullet) and 180-460ms autoplay beat.
+  Latin/Greek Gift and Fried Liver sacrifices are still found while time-to-
+  move dropped from ~11-13s to ~6.0-6.6s.
+- **Chess.com-style eval curve:** pure `chessComEvalBarPct(score)` converts
+  cp/mate via `expectedPoints` to the exact win-percentage bar width; both the
+  panel bar and board-side rail use it. `finishAnalysis` syncs the bar to the
+  chosen move's score, and the last eval stays on the rail while the next
+  position is searched instead of blanking out.
+
+Verification: `npm test` (eval curve, 5s budget), `npm run test:human`,
+`npm run check` pass. Chrome E2E `brilliant-e2e.js` **9/9 PASS on both** Greek
+Gift `d3h7` and Fried Liver `g5f7`: `Brilliant (!!)` badges, persistent
+`lastmove` highlights (`hl=2, hlLast=2` after the move), eval +2.7 → 74.1% /
++7.4 → 93.9%, move landed in 6.0-6.6s. Regressions: `game-review-e2e.js`
+10/10, `castle-e2e.js` 10/10 PASS.

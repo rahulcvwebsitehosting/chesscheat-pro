@@ -88,6 +88,7 @@ const S = {
   turnConfirmed: false,   // sideToMove is proven (diff/check/grace), not just guessed
   turnSource: 'vote',     // how sideToMove was determined: diff|check|vote|grace|clock|move-list
   highlightSig: '',       // last rendered highlight geometry (skip redundant rebuilds)
+  lastMoveHighlight: null, // UCI of the last move on the board (stays highlighted, Chess.com-style)
   moveBadge: null,        // {fenPart, sq, kind, symbol, label} last graded move
   moveBadgeSig: '',       // last rendered badge geometry
   moveBadgeKey: '',       // identity of the badge currently in the DOM
@@ -380,6 +381,10 @@ const STYLES = `
     box-shadow: inset 0 0 0 3px rgba(129,182,76,.95) !important; }
   .cheat-highlight.to-square { background: rgba(245,197,66,.42) !important;
     box-shadow: inset 0 0 0 3px rgba(245,197,66,.95) !important; }
+  /* Latest move on the board stays highlighted (like Chess.com), including
+     while the next analysis is running, so squares never go blank. */
+  .cheat-highlight.lastmove { background: rgba(246,246,105,.28) !important;
+    box-shadow: inset 0 0 0 2px rgba(246,246,105,.55) !important; }
   @keyframes spin { from { transform: rotate(0deg);} to { transform: rotate(360deg);} }
   .spin { animation: spin 1s linear infinite; }
   @media (prefers-reduced-motion: reduce) { .cc-panel, .cc-toggle, .cc-switch .track, .cc-switch .track::after, .cc-eval-fill { transition: none; } .cc-move-badge { animation: none; } }
@@ -906,8 +911,9 @@ function updateBadges() {
       bestEl2.classList.add('calculating'); bestEl2.classList.remove('ready');
     }
     const ind2 = document.getElementById('cc-arrow-indicator');
+    // Keep the last-move highlight visible; renderHighlightBoxes() removes only
+    // the suggestion overlay while it is not our turn.
     if (ind2) ind2.style.display = 'none';
-    if (document.querySelector('.cheat-highlight')) clearHighlights();
   }
 }
 
@@ -979,8 +985,7 @@ function renderEvalRail() {
   rail.style.left = left + 'px';
   rail.style.top = Math.round(rect.top) + 'px';
   rail.style.height = h + 'px';
-  const equiv = Math.max(-10, Math.min(10, scoreEquiv(score)));
-  const whitePct = Math.max(2, Math.min(98, 50 + equiv * 5));
+  const whitePct = chessComEvalBarPct(score);
   const fill = document.getElementById('cc-eval-rail-fill');
   if (fill) {
     fill.style.height = whitePct + '%';
@@ -997,8 +1002,7 @@ function updateEvalBar(scoreWhite) {
   const fill = document.getElementById('cc-eval-fill');
   const val = document.getElementById('cc-eval-value');
   if (!fill || !val || !scoreWhite) return;
-  const equiv = Math.max(-10, Math.min(10, scoreEquiv(scoreWhite)));
-  fill.style.width = (50 + equiv * 5) + '%';
+  fill.style.width = chessComEvalBarPct(scoreWhite) + '%';
   val.textContent = formatScoreWhite(scoreWhite);
   S.evalScore = scoreWhite;
   renderEvalRail();
@@ -1017,43 +1021,47 @@ function clearHighlights() {
 // every tick()/applyHighlights() call re-derives their position.
 function renderHighlightBoxes() {
   const boardEl = document.querySelector('wc-chess-board');
-  if (!boardEl || !S.analysis || !S.analysis.bestMove) return;
-  // Highlights are OUR suggestion only: never draw boxes for the opponent's
-  // engine move while it is their turn (or while a puzzle turn is unproven).
-  if (!isYourTurn() || (S.mode !== 'game' && !S.turnConfirmed)) { clearHighlights(); return; }
-  if (S.analysis.fenPart !== S.fenPart) { clearHighlights(); return; } // stale — board moved
+  if (!boardEl) return;
   const rect = boardEl.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
   const cell = rect.width / 8;
   if (Math.abs(rect.height / 8 - cell) > 2) return; // mid-layout; skip this pass
-  // Cheap no-op when nothing moved: tick() calls this continuously, and
-  // rebuilding the DOM on every tick would flicker.
-  const sig = [S.analysis.bestMove, S.bottomColor,
+  const ourTurn = isYourTurn() && (S.mode === 'game' || S.turnConfirmed);
+  const last = S.lastMoveHighlight;
+  const sug = (ourTurn && S.analysis && S.analysis.fenPart === S.fenPart)
+    ? S.analysis.bestMove : null;
+  if (!last && !sug) { clearHighlights(); return; }
+  const sig = [last, sug, S.bottomColor,
     Math.round(rect.left), Math.round(rect.top), Math.round(cell)].join('|');
   if (sig === S.highlightSig && document.querySelector('.cheat-highlight')) return;
   S.highlightSig = sig;
   clearHighlights();
-  for (const h of highlightSquares(S.analysis.bestMove, S.bottomColor === 'b')) {
-    const d = document.createElement('div');
-    d.className = 'cheat-highlight ' + h.kind + '-square';
-    d.style.cssText =
-      `position:fixed;left:${rect.left + h.col * cell}px;top:${rect.top + h.row * cell}px;` +
-      `width:${cell}px;height:${cell}px;`;
-    document.documentElement.appendChild(d);
-  }
+  const used = new Set();
+  const paint = (uci, forceLast) => {
+    if (!uci || uci.length < 4) return;
+    for (const h of highlightSquares(uci, S.bottomColor === 'b')) {
+      if (used.has(h.sq)) continue;
+      used.add(h.sq);
+      const d = document.createElement('div');
+      d.className = forceLast ? 'cheat-highlight lastmove' : 'cheat-highlight ' + h.kind + '-square';
+      d.style.cssText =
+        `position:fixed;left:${rect.left + h.col * cell}px;top:${rect.top + h.row * cell}px;` +
+        `width:${cell}px;height:${cell}px;`;
+      document.documentElement.appendChild(d);
+    }
+  };
+  // Latest move stays highlighted like Chess.com during the next search;
+  // our current suggestion (green from / gold to) wins on overlapping squares.
+  paint(last, true);
+  paint(sug, false);
 }
 function applyHighlights(uci) {
   const ind = document.getElementById('cc-arrow-indicator');
-  if (!isYourTurn() || (S.mode !== 'game' && !S.turnConfirmed)) {
-    if (ind) ind.style.display = 'none';
-    clearHighlights();
-    return;
-  }
-  if (ind && uci && uci.length >= 4) {
+  if (ind && uci && uci.length >= 4 && isYourTurn()) {
     ind.style.display = 'flex';
     document.getElementById('cc-from-square').textContent = uci.slice(0, 2);
     document.getElementById('cc-to-square').textContent = uci.slice(2, 4);
-  }
+  } else if (ind) ind.style.display = 'none';
   renderHighlightBoxes();
 }
 
@@ -1589,6 +1597,7 @@ function cancelSelection() {
 async function playBestMove(uci) {
   if (S.playing || !uci) return;
   S.playing = true;
+  S.lastMoveHighlight = uci;
   S.playingSince = Date.now();
   const startFen = S.fenPart;
   const key = startFen + '|' + uci;
@@ -1713,8 +1722,8 @@ function maybeAutoplay() {
   console.log('[ChessCheat] Autoplay scheduled:', uci, '(' + S.mode + ')');
   let delay = S.mode === 'puzzle-rush' ? 150 : S.mode === 'puzzle' ? 250 : 800;
   if (brilliantModeEnabled && S.mode === 'game') {
-    // Calculation beat for a forcing sacrifice (varied, never lockstep).
-    delay = 450 + Math.round(Math.random() * 650);
+    // Fast attacking tempo: brief calculation beat, no slow deliberation.
+    delay = 180 + Math.round(Math.random() * 280);
   }
   if (humanModeEnabled && S.mode === 'game') {
     // Human think time: varies with the position and the move, never instant.
@@ -2152,7 +2161,7 @@ function sendEngineOptions(w) {
   // Human Mode uses a wider MultiPV list so the picker can choose between
   // several human-plausible alternatives and mild errors instead of being
   // forced into the only (often catastrophic) non-best line.
-  w.postMessage('setoption name MultiPV value ' + (brilliantModeEnabled ? 20 : humanModeEnabled ? 10 : 6));
+  w.postMessage('setoption name MultiPV value ' + (brilliantModeEnabled ? 12 : humanModeEnabled ? 10 : 6));
   w.postMessage('isready');
 }
 
@@ -2737,6 +2746,9 @@ function finishAnalysis(bestMove) {
   }
 
   gradeLastPlayedMove();
+  // Keep the eval bar in sync with the move we are actually showing/playing
+  // (same search, same score used for badge grading).
+  if (pickedScoreWhite || scoreWhite) updateEvalBar(pickedScoreWhite || scoreWhite);
   applyHighlights(bestMove);
   S.lastAnalysis = S.analysis;
   console.log('[ChessCheat] Analysis done:', bestMove, '| your turn:', yourTurn,
@@ -2812,7 +2824,7 @@ function tick() {
       S.turnConfirmed = true; S.turnSource = 'double-ply';
       S.oppLast = null;
       S.lastPlayed = null; setMoveBadge(null); // two plies: cannot grade one move
-      S.uciHistory = []; S.historyFromStart = false; // missed a ply: no book claims
+      S.uciHistory = []; S.historyFromStart = false; S.lastMoveHighlight = null; // missed a ply: no book claims
       S.epSquare = '-'; // two unobserved plies: en-passant square unknown
       // A king/rook that left its home square in the skipped plies is gone for
       // good: record the revocation from placement so it cannot come back.
@@ -2825,6 +2837,7 @@ function tick() {
       const diff = trans.diff;
       S.sideToMove = oppColor(diff.mover); // THE reliable turn update
       S.turnConfirmed = true; S.turnSource = 'diff';
+      S.lastMoveHighlight = diff.uci; // keep the latest move highlighted on the board
       console.log('[ChessCheat] Move detected:', diff.uci, 'by', diff.mover, '→ side to move', S.sideToMove);
       // Castling rights the board alone cannot know (a king/rook that moved
       // and came back home) + the en-passant square for the new position —
@@ -2896,6 +2909,7 @@ function tick() {
       S.oppPaceMs = null; S.oppTurnStartedAt = 0; // new game/puzzle: pace re-learns
       S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
       S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
+      S.lastMoveHighlight = null;
       S.castleLost = ''; S.epSquare = '-'; // brand-new position: fresh rights
       S.oppLast = null;
       S.lastPlayed = null; setMoveBadge(null); // brand-new position: no previous move here
@@ -2945,7 +2959,8 @@ function tick() {
     // discarded; this position is analysed below once it settles.
     abortSearch();
     S.analysis = null;
-    S.evalScore = null;
+    // Keep the last eval on the rail while the new position is being searched
+    // (Chess.com keeps the bar visible); the first deep info line replaces it.
     renderEvalRail();
     S.stallCount = 0;
     S.lastAutoplayedKey = null;

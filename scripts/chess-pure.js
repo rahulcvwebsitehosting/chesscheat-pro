@@ -501,13 +501,13 @@ function humanMovetimeMs(mode, myTimeMs) {
 // follow-up tactics; 5s in normal games (2.5s in Puzzle Rush), shortened on
 // 1-minute bullet clocks so the whole game still fits on the clock.
 function brilliantMovetimeMs(mode, myTimeMs) {
-  if (mode === 'puzzle-rush') return 4000;
-  if (mode === 'puzzle') return 6000;
+  if (mode === 'puzzle-rush') return 2500;
+  if (mode === 'puzzle') return 4000;
   if (mode === 'game' && myTimeMs != null) {
     if (myTimeMs < 15000) return 350;
-    if (myTimeMs <= 75000) return 800;
+    if (myTimeMs <= 75000) return 600;
   }
-  return 8000;
+  return 5000;
 }
 // Build the UCI `go` command. Fast/Beast/Brilliant: high depth CAP + movetime
 // budget (the budget is the real limiter; the cap only guards quiet positions).
@@ -2764,6 +2764,16 @@ function chessComMoveAccuracy(winDrop) {
   const d = Math.max(0, Number(winDrop) || 0);
   if (d <= 0) return 100;
   return Math.max(0, Math.min(100, 103.1668 * Math.exp(-0.04354 * d) - 3.1669));
+}
+// Chess.com-style eval bar: the white share is the expected-points /
+// win-percentage curve, NOT a linear cp ramp. +1.0 = ~59%, +3.0 = ~75%,
+// +5.0 = ~86%, mate = 100%/0%.
+function chessComEvalBarPct(scoreWhite) {
+  if (!scoreWhite) return 50;
+  if (scoreWhite.mate != null) return scoreWhite.mate > 0 ? 100 : 0;
+  const ep = expectedPoints(scoreWhite, 'w');
+  if (ep == null) return 50;
+  return Math.max(2, Math.min(98, ep * 100));
 }
 // Aggregate a reviewed game to a Chess.com-style accuracy percentage:
 // category-shaped move scores blended with a volatility-weighted mean and a
