@@ -828,3 +828,60 @@ and make more instant moves; long games slowly raise fatigue.
 - No live Chess.com test was possible from this environment; verification
   relies on pure tests, statistical acceptance, direct engine probes and the
   fake-board Chrome harness.
+
+### 10.6 Brilliant Mode v5.1.0 - attacking sacrifices that actually grade Brilliant (!!)
+
+Requested: *"add a brilliant mode where the bot choose a brilliant path with
+mostly sacrifices which would count as a brilliant move in the analysis and
+then the sacrifice should lead to a better position for the bot. Not just
+random sacrifices it must be an attacking bot with sacrifices and brilliant
+move farming bot."*
+
+**Design (one source of truth, no fake sacrifices)**
+- New mutually exclusive **Brilliant mode** (`brilliantModeEnabled`, persisted,
+  gold switch in the panel). It supersedes Fast/Beast/Human/Depth, uses
+  bundled Stockfish 19 NNUE with 256MB hash and `MultiPV 12`, and searches to
+  `go depth 60 movetime 5000` in games (2500 Puzzle Rush, 4000 Puzzles,
+  700ms / 350ms on <=75s / <15s bullet clocks).
+- Pure `brilliantPickMove(boardBefore, side, candidates, beforeScoreWhite,
+  rating)` picks from the **same deep MultiPV search** used for badge grading.
+  Each candidate is evaluated with the existing `classifyMove`,
+  `moveSacrificesMaterial`, `expectedPoints` and a pure twin of
+  `moveSacrificeInfo.enPrise` (`brilliantEnPrise`). A candidate qualifies as a
+  Brilliant path only when:
+  1. `classifyMove` returns `brilliant` (nearly best: best move or <=0.02 EP
+     loss; sacrifice >=2 pawns or en prise; not already completely winning;
+     after-move expected points >=0.45),
+  2. it does **not** give back the evaluation the position had before the move
+     (`playedEp >= min(bestEp, beforeEp) - 0.02` and POV eval within 0.15 pawns
+     of the pre-move eval, allowing only engine noise), and
+  3. it leads to a concrete attacking continuation: `brilliantAttackScore`
+     counts checks, captures and king-zone pressure in the first 5 plies of
+     the engine's own PV.
+- Among qualifying lines it ranks by `eval + sacrifice size + attack score +
+  position improvement`, so the bot prefers the biggest *sound* sacrifice with
+  the most forcing follow-up. If none qualifies, it plays the strongest
+  attacking engine move - it never forces an unsound "brilliant farming"
+  blunder. Its chosen PV is shown in the explanation and used by
+  `gradeSameSearch`, so the on-board badge is computed from the actual
+  multi-PV evidence and matches the pick.
+- UI: gold toggle/status, "Brilliant path (!!) — and why" headline, a
+  plain-English sacrifice explanation, and a varied 450-1100ms calculation
+  beat before autoplay.
+
+**Verification**
+- Pure unit tests on the classical Greek Gift position
+  (`r1bqr1k1/ppp2ppp/2n1p3/3nP3/1b1P4/2NBBN2/PP3PPP/R2Q1RK1`, from the
+  French 1.e4 e6 2.d4 d5 3.Nc3 Nf6 4.e5 Nfd7 5.Nf3 Bb4 6.Bd3 O-O): from real
+  SF19 MultiPV lines, `brilliantPickMove` chooses `7.Bxh7+` (`d3h7`, +3.10,
+  sacrifice 2, attack 2.80, epLoss 0.0145) over the +3.32 non-sacrifice
+  `Nxd5`, and `classifyMove` agrees `Brilliant (!!)`. It rejects an unsound
+  `Bxh7+` scoring -1.6 and refuses pointless sacrifices in an already
+  completely winning (+8.1) position. Search-budget checks pass.
+- Chrome fake-board E2E (`brilliant-e2e.js`, 6/6 PASS) on that Greek Gift
+  position: `go depth 60 movetime 5000`, `Brilliant mode: d3h7 | brilliant
+  true | sacrifice 2 | attack 2.80 | epLoss 0.000 | grade Brilliant`,
+  autoplay played `d3h7`, white bishop landed on h7, move detected, on-board
+  badge `Brilliant (!!) at h7` (same-search depth 15).
+- Regression: `npm test`, `npm run test:human`, `npm run check`,
+  `human-e2e.js` multi-move cycle PASS, `castle-e2e.js` 10/10 PASS.

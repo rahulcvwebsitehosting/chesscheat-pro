@@ -6,8 +6,8 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel};')();
-const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel } = api;
+const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel};')();
+const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel } = api;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -296,6 +296,51 @@ cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.2 }, playedScoreWhite: {
 check('sacrifice leaving a bad position => not Brilliant', cm && cm.kind !== 'brilliant', JSON.stringify(cm));
 cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.2 }, playedScoreWhite: { cp: 0.1 }, playedIsBest: true, sacrifice: 0, enPrise: true, rating: 1200 });
 check('en-prise sacrifice with flat eval => Brilliant', cm && cm.kind === 'brilliant', JSON.stringify(cm));
+
+// --- Brilliant mode: sound attacking sacrifices (never random) ---
+const greekBoard = parseBoard('r1bqr1k1/ppp2ppp/2n1p3/3nP3/1b1P4/2NBBN2/PP3PPP/R2Q1RK1');
+const greekLines = [
+  { uci: 'c3d5', scoreWhite: { cp: 3.32 },
+    pv: 'c3d5 e6d5 f3g5 g7g6 g5h7 b4e7 f2f4 f7f5 h7g5 e7g5 f4g5 c6b4'.split(' ') },
+  { uci: 'd3h7', scoreWhite: { cp: 3.10 },
+    pv: 'd3h7 g8h7 f3g5 h7g6 d1d3 f7f5 e5f6 g6f6 e3d2 e8f8 a1e1 d5c3'.split(' ') },
+  { uci: 'f3g5', scoreWhite: { cp: 3.10 },
+    pv: 'f3g5 f7f5 c3d5 e6d5 d1h5 h7h6 g5h3 e8f8 a2a3 b4a5 e3h6 g7h6'.split(' ') },
+];
+const gp = brilliantPickMove({ boardBefore: greekBoard, side: 'w', candidates: greekLines,
+  beforeScoreWhite: { cp: 3.0 }, rating: 1200 });
+check('brilliant: picks the sound Greek Gift Bxh7+ over the higher-eval non-sacrifice',
+  gp && gp.uci === 'd3h7' && gp.brilliant === true && gp.badge && gp.badge.kind === 'brilliant' &&
+  gp.sacrifice >= 2 && gp.attack > 1.5 && gp.scoreWhite.cp >= 3.0,
+  JSON.stringify(gp && { uci: gp.uci, sac: gp.sacrifice, attack: gp.attack, badge: gp.badge }));
+check('brilliant: same-search badge grading agrees with the picked Brilliant line',
+  (() => {
+    if (!gp) return false;
+    const badge = classifyMove({
+      mover: 'w', bestScoreWhite: greekLines[0].scoreWhite, playedScoreWhite: gp.scoreWhite,
+      secondScoreWhite: greekLines[1].scoreWhite, playedIsBest: false,
+      sacrifice: moveSacrificesMaterial(greekBoard, gp.uci, gp.pv.slice(1)),
+      enPrise: brilliantEnPrise(greekBoard, 'w', gp.uci, gp.pv.slice(1)), rating: 1200,
+    });
+    return badge && badge.kind === 'brilliant';
+  })());
+const unsound = brilliantPickMove({ boardBefore: greekBoard, side: 'w',
+  candidates: [greekLines[0], Object.assign({}, greekLines[1], { scoreWhite: { cp: -1.6 } })],
+  beforeScoreWhite: { cp: 3.0 }, rating: 1200 });
+check('brilliant: rejects an unsound sacrifice that worsens the position',
+  unsound && unsound.uci === 'c3d5' && !unsound.brilliant, JSON.stringify(unsound && { uci: unsound.uci, brilliant: unsound.brilliant }));
+const wonLines = [
+  { uci: 'd3h7', scoreWhite: { cp: 8.0 }, pv: greekLines[1].pv },
+  { uci: 'c3d5', scoreWhite: { cp: 8.1 }, pv: greekLines[0].pv },
+];
+const won = brilliantPickMove({ boardBefore: greekBoard, side: 'w', candidates: wonLines,
+  beforeScoreWhite: { cp: 8.0 }, rating: 1200 });
+check('brilliant: no pointless sacrifice in an already completely winning position',
+  won && won.uci === 'c3d5' && !won.brilliant, JSON.stringify(won && { uci: won.uci, brilliant: won.brilliant }));
+check('brilliant go command: 5s game (2.5s rush, 700ms bullet), depth 60',
+  brilliantMovetimeMs('game') === 5000 && brilliantMovetimeMs('game', 60000) === 700 &&
+  brilliantMovetimeMs('game', 12000) === 350 && brilliantMovetimeMs('puzzle-rush') === 2500 &&
+  buildGoCommand({ brilliant: true, mode: 'game' }) === 'go depth 60 movetime 5000');
 
 // Great: the only good move (every alternative gives up real EP).
 cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, secondScoreWhite: { cp: -1.2 }, playedScoreWhite: { cp: 0.5 }, playedIsBest: true, sacrifice: 0, rating: 1200 });

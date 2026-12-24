@@ -21,6 +21,7 @@ var fastModeEnabled = true; // time-limited full-strength search (see buildGoCom
 var beastModeEnabled = false; // Chess.com 3200-beater: SF19 NNUE + deep search
 var humanModeEnabled = false; // play like a human at humanElo (sampled from engine candidates)
 var humanElo = 1200;          // target rating for Human mode (400–2400)
+var brilliantModeEnabled = false; // attacking sacrifice / Brilliant (!!) hunting mode
 var rankPushEnabled = true;   // auto-start the next game (same mode) after game over
 var moveBadgesEnabled = true; // on-board move-quality symbols (brilliant/best/blunder…)
 var evalBarEnabled = true; // built-in eval rail beside the board
@@ -34,18 +35,22 @@ try {
   beastModeEnabled = !!saved.beast;
   humanModeEnabled = !!saved.human;
   if (saved.humanElo) humanElo = Math.max(400, Math.min(2400, Math.round(saved.humanElo / 100) * 100 || 1200));
+  brilliantModeEnabled = !!saved.brilliant;
   if (saved.rankPush != null) rankPushEnabled = !!saved.rankPush;
   if (saved.badges != null) moveBadgesEnabled = !!saved.badges;
   if (saved.evalBar != null) evalBarEnabled = !!saved.evalBar;
-  if (beastModeEnabled) fastModeEnabled = false; // Beast supersedes Fast
-  if (humanModeEnabled) { fastModeEnabled = false; beastModeEnabled = false; } // Human supersedes both
+  // Modes are mutually exclusive. Brilliant supersedes Human/Beast/Fast on
+  // load so the last-enabled mode persisted in settings is always the active one.
+  if (brilliantModeEnabled) { fastModeEnabled = false; beastModeEnabled = false; humanModeEnabled = false; }
+  else if (humanModeEnabled) { fastModeEnabled = false; beastModeEnabled = false; }
+  else if (beastModeEnabled) fastModeEnabled = false;
 } catch (e) {}
 function saveSettings() {
   try {
     localStorage.setItem('cc-settings', JSON.stringify({
       depth: globalDepth, autoplay: autoplayEnabled, fast: fastModeEnabled,
-      beast: beastModeEnabled, human: humanModeEnabled, humanElo, rankPush: rankPushEnabled,
-      badges: moveBadgesEnabled, evalBar: evalBarEnabled,
+      beast: beastModeEnabled, human: humanModeEnabled, humanElo, brilliant: brilliantModeEnabled,
+      rankPush: rankPushEnabled, badges: moveBadgesEnabled, evalBar: evalBarEnabled,
     }));
   } catch (e) {}
 }
@@ -607,10 +612,24 @@ function humanMovetimeMs(mode, myTimeMs) {
   }
   return 1000;
 }
-// Build the UCI `go` command. Fast/Beast: high depth CAP + movetime budget
-// (the budget is the real limiter; the cap only guards quiet positions).
-// Balanced: fixed depth as before. Beast wins if both flags somehow set.
+// Brilliant mode needs deep MultiPV to spot sound sacrifices and their
+// follow-up tactics; 5s in normal games (2.5s in Puzzle Rush), shortened on
+// 1-minute bullet clocks so the whole game still fits on the clock.
+function brilliantMovetimeMs(mode, myTimeMs) {
+  if (mode === 'puzzle-rush') return 2500;
+  if (mode === 'puzzle') return 4000;
+  if (mode === 'game' && myTimeMs != null) {
+    if (myTimeMs < 15000) return 350;
+    if (myTimeMs <= 75000) return 700;
+  }
+  return 5000;
+}
+// Build the UCI `go` command. Fast/Beast/Brilliant: high depth CAP + movetime
+// budget (the budget is the real limiter; the cap only guards quiet positions).
+// Balanced: fixed depth as before. Priority ensures mutually exclusive modes
+// even if two flags somehow get set.
 function buildGoCommand(opts) {
+  if (opts && opts.brilliant) return 'go depth 60 movetime ' + brilliantMovetimeMs(opts.mode, opts.myTimeMs);
   if (opts && opts.beast) return 'go depth 60 movetime ' + beastMovetimeMs(opts.mode);
   if (opts && opts.human) return 'go depth 24 movetime ' + humanMovetimeMs(opts.mode, opts.myTimeMs);
   if (opts && opts.fast) return 'go depth 30 movetime ' + fastMovetimeMs(opts.mode);
@@ -2564,6 +2583,138 @@ function classifyMove(opts) {
   }
   return Object.assign(styleOf(kind), { cpLoss, epLoss });
 }
+
+// --- Brilliant mode: sound attacking sacrifices (pure, unit-tested) ---------
+// The en-prise half of moveSacrificeInfo, kept DOM-free so Brilliant mode can
+// evaluate candidate lines with the exact same criteria as badge grading.
+function brilliantEnPrise(boardBefore, side, uci, pvAfter) {
+  if (!boardBefore || !side || !uci) return false;
+  const T = sqToRC(uci.slice(2, 4));
+  const after = applyUci(boardBefore, uci);
+  const moved = after[T.r] && after[T.r][T.f];
+  const captured = boardBefore[T.r] && boardBefore[T.r][T.f];
+  if (!moved) return false;
+  const movedVal = PIECE_VALUE[moved.toLowerCase()] || 0;
+  const capVal = captured ? (PIECE_VALUE[captured.toLowerCase()] || 0) : 0;
+  const attackers = attackedBy(after, T.r, T.f, oppColor(side))
+    .map(p => PIECE_VALUE[p.toLowerCase()] || 0);
+  const defenders = attackedBy(after, T.r, T.f, side).length;
+  const maxAttacker = attackers.length ? Math.max.apply(null, attackers) : 0;
+  return movedVal >= 3 && (movedVal - capVal) >= 2 &&
+    maxAttacker > 0 && maxAttacker <= movedVal - 2 &&
+    (defenders === 0 || maxAttacker === 1);
+}
+// How forcing / attacking is the continuation after a candidate move? Counts
+// our checks, attacks on the enemy king zone and captures in the first few
+// plies of the engine's own PV. Used to rank sound sacrifices by attack value
+// (never to justify an unsound one).
+function brilliantAttackScore(boardBefore, side, uci, pvAfter) {
+  if (!boardBefore || !side || !uci) return 0;
+  let b = applyUci(boardBefore, uci);
+  const pv = pvAfter || [];
+  let score = 0;
+  for (let i = 0; i < Math.min(5, pv.length); i++) {
+    const m = pv[i];
+    if (!m || m.length < 4) break;
+    const F = sqToRC(m.slice(0, 2)), T = sqToRC(m.slice(2, 4));
+    const p = b[F.r] && b[F.r][F.f];
+    if (!p) break;
+    const mover = pieceColor(p);
+    const target = b[T.r] && b[T.r][T.f];
+    const isCapture = !!target && pieceColor(target) !== mover;
+    const isEp = p.toLowerCase() === 'p' && F.f !== T.f && !target;
+    const after = applyUci(b, m);
+    const givesCheck = isInCheck(after, oppColor(mover));
+    if (mover === side) {
+      if (givesCheck) score += 1.0;
+      if ((isCapture || isEp) && (target ? (PIECE_VALUE[target.toLowerCase()] || 0) : 1) >= 3) score += 0.35;
+      const king = findKing(b, oppColor(side));
+      if (king) {
+        const atk = attackSquares(after, T.r, T.f);
+        if (atk.some(s => Math.abs(s.r - king.r) <= 1 && Math.abs(s.f - king.f) <= 1)) score += 0.40;
+      }
+    } else if (givesCheck && p.toLowerCase() === 'k') {
+      score += 0.20; // opponent forced to respond with the king
+    }
+    b = after;
+  }
+  return Math.min(4, score);
+}
+// Choose a "brilliant path" from one deep MultiPV search: find the strongest
+// move that satisfies the published Brilliant criteria (best/nearly best,
+// genuine piece sacrifice or en prise, not from an already completely winning
+// position, and not leaving a bad position), AND does not give back the eval
+// relative to the position before the move. Among qualifying lines prefer the
+// biggest sound sacrifice with the most forcing attacking follow-up. If no
+// sound sacrifice exists, play the strongest attacking engine move — NEVER a
+// stronger attacking engine move — NEVER a random or unsound sacrifice.
+// opts: {boardBefore, side, candidates: [{uci, scoreWhite, pv}], beforeScoreWhite, rating}
+// returns {uci, scoreWhite, pv, brilliant, sacrifice, enPrise, attack, badge, epLoss, rankScore}
+function brilliantPickMove(opts) {
+  const o = opts || {};
+  const board = o.boardBefore, side = o.side;
+  const lines = (o.candidates || []).filter(l => l && l.uci && l.uci.length >= 4 && l.scoreWhite);
+  if (!lines.length || !board || !side) return null;
+  const rating = o.rating == null ? 1200 : (Number(o.rating) || 1200);
+  const seen = new Map();
+  for (const l of lines) {
+    const cur = seen.get(l.uci);
+    const p = scoreForColor(l.scoreWhite, side);
+    const cp = cur ? scoreForColor(cur.scoreWhite, side) : null;
+    if (!cur || (p != null && (cp == null || p > cp))) seen.set(l.uci, l);
+  }
+  const scored = [];
+  for (const l of seen.values()) {
+    const pov = scoreForColor(l.scoreWhite, side);
+    if (pov == null) continue;
+    scored.push({ uci: l.uci, scoreWhite: l.scoreWhite,
+      pv: Array.isArray(l.pv) && l.pv.length ? l.pv : [l.uci], pov });
+  }
+  if (!scored.length) return null;
+  scored.sort((a, b) => b.pov - a.pov);
+  const best = scored[0];
+  const bestEp = expectedPoints(best.scoreWhite, side);
+  if (bestEp == null) return null;
+  const beforeScore = o.beforeScoreWhite || null;
+  const beforePov = beforeScore ? scoreForColor(beforeScore, side) : null;
+  const beforeEp = beforeScore ? expectedPoints(beforeScore, side) : null;
+  const winningBar = rating < 1200 ? 0.95 : rating < 1800 ? 0.92 : 0.89;
+  const completelyWinning = bestEp >= winningBar;
+  let bestBrilliant = null, fallback = null;
+  for (let i = 0; i < scored.length; i++) {
+    const it = scored[i];
+    const pvAfter = it.pv.slice(1);
+    const sacrifice = moveSacrificesMaterial(board, it.uci, pvAfter);
+    const enPrise = brilliantEnPrise(board, side, it.uci, pvAfter);
+    const attack = brilliantAttackScore(board, side, it.uci, pvAfter);
+    const badge = classifyMove({
+      mover: side, bestScoreWhite: best.scoreWhite, playedScoreWhite: it.scoreWhite,
+      secondScoreWhite: scored[1] ? scored[1].scoreWhite : null,
+      playedIsBest: i === 0, sacrifice, enPrise, rating,
+    });
+    if (!badge) continue;
+    const playedEp = expectedPoints(it.scoreWhite, side);
+    // The sacrifice must keep at least equal chances AND not give back the
+    // advantage the position had before this move (small engine-noise margin).
+    const holdsAdvance = beforeEp == null ? true : playedEp >= Math.min(bestEp, beforeEp) - 0.02;
+    const notWorsePov = beforePov == null ? true : it.pov >= beforePov - 0.15;
+    const brilliant = !completelyWinning && badge.kind === 'brilliant' &&
+      playedEp >= 0.45 && holdsAdvance && notWorsePov && (sacrifice >= 2 || enPrise);
+    const rankScore = it.pov * 10 - badge.epLoss * 35 + attack * 0.12;
+    const cand = { uci: it.uci, scoreWhite: it.scoreWhite, pv: it.pv,
+      sacrifice, enPrise, attack, badge, epLoss: badge.epLoss,
+      brilliant: !!brilliant, rankScore };
+    if (!fallback || rankScore > fallback.rankScore) fallback = cand;
+    if (brilliant) {
+      const bScore = rankScore + 1.5 + Math.min(6, sacrifice) * 0.18 +
+        attack * 0.45 + (beforePov == null ? 0 : Math.max(0, it.pov - beforePov) * 0.15);
+      if (!bestBrilliant || bScore > bestBrilliant.brilliantScore) {
+        bestBrilliant = Object.assign({}, cand, { brilliantScore: bScore });
+      }
+    }
+  }
+  return bestBrilliant || fallback;
+}
 // ==== PURE-CHESS-END ====
 
 /* ============================ STYLES (Chess.com-style glossy glass) ============================ */
@@ -2687,6 +2838,12 @@ const STYLES = `
     box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 0 10px rgba(240,180,90,.45);
   }
   .cc-ap-label.beast-label { color: #ffce85; }
+  /* Brilliant mode gets a gold spark so the sacrifice hunter reads distinctly */
+  .cc-switch.brilliant input:checked + .track {
+    background: linear-gradient(180deg, #ffe27a, #d4a12a);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.5), 0 0 10px rgba(255,214,90,.45);
+  }
+  .cc-ap-label.brilliant-label { color: #ffe08a; }
 
   .cc-depth-control { margin: 4px 0 14px; transition: opacity .15s ease; }
   .cc-depth-control.cc-disabled { opacity: .55; } /* dimmed in Fast mode, but STILL draggable (dragging it disables Fast mode) */
@@ -3076,6 +3233,17 @@ function createPanelHTML() {
 
       <div class="cc-autoplay">
         <span class="cc-ap-text">
+          <span class="cc-ap-label brilliant-label">Brilliant mode</span>
+          <span class="cc-ap-status" id="cc-brilliant-status">${brilliantModeEnabled ? 'On — sound sacrifices, Brilliant (!!) hunting' : 'Off'}</span>
+        </span>
+        <label class="cc-switch brilliant" title="Attack with sound piece sacrifices: searches deep MultiPV and only plays sacrifices that grade Brilliant (!!) and keep or improve the position">
+          <input type="checkbox" id="cc-brilliant-toggle" ${brilliantModeEnabled ? 'checked' : ''}>
+          <span class="track"></span>
+        </label>
+      </div>
+
+      <div class="cc-autoplay">
+        <span class="cc-ap-text">
           <span class="cc-ap-label">Human mode</span>
           <span class="cc-ap-status" id="cc-human-status">${humanModeEnabled ? 'On — plays like ~' + humanElo : 'Off'}</span>
         </span>
@@ -3212,9 +3380,11 @@ function updateBadges() {
   }
   const title = document.getElementById('cc-best-title');
   if (title) title.textContent = isYourTurn()
-    ? (humanModeEnabled && S.mode === 'game'
-        ? 'Human move (~' + humanElo + ') — and why'
-        : S.mode === 'game' ? 'Your best move — and why' : 'Puzzle solution — and why')
+    ? (brilliantModeEnabled && S.mode === 'game'
+        ? 'Brilliant path (!!) — and why'
+        : humanModeEnabled && S.mode === 'game'
+          ? 'Human move (~' + humanElo + ') — and why'
+          : S.mode === 'game' ? 'Your best move — and why' : 'Puzzle solution — and why')
     : (S.mode === 'game' ? 'Opponent to move — waiting for their move' : 'Bot to move — waiting for their move');
   // Never present the opponent's engine move as the headline suggestion:
   // while it is not our turn the main slot waits (the predicted reply card
@@ -4034,6 +4204,10 @@ function maybeAutoplay() {
   S.playScheduledFor = key;
   console.log('[ChessCheat] Autoplay scheduled:', uci, '(' + S.mode + ')');
   let delay = S.mode === 'puzzle-rush' ? 150 : S.mode === 'puzzle' ? 250 : 800;
+  if (brilliantModeEnabled && S.mode === 'game') {
+    // Calculation beat for a forcing sacrifice (varied, never lockstep).
+    delay = 450 + Math.round(Math.random() * 650);
+  }
   if (humanModeEnabled && S.mode === 'game') {
     // Human think time: varies with the position and the move, never instant.
     // Complexity = how many engine candidates are near-equal (more choices
@@ -4411,8 +4585,8 @@ function engineCandidateUrls() {
         urls.push({ url: chrome.runtime.getURL('engine/sf19-lite.js'), timeout: 9000, tier: 'sf19' });
     } catch (e) {}
   };
-  if (beastModeEnabled || humanModeEnabled) {
-    // BEAST candidates (raced in parallel by initEngine, early exit):
+  if (beastModeEnabled || humanModeEnabled || brilliantModeEnabled) {
+    // BEAST / BRILLIANT candidates (raced in parallel by initEngine, early exit):
     //  - SF19 tier: the bundled Stockfish 19 NNUE (hosted via the engine-host
     //    iframe — content scripts cannot construct extension-URL workers),
     //    plus Chess.com's SF19 *lite-single* builds (same-origin with the
@@ -4465,12 +4639,12 @@ function sendEngineOptions(w) {
   w.postMessage('setoption name UCI_LimitStrength value false');
   w.postMessage('setoption name UCI_Elo value 3500');
   w.postMessage('setoption name Skill Level value 20');
-  w.postMessage('setoption name Hash value ' + (beastModeEnabled ? 256 : 128));
+  w.postMessage('setoption name Hash value ' + ((beastModeEnabled || brilliantModeEnabled) ? 256 : 128));
   w.postMessage('setoption name Threads value 1');
   // Human Mode uses a wider MultiPV list so the picker can choose between
   // several human-plausible alternatives and mild errors instead of being
   // forced into the only (often catastrophic) non-best line.
-  w.postMessage('setoption name MultiPV value ' + (humanModeEnabled ? 10 : 6));
+  w.postMessage('setoption name MultiPV value ' + (brilliantModeEnabled ? 12 : humanModeEnabled ? 10 : 6));
   w.postMessage('isready');
 }
 
@@ -4670,7 +4844,7 @@ async function initEngine() {
     });
   });
   let engineReady = null;
-  if (beastModeEnabled || humanModeEnabled) {
+  if (beastModeEnabled || humanModeEnabled || brilliantModeEnabled) {
     engineReady = await raceCandidates(candidates.filter(c => c.tier === 'sf19'));
     if (!engineReady) engineReady = await raceCandidates(candidates.filter(c => c.tier !== 'sf19'));
   } else {
@@ -4807,8 +4981,11 @@ function startSearch() {
   // table on every move is a silent multi-second stall.
   sendEngineOptions(engine);
   engine.postMessage('position fen ' + fen);
-  const searchClocks = humanModeEnabled && S.mode === 'game' ? readClocks() : null;
-  const goCmd = buildGoCommand({ fast: fastModeEnabled, beast: beastModeEnabled, human: humanModeEnabled, mode: S.mode, autoplay: autoplayEnabled, depth: effectiveDepth(), myTimeMs: searchClocks ? searchClocks.mineMs : null });
+  const searchClocks = (humanModeEnabled || brilliantModeEnabled) && S.mode === 'game' ? readClocks() : null;
+  const goCmd = buildGoCommand({ fast: fastModeEnabled, beast: beastModeEnabled,
+    human: humanModeEnabled, brilliant: brilliantModeEnabled,
+    mode: S.mode, autoplay: autoplayEnabled, depth: effectiveDepth(),
+    myTimeMs: searchClocks ? searchClocks.mineMs : null });
   engine.postMessage(goCmd);
   console.log('[ChessCheat] Analyzing', fen, '|', goCmd);
 
@@ -4948,6 +5125,26 @@ function finishAnalysis(bestMove) {
         else { pickedScoreWhite = null; S.livePv = [bestMove]; }
       }
     }
+  } else if (brilliantModeEnabled && S.mode === 'game' && S.liveLines &&
+             isYourTurn() && candLinesAll.length > 1) {
+    // Brilliant mode: from the SAME deep MultiPV search, choose a sound piece
+    // sacrifice that satisfies the published Brilliant criteria, keeps/improves
+    // the evaluation and has the most forcing attacking continuation. No
+    // random or unsound sacrifices: if none qualifies, take the best attack.
+    const bp = brilliantPickMove({
+      boardBefore: S.board, side: S.sideToMove, candidates: candLinesAll,
+      beforeScoreWhite: prevScoreWhite, rating: 1200,
+    });
+    if (bp && bp.uci) {
+      bestMove = bp.uci;
+      pickedScoreWhite = bp.scoreWhite || scoreWhite;
+      S.livePv = (bp.pv && bp.pv.length) ? bp.pv : [bestMove];
+      console.log('[ChessCheat] Brilliant mode:', bestMove,
+        '| brilliant', bp.brilliant, '| sacrifice', bp.sacrifice,
+        '| attack', bp.attack.toFixed(2), '| epLoss', bp.epLoss.toFixed(3),
+        '| grade', bp.badge ? bp.badge.label : '?',
+        '| engine best was', engineBestMove);
+    }
   }
   S.analysis = {
     fenPart: S.fenPart, sideToMove: S.sideToMove, bestMove,
@@ -4972,6 +5169,15 @@ function finishAnalysis(bestMove) {
   // applyHighlights/renderHighlightBoxes too). The predicted-reply card below
   // still shows YOUR next move from the engine line.
   const mainTurn = yourTurn && (S.mode === 'game' || S.turnConfirmed);
+  if (brilliantModeEnabled && S.mode === 'game' && mainTurn) {
+    const sacAmt = moveSacrificesMaterial(boardBefore, bestMove, (S.analysis.pv || []).slice(1));
+    if (sacAmt >= 2) {
+      main.points.unshift('Attacking sacrifice: gives up ' + sacAmt +
+        ' pawns of material for a forcing initiative — the engine line keeps or improves the position.');
+    } else if (main.points.length) {
+      main.points.push('No sound sacrifice is available here, so this keeps the strongest attacking line.');
+    }
+  }
   if (bestEl) {
     if (mainTurn) {
       bestEl.textContent = bestMove.slice(0, 2) + ' → ' + bestMove.slice(2, 4) + (bestMove[4] ? '=' + bestMove[4].toUpperCase() : '');
@@ -5498,6 +5704,8 @@ function initialize() {
   const fastStatus = document.getElementById('cc-fast-status');
   const beastToggle = document.getElementById('cc-beast-toggle');
   const beastStatus = document.getElementById('cc-beast-status');
+  const brilliantToggle = document.getElementById('cc-brilliant-toggle');
+  const brilliantStatus = document.getElementById('cc-brilliant-status');
   const humanToggle = document.getElementById('cc-human-toggle');
   const humanStatus = document.getElementById('cc-human-status');
   const humanEloInput = document.getElementById('cc-human-elo');
@@ -5523,6 +5731,10 @@ function initialize() {
         ? 'On — SF19 NNUE, 2.5s/move'
         : 'On — SF19 NNUE, 5s/move')
       : 'Off — use Fast or depth';
+    if (brilliantToggle) brilliantToggle.checked = brilliantModeEnabled;
+    if (brilliantStatus) brilliantStatus.textContent = brilliantModeEnabled
+      ? 'On — sound sacrifices, Brilliant (!!) hunting'
+      : 'Off';
     if (humanToggle) humanToggle.checked = humanModeEnabled;
     if (humanStatus) humanStatus.textContent = humanModeEnabled
       ? 'On — plays like ~' + humanElo + ', mistakes included'
@@ -5538,16 +5750,19 @@ function initialize() {
     // dimmed; dragging it switches those modes off (see slider handler), so
     // it can never feel "stuck" — the previous disabled+pointer-events:none
     // combo is exactly what made it immovable.
-    if (depthControl) depthControl.classList.toggle('cc-disabled', fastModeEnabled || beastModeEnabled || humanModeEnabled);
+    if (depthControl) depthControl.classList.toggle('cc-disabled',
+      fastModeEnabled || beastModeEnabled || humanModeEnabled || brilliantModeEnabled);
     if (depthDisplay) depthDisplay.textContent =
-      humanModeEnabled ? 'Human' : beastModeEnabled ? 'Beast' : fastModeEnabled ? 'Fast' : String(globalDepth);
-    if (engineLabel) engineLabel.textContent = humanModeEnabled
-      ? 'Stockfish · Human mode (~' + humanElo + ', sampled from top lines)'
-      : beastModeEnabled
-        ? 'Stockfish 19 NNUE · Beast mode (max Elo)'
-        : fastModeEnabled
-          ? 'Stockfish · Fast mode (max Elo, time-limited)'
-          : 'Stockfish · max Elo · depth ' + globalDepth;
+      brilliantModeEnabled ? 'Brilliant' : humanModeEnabled ? 'Human' : beastModeEnabled ? 'Beast' : fastModeEnabled ? 'Fast' : String(globalDepth);
+    if (engineLabel) engineLabel.textContent = brilliantModeEnabled
+      ? 'Stockfish 19 NNUE · Brilliant mode (sound sacrifices, attacking lines)'
+      : humanModeEnabled
+        ? 'Stockfish · Human mode (~' + humanElo + ', sampled from top lines)'
+        : beastModeEnabled
+          ? 'Stockfish 19 NNUE · Beast mode (max Elo)'
+          : fastModeEnabled
+            ? 'Stockfish · Fast mode (max Elo, time-limited)'
+            : 'Stockfish · max Elo · depth ' + globalDepth;
   }
 
   toggleBtn.addEventListener('click', async () => {
@@ -5566,7 +5781,7 @@ function initialize() {
 
   if (fastToggle) fastToggle.addEventListener('change', (e) => {
     fastModeEnabled = e.target.checked;
-    if (fastModeEnabled) { beastModeEnabled = false; humanModeEnabled = false; } // modes are exclusive
+    if (fastModeEnabled) { beastModeEnabled = false; humanModeEnabled = false; brilliantModeEnabled = false; } // modes are exclusive
     saveSettings();
     syncFastUI();
     if (hackRunning && S.fenPart) requestAnalysis(); // re-analyse with new budget
@@ -5575,7 +5790,7 @@ function initialize() {
   if (humanToggle) humanToggle.addEventListener('change', (e) => {
     humanModeEnabled = e.target.checked;
     if (humanModeEnabled) {
-      fastModeEnabled = false; beastModeEnabled = false; // Human supersedes both
+      fastModeEnabled = false; beastModeEnabled = false; brilliantModeEnabled = false; // Human supersedes both
       if (!S.humanStyle) S.humanStyle = humanNewStyle();
     }
     saveSettings();
@@ -5592,7 +5807,7 @@ function initialize() {
 
   if (beastToggle) beastToggle.addEventListener('change', async (e) => {
     beastModeEnabled = e.target.checked;
-    if (beastModeEnabled) { fastModeEnabled = false; humanModeEnabled = false; } // Beast supersedes Fast/Human
+    if (beastModeEnabled) { fastModeEnabled = false; humanModeEnabled = false; brilliantModeEnabled = false; } // Beast supersedes Fast/Human
     saveSettings();
     syncFastUI();
     if (!hackRunning || !S.fenPart) return;
@@ -5608,6 +5823,24 @@ function initialize() {
     }
   });
 
+  if (brilliantToggle) brilliantToggle.addEventListener('change', async (e) => {
+    brilliantModeEnabled = e.target.checked;
+    if (brilliantModeEnabled) {
+      fastModeEnabled = false; beastModeEnabled = false; humanModeEnabled = false; // Brilliant supersedes all
+    }
+    saveSettings();
+    syncFastUI();
+    if (!hackRunning || !S.fenPart) return;
+    if (brilliantModeEnabled) {
+      if (brilliantStatus) brilliantStatus.textContent = 'On — loading Stockfish 19 NNUE…';
+      const ok = await initEngine();
+      if (ok) requestAnalysis();
+      else if (brilliantStatus) brilliantStatus.textContent = 'Engine reload failed — press Stop, then Start';
+    } else {
+      requestAnalysis();
+    }
+  });
+
   slider.addEventListener('input', (e) => {
     // Manually choosing a depth means "search to this depth" — that IS
     // Balanced mode, so dragging the slider turns Fast/Beast mode off (and
@@ -5615,6 +5848,7 @@ function initialize() {
     if (fastModeEnabled) fastModeEnabled = false;
     if (beastModeEnabled) beastModeEnabled = false;
     if (humanModeEnabled) humanModeEnabled = false;
+    if (brilliantModeEnabled) brilliantModeEnabled = false;
     globalDepth = parseInt(e.target.value, 10);
     depthDisplay.textContent = globalDepth;
     fill.style.width = (globalDepth / 40 * 100) + '%';
