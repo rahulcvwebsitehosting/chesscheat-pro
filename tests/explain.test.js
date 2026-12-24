@@ -337,10 +337,46 @@ const won = brilliantPickMove({ boardBefore: greekBoard, side: 'w', candidates: 
   beforeScoreWhite: { cp: 8.0 }, rating: 1200 });
 check('brilliant: no pointless sacrifice in an already completely winning position',
   won && won.uci === 'c3d5' && !won.brilliant, JSON.stringify(won && { uci: won.uci, brilliant: won.brilliant }));
-check('brilliant go command: 5s game (2.5s rush, 700ms bullet), depth 60',
-  brilliantMovetimeMs('game') === 5000 && brilliantMovetimeMs('game', 60000) === 700 &&
-  brilliantMovetimeMs('game', 12000) === 350 && brilliantMovetimeMs('puzzle-rush') === 2500 &&
-  buildGoCommand({ brilliant: true, mode: 'game' }) === 'go depth 60 movetime 5000');
+check('brilliant go command: 8s game (4s rush, 800ms bullet), depth 60',
+  brilliantMovetimeMs('game') === 8000 && brilliantMovetimeMs('game', 60000) === 800 &&
+  brilliantMovetimeMs('game', 12000) === 350 && brilliantMovetimeMs('puzzle-rush') === 4000 &&
+  buildGoCommand({ brilliant: true, mode: 'game' }) === 'go depth 60 movetime 8000');
+// v5.2: more sound brilliants via wider Good-or-better sacrifice tolerance
+// (0.05 EP instead of 0.02) and a broader genuine en-prise definition.
+const offerBoard = parseBoard('6k1/8/4n3/8/8/2P5/8/3QK3');
+check('brilliant: en prise detects a queen offered to a cheaper knight even when pawn-defended',
+  brilliantEnPrise(offerBoard, 'w', 'd1d4', []) === true);
+check('brilliant: default grading still rejects a 0.04 EP loss sacrificial move, Brilliant mode accepts it',
+  (() => {
+    const cmStrict = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 },
+      playedScoreWhite: { cp: 0.02 }, playedIsBest: false, sacrifice: 0, enPrise: true, rating: 1000 });
+    const cmBrilliant = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 },
+      playedScoreWhite: { cp: 0.02 }, playedIsBest: false, sacrifice: 0, enPrise: true,
+      rating: 1000, epTolerance: 0.05 });
+    return cmStrict && cmStrict.kind !== 'brilliant' && cmBrilliant && cmBrilliant.kind === 'brilliant';
+  })());
+// Real SF19 depth-20 MultiPV lines: Fried Liver knight sac + deeper Greek Gift.
+const friedBoard = parseBoard('r1bqkb1r/ppp1pppp/8/3n2N1/2B5/8/PPPP1PPP/RNBQK2R');
+const friedLines = [
+  { uci: 'd1f3', scoreWhite: { cp: 7.79 },
+    pv: 'd1f3 c8e6 b1c3 c7c6 g5e6 f7e6 c3e4 g7g6 e1g1 f8g7 d2d3 h8f8'.split(' ') },
+  { uci: 'g5f7', scoreWhite: { cp: 7.78 },
+    pv: 'g5f7 e8f7 d1f3 f7e8 c4d5 d8d7 d2d3 d7f5 c1e3 g7g5 b1d2 g5g4'.split(' ') },
+];
+const fp = brilliantPickMove({ boardBefore: friedBoard, side: 'w', candidates: friedLines,
+  beforeScoreWhite: { cp: 7.0 }, rating: 1000, epTolerance: 0.05 });
+check('brilliant: Fried Liver 6.Nxf7 knight sac is chosen and grades Brilliant (!!)',
+  fp && fp.uci === 'g5f7' && fp.brilliant && fp.badge && fp.badge.kind === 'brilliant' &&
+  fp.sacrifice >= 2 && fp.scoreWhite.cp > 7.5, JSON.stringify(fp && { uci: fp.uci, sac: fp.sacrifice, badge: fp.badge }));
+const greekDeep = [
+  { uci: 'c3d5', scoreWhite: { cp: 3.93 }, pv: greekLines[0].pv },
+  { uci: 'd3h7', scoreWhite: { cp: 3.25 }, pv: greekLines[1].pv },
+];
+const gdp = brilliantPickMove({ boardBefore: greekBoard, side: 'w', candidates: greekDeep,
+  beforeScoreWhite: { cp: 3.0 }, rating: 1000, epTolerance: 0.05 });
+check('brilliant: Good-or-better (<=0.05 EP) tolerance surfaces the Greek Gift even when a quiet line scores higher',
+  gdp && gdp.uci === 'd3h7' && gdp.brilliant && gdp.epLoss > 0.02 && gdp.epLoss <= 0.05,
+  JSON.stringify(gdp && { uci: gdp.uci, epLoss: gdp.epLoss, badge: gdp.badge }));
 
 // Great: the only good move (every alternative gives up real EP).
 cm = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 }, secondScoreWhite: { cp: -1.2 }, playedScoreWhite: { cp: 0.5 }, playedIsBest: true, sacrifice: 0, rating: 1200 });

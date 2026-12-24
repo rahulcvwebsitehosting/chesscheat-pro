@@ -885,3 +885,52 @@ move farming bot."*
   badge `Brilliant (!!) at h7` (same-search depth 15).
 - Regression: `npm test`, `npm run test:human`, `npm run check`,
   `human-e2e.js` multi-move cycle PASS, `castle-e2e.js` 10/10 PASS.
+
+### 10.7 More sound brilliants (v5.2.0)
+
+Requested: *"Make bot much better i need many more brilliant moves from it."*
+
+Why v5.1 missed real brilliants: (1) `epLoss <= 0.02` rejected sound
+attacking sacrifices that were 0.03-0.05 expected points behind the engine's
+quiet top choice - still "Good" or better by Chess.com's table, and often
+the only move that creates real practical problems; (2) `enPrise` only counted
+an offer when the piece was undefended or attacked by a pawn, missing genuine
+queen/rook offers to a cheaper knight/bishop defended by a pawn; (3) a
+strict pre-move eval gate and a 0.92 "completely winning" bar discarded
+strong attacking positions; (4) MultiPV 12 / 5s simply did not show enough
+sacrificial lines.
+
+What changed:
+- **Mode-aware nearly-best window:** `classifyMove` accepts `epTolerance`
+  (default 0.02, unchanged for ordinary grading). Brilliant mode passes 0.05
+  (Good-or-better) in both the picker and badge grading, so sound sacrifices
+  within half a pawn's win-chance of best earn **Brilliant (!!)** instead of
+  being rejected. Non-Brilliant modes still use the published 0.02 window.
+- **Broader genuine en prise:** both `brilliantEnPrise` and
+  `moveSacrificeInfo` now flag a piece offered to a cheaper attacker
+  (`maxAttacker <= movedValue - 2`, `movedValue - capturedValue >= 2`) when
+  our cheapest defender cannot profitably punish the capture
+  (`minDefender <= maxAttacker` or undefended). Equal-value exchanges still
+  never qualify (the `Nf3 ...Bxf3 Qxf3` regression stays Best, not Brilliant).
+- **Deeper/wider search:** `MultiPV 20`, `go depth 60 movetime 8000` in games
+  (4000 Puzzle Rush, 6000 Puzzles, 800/350ms bullet), 256MB hash.
+- **Calibration:** brilliant grading uses rating 1000 (completely-winning bar
+  0.95 instead of 0.92), pre-move eval tolerance raised to 0.05 EP / 0.35
+  pawns (engine-noise margin), and a `brilliantAttackScore >= 0.30` follow-up
+  requirement so picks remain forcing/attacking rather than dry offers.
+
+Measured before/after on real SF19 depth-20 MultiPV probe lines:
+- Greek Gift (`r1bqr1k1/...`, best `Nxd5 +3.93`, `Bxh7+ +3.25`, epLoss 0.042):
+  v5.1 strict 0.02 rejected it at depth 20; v5.2 picks `d3h7`,
+  `Brilliant (!!)`, sacrifice 2, attack 2.80, eval +3.25 (better position).
+- Fried Liver (`r1bqkb1r/...`, best `Qf3 +7.79`, `Nxf7 +7.78`, epLoss 0.001):
+  v5.1's 0.92 completely-winning bar rejected it; v5.2 picks `g5f7`,
+  `Brilliant (!!)`, sacrifice 2, attack 2.15, eval +7.78.
+- **2/2 tactical positions now produce sound Brilliant sacrifices** (vs 0/2
+  under the old thresholds at depth 20), with no regression on unsound
+  sacrifices or already-completely-winning positions.
+
+Verification: `npm test` (new 0.05 tolerance, broad en prise, Fried Liver and
+deep Greek Gift regressions), `npm run test:human`, `npm run check` all pass;
+Chrome E2E `brilliant-e2e.js` 6/6 PASS on **both** Greek Gift `d3h7` and Fried
+Liver `g5f7` (actual `Brilliant (!!)` badges at h7 / f7 and autoplay).

@@ -616,13 +616,13 @@ function humanMovetimeMs(mode, myTimeMs) {
 // follow-up tactics; 5s in normal games (2.5s in Puzzle Rush), shortened on
 // 1-minute bullet clocks so the whole game still fits on the clock.
 function brilliantMovetimeMs(mode, myTimeMs) {
-  if (mode === 'puzzle-rush') return 2500;
-  if (mode === 'puzzle') return 4000;
+  if (mode === 'puzzle-rush') return 4000;
+  if (mode === 'puzzle') return 6000;
   if (mode === 'game' && myTimeMs != null) {
     if (myTimeMs < 15000) return 350;
-    if (myTimeMs <= 75000) return 700;
+    if (myTimeMs <= 75000) return 800;
   }
-  return 5000;
+  return 8000;
 }
 // Build the UCI `go` command. Fast/Beast/Brilliant: high depth CAP + movetime
 // budget (the budget is the real limiter; the cap only guards quiet positions).
@@ -2549,7 +2549,12 @@ function classifyMove(opts) {
   const cpLoss = (bestPov == null || playedPov == null)
     ? null : Math.max(0, bestPov - playedPov);
   const rating = opts.rating == null ? 1200 : (Number(opts.rating) || 1200);
-  const nearlyBest = !!opts.playedIsBest || epLoss <= 0.02;
+  // Published grades keep the 0.02 EP window for Best/Excellent. Brilliant
+  // mode widens ONLY the nearly-best window for genuine sacrifices to 0.05 EP
+  // (Good-or-better), the way commentators call a sound attacking piece offer
+  // brilliant even when Stockfish prefers a quiet move by a few centipawns.
+  const epsTol = opts.epTolerance != null ? opts.epTolerance : 0.02;
+  const nearlyBest = !!opts.playedIsBest || epLoss <= epsTol;
   const sacrifice = opts.sacrifice || 0;
   const isSacrifice = sacrifice >= 2 || !!opts.enPrise;
   // Chess.com: a Brilliant move must not come from a position that is already
@@ -2598,11 +2603,13 @@ function brilliantEnPrise(boardBefore, side, uci, pvAfter) {
   const capVal = captured ? (PIECE_VALUE[captured.toLowerCase()] || 0) : 0;
   const attackers = attackedBy(after, T.r, T.f, oppColor(side))
     .map(p => PIECE_VALUE[p.toLowerCase()] || 0);
-  const defenders = attackedBy(after, T.r, T.f, side).length;
+  const defenders = attackedBy(after, T.r, T.f, side)
+    .map(p => PIECE_VALUE[p.toLowerCase()] || 0);
+  const minDefender = defenders.length ? Math.min.apply(null, defenders) : 99;
   const maxAttacker = attackers.length ? Math.max.apply(null, attackers) : 0;
   return movedVal >= 3 && (movedVal - capVal) >= 2 &&
     maxAttacker > 0 && maxAttacker <= movedVal - 2 &&
-    (defenders === 0 || maxAttacker === 1);
+    (defenders.length === 0 || minDefender <= maxAttacker);
 }
 // How forcing / attacking is the continuation after a candidate move? Counts
 // our checks, attacks on the enemy king zone and captures in the first few
@@ -2655,7 +2662,8 @@ function brilliantPickMove(opts) {
   const board = o.boardBefore, side = o.side;
   const lines = (o.candidates || []).filter(l => l && l.uci && l.uci.length >= 4 && l.scoreWhite);
   if (!lines.length || !board || !side) return null;
-  const rating = o.rating == null ? 1200 : (Number(o.rating) || 1200);
+  const rating = o.rating == null ? 1000 : (Number(o.rating) || 1000);
+  const epTolerance = o.epTolerance != null ? o.epTolerance : 0.05;
   const seen = new Map();
   for (const l of lines) {
     const cur = seen.get(l.uci);
@@ -2690,16 +2698,18 @@ function brilliantPickMove(opts) {
     const badge = classifyMove({
       mover: side, bestScoreWhite: best.scoreWhite, playedScoreWhite: it.scoreWhite,
       secondScoreWhite: scored[1] ? scored[1].scoreWhite : null,
-      playedIsBest: i === 0, sacrifice, enPrise, rating,
+      playedIsBest: i === 0, sacrifice, enPrise, rating, epTolerance,
     });
     if (!badge) continue;
     const playedEp = expectedPoints(it.scoreWhite, side);
-    // The sacrifice must keep at least equal chances AND not give back the
-    // advantage the position had before this move (small engine-noise margin).
-    const holdsAdvance = beforeEp == null ? true : playedEp >= Math.min(bestEp, beforeEp) - 0.02;
-    const notWorsePov = beforePov == null ? true : it.pov >= beforePov - 0.15;
+    // The sacrifice must keep at least equal chances, not give back more than
+    // a small engine-noise margin vs the pre-move eval, and have a forcing
+    // attacking continuation (not a dry / random piece offer).
+    const holdsAdvance = beforeEp == null ? true : playedEp >= Math.min(bestEp, beforeEp) - 0.05;
+    const notWorsePov = beforePov == null ? true : it.pov >= beforePov - 0.35;
     const brilliant = !completelyWinning && badge.kind === 'brilliant' &&
-      playedEp >= 0.45 && holdsAdvance && notWorsePov && (sacrifice >= 2 || enPrise);
+      playedEp >= 0.45 && holdsAdvance && notWorsePov && attack >= 0.30 &&
+      (sacrifice >= 2 || enPrise);
     const rankScore = it.pov * 10 - badge.epLoss * 35 + attack * 0.12;
     const cand = { uci: it.uci, scoreWhite: it.scoreWhite, pv: it.pv,
       sacrifice, enPrise, attack, badge, epLoss: badge.epLoss,
@@ -3633,11 +3643,16 @@ function moveSacrificeInfo(lp, continuation) {
   // counts; equal-value attacks are ordinary trades, not sacrifices.
   const attackerValues = attackedBy(boardAfter, destRC.r, destRC.f, oppColor(lp.mover))
     .map(p => PIECE_VALUE[p.toLowerCase()] || 0);
-  const defenders = attackedBy(boardAfter, destRC.r, destRC.f, lp.mover).length;
+  const defenders = attackedBy(boardAfter, destRC.r, destRC.f, lp.mover)
+    .map(p => PIECE_VALUE[p.toLowerCase()] || 0);
+  const minDefender = defenders.length ? Math.min.apply(null, defenders) : 99;
   const maxAttackerValue = attackerValues.length ? Math.max.apply(null, attackerValues) : 0;
+  // Genuine en-prise offer: a cheaper enemy piece can win at least 2 pawns
+  // and our cheapest defender cannot profitably punish the capture (equal or
+  // lower value than the attacker). Equal-value trades never qualify.
   const enPrise = movedValue >= 3 && (movedValue - capturedValue) >= 2 &&
     maxAttackerValue > 0 && maxAttackerValue <= movedValue - 2 &&
-    (defenders === 0 || maxAttackerValue === 1);
+    (defenders.length === 0 || minDefender <= maxAttackerValue);
   return { sacrifice, enPrise };
 }
 
@@ -3682,7 +3697,8 @@ function gradeSameSearch(lp) {
     secondScoreWhite: cands[1] ? cands[1].scoreWhite : null,
     playedIsBest: hitIdx === 0 || !!lp.wasBest,
     sacrifice: info.sacrifice, enPrise: info.enPrise,
-    rating: humanModeEnabled ? humanElo : 1200,
+    rating: humanModeEnabled ? humanElo : (brilliantModeEnabled ? 1000 : 1200),
+    epTolerance: brilliantModeEnabled ? 0.05 : undefined,
   });
   if (!badge) return false;
   showGradedBadge(lp, badge, { sacrifice: info.sacrifice, enPrise: info.enPrise, sameSearch: true });
@@ -3706,7 +3722,8 @@ function gradeLastPlayedMove() {
     playedScoreWhite: S.analysis.scoreWhite,
     secondScoreWhite: null, playedIsBest: !!lp.wasBest,
     sacrifice: info.sacrifice, enPrise: info.enPrise,
-    rating: humanModeEnabled ? humanElo : 1200,
+    rating: humanModeEnabled ? humanElo : (brilliantModeEnabled ? 1000 : 1200),
+    epTolerance: brilliantModeEnabled ? 0.05 : undefined,
   });
   if (!badge) return;
   showGradedBadge(lp, badge, { sacrifice: info.sacrifice, enPrise: info.enPrise, sameSearch: false });
@@ -4644,7 +4661,7 @@ function sendEngineOptions(w) {
   // Human Mode uses a wider MultiPV list so the picker can choose between
   // several human-plausible alternatives and mild errors instead of being
   // forced into the only (often catastrophic) non-best line.
-  w.postMessage('setoption name MultiPV value ' + (brilliantModeEnabled ? 12 : humanModeEnabled ? 10 : 6));
+  w.postMessage('setoption name MultiPV value ' + (brilliantModeEnabled ? 20 : humanModeEnabled ? 10 : 6));
   w.postMessage('isready');
 }
 
@@ -5133,7 +5150,7 @@ function finishAnalysis(bestMove) {
     // random or unsound sacrifices: if none qualifies, take the best attack.
     const bp = brilliantPickMove({
       boardBefore: S.board, side: S.sideToMove, candidates: candLinesAll,
-      beforeScoreWhite: prevScoreWhite, rating: 1200,
+      beforeScoreWhite: prevScoreWhite, rating: 1000, epTolerance: 0.05,
     });
     if (bp && bp.uci) {
       bestMove = bp.uci;
