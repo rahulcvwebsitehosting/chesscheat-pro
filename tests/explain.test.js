@@ -3,11 +3,11 @@
 const fs = require('fs');
 const path = require('path');
 
-const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
+const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'chess-pure.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel};')();
-const { parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel } = api;
+const api = new Function(m[1] + '\nreturn {START_FEN_PART, parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, uciToSan, sansToUcis, chessComSpecialFlags, chessComAccuracy, chessComMoveAccuracy, moveSacrificeInfoPure, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel};')();
+const { START_FEN_PART, parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, uciToSan, sansToUcis, chessComSpecialFlags, chessComAccuracy, chessComMoveAccuracy, moveSacrificeInfoPure, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel } = api;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -1024,6 +1024,56 @@ check('style: personality knobs stay in sane human ranges',
   style.openingSeed >= 0 && style.openingSeed <= 1,
   JSON.stringify(style));
 
+
+// --- Chess.com Game Review parity helpers (Classification V2 + full game) ---
+check('SAN: uciToSan formats pawn, piece, castle, disambiguation and check',
+  uciToSan(start, 'e2e4') === 'e4' && uciToSan(start, 'g1f3') === 'Nf3' &&
+  uciToSan(start, 'e1g1') === 'O-O' &&
+  uciToSan(parseBoard('4k3/8/8/8/8/5N2/8/1N2K3'), 'b1d2') === 'Nbd2' &&
+  uciToSan(parseBoard('4k3/8/8/8/8/5N2/8/1N2K3'), 'f3d2') === 'Nfd2' &&
+  uciToSan(parseBoard('6k1/5ppp/8/8/8/8/8/4R1K1'), 'e1e8') === 'Re8#',
+  [uciToSan(start, 'e2e4'), uciToSan(start, 'g1f3'), uciToSan(start, 'e1g1')].join(' '));
+const sampleSans = ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5', 'O-O', 'Nf6', 'd3', 'O-O'];
+const parsedGame = sansToUcis(START_FEN_PART, sampleSans, { castling: 'KQkq' });
+check('SAN: sansToUcis replays a full game and round-trips every move',
+  parsedGame && parsedGame.ucis.length === 10 &&
+  parsedGame.ucis.join(' ') === 'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 e1g1 g8f6 d2d3 e8g8' &&
+  parsedGame.sans.join(' ') === sampleSans.join(' '),
+  JSON.stringify(parsedGame && { ucis: parsedGame.ucis, sans: parsedGame.sans }));
+check('SAN: illegal/ambiguous move list returns null (never fabricates a game)',
+  sansToUcis(START_FEN_PART, ['e4', 'e5', 'Qh8']) === null);
+check('Game Review V2: Tricky and Miss labels use the published special classes',
+  (() => {
+    const tr = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 },
+      playedScoreWhite: { cp: 0.12 }, playedIsBest: false, tricky: true });
+    const ms = classifyMove({ mover: 'w', bestScoreWhite: { cp: 2.5 },
+      playedScoreWhite: { cp: 0.0 }, playedIsBest: false, miss: true });
+    const normal = classifyMove({ mover: 'w', bestScoreWhite: { cp: 0.5 },
+      playedScoreWhite: { cp: 0.12 }, playedIsBest: false });
+    return tr && tr.kind === 'tricky' && tr.symbol === '!?' &&
+      ms && ms.kind === 'miss' && normal && normal.kind === 'good';
+  })());
+check('Game Review V2: special detector catches a missed win and rejects quiet retreats as Tricky',
+  (() => {
+    const miss = chessComSpecialFlags({ oppBlunder: true, bestEp: 0.82,
+      playedEp: 0.52, epLoss: 0.30, rating: 1400 });
+    const notTricky = chessComSpecialFlags({ boardBefore: start, uci: 'e2e4', side: 'w',
+      rating: 1400, epLoss: 0.03, bestEp: 0.55, playedEp: 0.52, bestUci: 'd2d4' });
+    return miss.miss === true && notTricky.tricky === false;
+  })());
+check('Game Review: accuracy is 100 for all-best play and drops with blunders',
+  (() => {
+    const perfect = chessComAccuracy(Array.from({ length: 20 }, () =>
+      ({ kind: 'best', epLoss: 0, winDrop: 0, accuracy: 100 })));
+    const sloppy = chessComAccuracy([
+      { kind: 'best', epLoss: 0, winDrop: 0, accuracy: 100 },
+      { kind: 'best', epLoss: 0, winDrop: 0, accuracy: 100 },
+      { kind: 'blunder', epLoss: 0.4, winDrop: 40, accuracy: 20 },
+      { kind: 'mistake', epLoss: 0.15, winDrop: 15, accuracy: 48 },
+    ]);
+    return perfect === 100 && sloppy < 75 && sloppy > 20 &&
+      chessComMoveAccuracy(0) === 100 && chessComMoveAccuracy(20) < chessComMoveAccuracy(5);
+  })());
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL TESTS PASSED');
 process.exit(failures ? 1 : 0);

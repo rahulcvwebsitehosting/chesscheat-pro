@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ChessCheat Pro",
-  "version": "5.2.0",
+  "version": "6.0.0",
   "icons": {
     "16": "icon.png",
     "48": "icon.png",
@@ -22,9 +22,12 @@
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
   },
+  "background": {
+    "service_worker": "background.js"
+  },
   "content_scripts": [
     {
-      "js": ["scripts/main.js"],
+      "js": ["scripts/chess-pure.js", "scripts/main.js"],
       "matches": [
         "https://www.chess.com/*",
         "https://chess.com/*"

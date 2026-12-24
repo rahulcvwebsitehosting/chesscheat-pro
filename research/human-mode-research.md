@@ -934,3 +934,65 @@ Verification: `npm test` (new 0.05 tolerance, broad en prise, Fried Liver and
 deep Greek Gift regressions), `npm run test:human`, `npm run check` all pass;
 Chrome E2E `brilliant-e2e.js` 6/6 PASS on **both** Greek Gift `d3h7` and Fried
 Liver `g5f7` (actual `Brilliant (!!)` badges at h7 / f7 and autoplay).
+
+### 10.8 v6.0.0 - Chess.com-style Game Review replica + "Analyze game" page
+
+Requested: *"The analysis is good but it's not a replica of chess.com's analysis
+is it possible to exactly replicate it as per chess.com like when I choose
+analysis in chess.com and our analysis it must match one to one. Also u add
+our own button of Analyze game where a page shd open with exact move per move
+analysis of our full game."*
+
+**Honest parity note:** a strict 1-to-1 match with Chess.com's server Game
+Review is **not possible** from a local browser extension. Chess.com's CAPS2
+accuracy formula, exact engine/tablebase settings, rating-dependent expected
+points curve and full opening book are proprietary (their own Help Center says
+CAPS2 is unpublished and even their own fast summary vs full Game Review can
+disagree on a move). What we *can* replicate faithfully is the published
+**Classification V2** Expected Points cutoffs and special classes, the badge
+set/colours, the accuracy/counts layout, and a uniform deep Stockfish 19
+analysis of every move with plain-English explanations. Grades are therefore
+an honest local replica, not byte-identical to Chess.com's private server.
+
+**Architecture changes**
+- Extracted the 128KB DOM-free pure logic from `scripts/main.js` into
+  `scripts/chess-pure.js`, loaded before `main.js` in `manifest.json` and by
+  `game-review.html`. Both the live panel and the full-game page call the
+  **same** `classifyMove`, `moveSacrificeInfoPure`, `explainMove`,
+  `expectedPoints` and opening-book functions — no grading drift.
+- Added Chess.com Classification V2's missing 2026 special classes:
+  `Tricky (!?)` (Good/Inaccuracy tactical trap or sacrifice that the engine's
+  best move is not, rating-scaled; retreats/simple recaptures excluded) and
+  `Miss (✕)` (opponent blundered and the best line was winning, but the played
+  move failed to convert). `chessComSpecialFlags` computes them from the
+  same-search data; `classifyMove` accepts `tricky` / `miss` flags.
+- Added `chessComMoveAccuracy` (published win%-drop curve) and
+  `chessComAccuracy` (category-shaped per-move scores blended with a
+  volatility-weighted mean + harmonic mean + multiple-blunder softening,
+  approximating CAPS2's 50-95 typical band), plus `uciToSan` and
+  `sansToUcis` to reconstruct exact UCI moves from Chess.com's SAN move list.
+- Added MV3 `background.js` service worker (`cc-open-review` message -> opens
+  `game-review.html#<payload>`), an **Analyze game** gold button in the panel,
+  and `collectGameData()` (SAN move list -> UCI, or observed UCI history from
+  move 1; reads player Elo from the page).
+- Added `game-review.html` + `game-review.js`: a dedicated Chess.com-style
+  Game Review page with a direct SF19 NNUE Worker, uniform deep search
+  (`MultiPV 8`, `go depth 20 movetime 1200`, plus targeted `searchmoves`
+  verification for played moves outside MultiPV so blunders are graded),
+  accuracy cards + badge counts for both sides, move table with badges/evals,
+  eval bar + clickable eval graph, board navigation (buttons, move clicks,
+  arrow keys, flip), colour filters (All/White/Black/Mine), and per-move
+  plain-English explanations. The worker is terminated when analysis completes.
+
+**Verification**
+- `npm test`: new tests for SAN formatting/disambiguation/mate, full-game SAN
+  round-trip, illegal-SAN rejection, Tricky/Miss classifiers, special detector,
+  and accuracy aggregation; all prior tests pass. `npm run test:human`,
+  `npm run check` pass.
+- Chrome E2E `game-review-e2e.js` **10/10 PASS**: direct review page completes
+  an 8-move game, renders 64 squares, 8 move rows, both accuracy scores,
+  badges (`📖`, `✓`, `★`), live eval bar/text (`+0.1`), click-to-explain
+  bullets; panel **Analyze game** button opens `game-review.html#...` with the
+  played game payload and completes its review; zero page exceptions.
+- Regressions: `castle-e2e.js` 10/10 PASS, `brilliant-e2e.js` 6/6 PASS,
+  `human-e2e.js` multi-move cycle PASS.

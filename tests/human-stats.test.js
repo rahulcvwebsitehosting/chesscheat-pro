@@ -13,7 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
+const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'chess-pure.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
 const api = new Function(m[1] + '\nreturn {parseBoard, applyUci, humanPickMove, humanSlipMoves, legalMoves, humanBandParams, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, humanFormUpdate, humanNewStyle};')();
