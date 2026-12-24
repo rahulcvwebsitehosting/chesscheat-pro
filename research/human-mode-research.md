@@ -1039,3 +1039,29 @@ Gift `d3h7` and Fried Liver `g5f7`: `Brilliant (!!)` badges, persistent
 `lastmove` highlights (`hl=2, hlLast=2` after the move), eval +2.7 → 74.1% /
 +7.4 → 93.9%, move landed in 6.0-6.6s. Regressions: `game-review-e2e.js`
 10/10, `castle-e2e.js` 10/10 PASS.
+
+### 10.10 v6.0.2 - Turbo Brilliant tempo + non-square board highlight robustness
+
+Follow-up report: *"Squares not highlighting and auto play takes too long in
+brilliant mode"* (user later confirmed a network issue was also involved).
+
+Extra hardening shipped anyway:
+- **Non-square board geometry:** `renderHighlightBoxes` and `renderMoveBadge`
+  previously skipped all overlays whenever `Math.abs(rect.height/8 -
+  rect.width/8) > 2`, which silently hid highlights on any Chess.com board
+  with a non-square container (coord gutters/borders/zoom). They now use
+  independent `cellX = rect.width/8`, `cellY = rect.height/8` and higher
+  z-index (`999998`) with outline+inset glow so squares stay visibly
+  highlighted on real layouts.
+- **Turbo Brilliant tempo:** `MultiPV 10`, `go depth 60 movetime 2500` in
+  games (1500 Rush, 3000 Puzzles, 500/300ms bullet), 160ms autoplay settle,
+  90-230ms beat and 14ms drag steps. Total move time ~3.4s (down from ~6s in
+  v6.0.1 and ~11s in v6.0.0) with no loss of brilliants on SF19 probes:
+  Greek Gift `Bxh7+` and Fried Liver `Nxf7` are both still chosen and graded
+  `Brilliant (!!)` at depth 16 / 2.5s.
+
+Verification: `npm test`, `npm run test:human`, `npm run check` pass; Chrome
+E2E `brilliant-e2e.js` **9/9 PASS on both Greek Gift and Fried Liver with a
+deliberately non-square board (94% height)**: `hl=2, hlLast=2` persistent
+highlights, `Brilliant (!!)` badges, eval +3.2 -> 76.2% / +7.2 -> 93.4%, move
+landed in 3.38s / 3.38s.

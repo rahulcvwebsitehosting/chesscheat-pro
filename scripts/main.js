@@ -375,16 +375,19 @@ const STYLES = `
   .cc-footer { display: flex; justify-content: space-between; gap: 8px; }
   #cc-live-depth { font-variant-numeric: tabular-nums; color: var(--cc-accent-light); }
 
-  .cheat-highlight { position: fixed; pointer-events: none; z-index: 900000; border-radius: 4px;
+  .cheat-highlight { position: fixed; pointer-events: none; z-index: 999998; border-radius: 4px;
     box-sizing: border-box; margin: 0; padding: 0; }
-  .cheat-highlight.from-square { background: rgba(129,182,76,.42) !important;
+  .cheat-highlight.from-square { background: rgba(129,182,76,.50) !important;
+    outline: 3px solid rgba(129,182,76,.98) !important; outline-offset: -3px;
     box-shadow: inset 0 0 0 3px rgba(129,182,76,.95) !important; }
-  .cheat-highlight.to-square { background: rgba(245,197,66,.42) !important;
+  .cheat-highlight.to-square { background: rgba(245,197,66,.50) !important;
+    outline: 3px solid rgba(245,197,66,.98) !important; outline-offset: -3px;
     box-shadow: inset 0 0 0 3px rgba(245,197,66,.95) !important; }
   /* Latest move on the board stays highlighted (like Chess.com), including
      while the next analysis is running, so squares never go blank. */
-  .cheat-highlight.lastmove { background: rgba(246,246,105,.28) !important;
-    box-shadow: inset 0 0 0 2px rgba(246,246,105,.55) !important; }
+  .cheat-highlight.lastmove { background: rgba(246,246,105,.34) !important;
+    outline: 3px solid rgba(246,246,105,.85) !important; outline-offset: -3px;
+    box-shadow: inset 0 0 0 2px rgba(246,246,105,.65) !important; }
   @keyframes spin { from { transform: rotate(0deg);} to { transform: rotate(360deg);} }
   .spin { animation: spin 1s linear infinite; }
   @media (prefers-reduced-motion: reduce) { .cc-panel, .cc-toggle, .cc-switch .track, .cc-switch .track::after, .cc-eval-fill { transition: none; } .cc-move-badge { animation: none; } }
@@ -1024,15 +1027,17 @@ function renderHighlightBoxes() {
   if (!boardEl) return;
   const rect = boardEl.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
-  const cell = rect.width / 8;
-  if (Math.abs(rect.height / 8 - cell) > 2) return; // mid-layout; skip this pass
+  // Chess.com's board container is not always pixel-square (coord gutters,
+  // borders, scaling). Use independent cell width/height instead of skipping
+  // highlights whenever height/8 != width/8.
+  const cellX = rect.width / 8, cellY = rect.height / 8;
   const ourTurn = isYourTurn() && (S.mode === 'game' || S.turnConfirmed);
   const last = S.lastMoveHighlight;
   const sug = (ourTurn && S.analysis && S.analysis.fenPart === S.fenPart)
     ? S.analysis.bestMove : null;
   if (!last && !sug) { clearHighlights(); return; }
   const sig = [last, sug, S.bottomColor,
-    Math.round(rect.left), Math.round(rect.top), Math.round(cell)].join('|');
+    Math.round(rect.left), Math.round(rect.top), Math.round(cellX), Math.round(cellY)].join('|');
   if (sig === S.highlightSig && document.querySelector('.cheat-highlight')) return;
   S.highlightSig = sig;
   clearHighlights();
@@ -1045,8 +1050,8 @@ function renderHighlightBoxes() {
       const d = document.createElement('div');
       d.className = forceLast ? 'cheat-highlight lastmove' : 'cheat-highlight ' + h.kind + '-square';
       d.style.cssText =
-        `position:fixed;left:${rect.left + h.col * cell}px;top:${rect.top + h.row * cell}px;` +
-        `width:${cell}px;height:${cell}px;`;
+        `position:fixed;left:${rect.left + h.col * cellX}px;top:${rect.top + h.row * cellY}px;` +
+        `width:${cellX}px;height:${cellY}px;`;
       document.documentElement.appendChild(d);
     }
   };
@@ -1092,18 +1097,18 @@ function renderMoveBadge() {
   if (!boardEl) { clearMoveBadge(); return; }
   const rect = boardEl.getBoundingClientRect();
   if (!rect.width || !rect.height) { clearMoveBadge(); return; }
-  const cell = rect.width / 8;
-  if (Math.abs(rect.height / 8 - cell) > 2) return; // mid-layout; retry next tick
+  const cellX = rect.width / 8, cellY = rect.height / 8;
+  const cell = Math.min(cellX, cellY);
   const b = S.moveBadge;
   const { r, f } = sqToRC(b.sq);
   const flipped = S.bottomColor === 'b';
   const col = flipped ? 7 - f : f;
   const row = flipped ? 7 - r : r;
   const size = Math.max(18, Math.round(cell * 0.42));
-  const left = Math.round(rect.left + (col + 1) * cell - size * 0.78);
-  const top = Math.round(rect.top + row * cell + size * 0.1);
+  const left = Math.round(rect.left + (col + 1) * cellX - size * 0.78);
+  const top = Math.round(rect.top + row * cellY + size * 0.1);
   const sig = [b.fenPart, b.sq, b.kind, Math.round(rect.left), Math.round(rect.top),
-    Math.round(cell), flipped ? 1 : 0].join('|');
+    Math.round(cellX), Math.round(cellY), flipped ? 1 : 0].join('|');
   if (sig === S.moveBadgeSig && document.querySelector('.cc-move-badge')) return;
   S.moveBadgeSig = sig;
   // Same badge, new geometry (scroll/resize): just move it, so the pop-in
@@ -1381,16 +1386,17 @@ async function dragMove(uci, kind) {
     }
     await sleep(20 + Math.random() * 55); // brief hover before release
   } else {
+    const turbo = brilliantModeEnabled && S.mode === 'game';
     fireTypes(src, ['pointerover', 'mouseover'], a.x, a.y, 0);
     fireTypes(src, k.down, a.x, a.y, 1);
-    await sleep(60); // let the drag "grab" register before moving
+    await sleep(turbo ? 32 : 60); // let the drag "grab" register before moving
     // A tiny move inside the source square crosses Chess.com's drag threshold.
     fireTypes(boardEl, k.move, a.x + 3, a.y, 1);
-    await sleep(25);
+    await sleep(turbo ? 12 : 25);
     for (const t of [0.3, 0.55, 0.8, 1]) {
       const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
       fireTypes(boardEl, k.move, x, y, 1);
-      await sleep(35);
+      await sleep(turbo ? 14 : 35);
     }
   }
   const drop = targetAt(dropSq); // re-resolve: the source press re-rendered pieces
@@ -1692,7 +1698,8 @@ function maybeAutoplay() {
   // Puzzle Rush attempt. Wait for a proven turn: observed move diff, the
   // in-check inference, or the stable-position grace period in tick().
   if (S.mode !== 'game' && !S.turnConfirmed) return;
-  const settleMs = S.mode === 'puzzle-rush' ? 200 : 300;
+  const settleMs = S.mode === 'puzzle-rush' ? 200
+    : (brilliantModeEnabled && S.mode === 'game') ? 160 : 300;
   if (Date.now() - S.lastChangeAt < settleMs) return; // let animations settle
   // The analysis is what tells us which move to play. If it is missing or
   // belongs to an earlier position (search interrupted by the opponent's move,
@@ -1722,8 +1729,8 @@ function maybeAutoplay() {
   console.log('[ChessCheat] Autoplay scheduled:', uci, '(' + S.mode + ')');
   let delay = S.mode === 'puzzle-rush' ? 150 : S.mode === 'puzzle' ? 250 : 800;
   if (brilliantModeEnabled && S.mode === 'game') {
-    // Fast attacking tempo: brief calculation beat, no slow deliberation.
-    delay = 180 + Math.round(Math.random() * 280);
+    // Turbo attacking tempo: short calculation beat so moves come quickly.
+    delay = 90 + Math.round(Math.random() * 140);
   }
   if (humanModeEnabled && S.mode === 'game') {
     // Human think time: varies with the position and the move, never instant.
@@ -2161,7 +2168,7 @@ function sendEngineOptions(w) {
   // Human Mode uses a wider MultiPV list so the picker can choose between
   // several human-plausible alternatives and mild errors instead of being
   // forced into the only (often catastrophic) non-best line.
-  w.postMessage('setoption name MultiPV value ' + (brilliantModeEnabled ? 12 : humanModeEnabled ? 10 : 6));
+  w.postMessage('setoption name MultiPV value ' + (brilliantModeEnabled ? 10 : humanModeEnabled ? 10 : 6));
   w.postMessage('isready');
 }
 

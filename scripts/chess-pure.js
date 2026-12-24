@@ -501,13 +501,13 @@ function humanMovetimeMs(mode, myTimeMs) {
 // follow-up tactics; 5s in normal games (2.5s in Puzzle Rush), shortened on
 // 1-minute bullet clocks so the whole game still fits on the clock.
 function brilliantMovetimeMs(mode, myTimeMs) {
-  if (mode === 'puzzle-rush') return 2500;
-  if (mode === 'puzzle') return 4000;
+  if (mode === 'puzzle-rush') return 1500;
+  if (mode === 'puzzle') return 3000;
   if (mode === 'game' && myTimeMs != null) {
-    if (myTimeMs < 15000) return 350;
-    if (myTimeMs <= 75000) return 600;
+    if (myTimeMs < 15000) return 300;
+    if (myTimeMs <= 75000) return 500;
   }
-  return 5000;
+  return 2500;
 }
 // Build the UCI `go` command. Fast/Beast/Brilliant: high depth CAP + movetime
 // budget (the budget is the real limiter; the cap only guards quiet positions).

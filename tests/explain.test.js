@@ -337,10 +337,10 @@ const won = brilliantPickMove({ boardBefore: greekBoard, side: 'w', candidates: 
   beforeScoreWhite: { cp: 8.0 }, rating: 1200 });
 check('brilliant: no pointless sacrifice in an already completely winning position',
   won && won.uci === 'c3d5' && !won.brilliant, JSON.stringify(won && { uci: won.uci, brilliant: won.brilliant }));
-check('brilliant go command: 5s depth-60 search (2.5s rush, 600ms bullet)',
-  brilliantMovetimeMs('game') === 5000 && brilliantMovetimeMs('game', 60000) === 600 &&
-  brilliantMovetimeMs('game', 12000) === 350 && brilliantMovetimeMs('puzzle-rush') === 2500 &&
-  buildGoCommand({ brilliant: true, mode: 'game' }) === 'go depth 60 movetime 5000');
+check('brilliant go command: turbo 2.5s search (1.5s rush, 500ms bullet), depth 60',
+  brilliantMovetimeMs('game') === 2500 && brilliantMovetimeMs('game', 60000) === 500 &&
+  brilliantMovetimeMs('game', 12000) === 300 && brilliantMovetimeMs('puzzle-rush') === 1500 &&
+  buildGoCommand({ brilliant: true, mode: 'game' }) === 'go depth 60 movetime 2500');
 // v5.2: more sound brilliants via wider Good-or-better sacrifice tolerance
 // (0.05 EP instead of 0.02) and a broader genuine en-prise definition.
 const offerBoard = parseBoard('6k1/8/4n3/8/8/2P5/8/3QK3');
