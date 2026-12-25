@@ -2443,7 +2443,7 @@ function classifyMove(opts) {
   const epsTol = opts.epTolerance != null ? opts.epTolerance : 0.02;
   const nearlyBest = !!opts.playedIsBest || epLoss <= epsTol;
   const sacrifice = opts.sacrifice || 0;
-  const isSacrifice = sacrifice >= 2 || !!opts.enPrise;
+  const isSacrifice = sacrifice >= 2 || !!opts.enPrise || !!opts.pawnSac;
   // Chess.com: a Brilliant move must not come from a position that is already
   // completely winning even without it, and must not leave you worse. Lower
   // ratings are treated more generously, like Chess.com does.
@@ -2526,13 +2526,20 @@ function brilliantAttackScore(boardBefore, side, uci, pvAfter) {
     if (mover === side) {
       if (givesCheck) score += 1.0;
       if ((isCapture || isEp) && (target ? (PIECE_VALUE[target.toLowerCase()] || 0) : 1) >= 3) score += 0.35;
+      // Threatening a valuable piece without taking it yet is also forcing
+      // (e.g. 4...d5 5.exd5 Na5 hitting the c4 bishop).
+      const atk = attackSquares(after, T.r, T.f);
+      if (atk.some(s => after[s.r] && after[s.r][s.f] &&
+          pieceColor(after[s.r][s.f]) === oppColor(side) &&
+          (PIECE_VALUE[after[s.r][s.f].toLowerCase()] || 0) >= 3)) score += 0.40;
       const king = findKing(b, oppColor(side));
       if (king) {
-        const atk = attackSquares(after, T.r, T.f);
         if (atk.some(s => Math.abs(s.r - king.r) <= 1 && Math.abs(s.f - king.f) <= 1)) score += 0.40;
       }
     } else if (givesCheck && p.toLowerCase() === 'k') {
       score += 0.20; // opponent forced to respond with the king
+    } else if (isCapture && i <= 1 && (target ? (PIECE_VALUE[target.toLowerCase()] || 0) : 1) === 1) {
+      score += 0.15; // opponent forced to take the offered pawn
     }
     b = after;
   }
@@ -2586,24 +2593,28 @@ function brilliantPickMove(opts) {
     const sacrifice = moveSacrificesMaterial(board, it.uci, pvAfter);
     const enPrise = brilliantEnPrise(board, side, it.uci, pvAfter);
     const attack = brilliantAttackScore(board, side, it.uci, pvAfter);
+    const preEpLoss = Math.max(0, bestEp - expectedPoints(it.scoreWhite, side));
+    const pawnSac = chessComPawnSac({ boardBefore: board, uci: it.uci, side,
+      pvAfter, rating, epLoss: preEpLoss, attack });
     const badge = classifyMove({
       mover: side, bestScoreWhite: best.scoreWhite, playedScoreWhite: it.scoreWhite,
       secondScoreWhite: scored[1] ? scored[1].scoreWhite : null,
-      playedIsBest: i === 0, sacrifice, enPrise, rating, epTolerance,
+      playedIsBest: i === 0, sacrifice, enPrise, pawnSac, rating, epTolerance,
     });
     if (!badge) continue;
     const playedEp = expectedPoints(it.scoreWhite, side);
     // The sacrifice must keep at least equal chances, not give back more than
     // a small engine-noise margin vs the pre-move eval, and have a forcing
-    // attacking continuation (not a dry / random piece offer).
+    // attacking continuation (not a dry / random piece or pawn offer).
     const holdsAdvance = beforeEp == null ? true : playedEp >= Math.min(bestEp, beforeEp) - 0.05;
     const notWorsePov = beforePov == null ? true : it.pov >= beforePov - 0.35;
-    const brilliant = !completelyWinning && badge.kind === 'brilliant' &&
+    const unnecessary = bestEp >= 0.90 && i !== 0 && attack < 1.2;
+    const brilliant = !completelyWinning && !unnecessary && badge.kind === 'brilliant' &&
       playedEp >= 0.45 && holdsAdvance && notWorsePov && attack >= 0.30 &&
-      (sacrifice >= 2 || enPrise);
+      (sacrifice >= 2 || enPrise || pawnSac);
     const rankScore = it.pov * 10 - badge.epLoss * 35 + attack * 0.12;
     const cand = { uci: it.uci, scoreWhite: it.scoreWhite, pv: it.pv,
-      sacrifice, enPrise, attack, badge, epLoss: badge.epLoss,
+      sacrifice, enPrise, pawnSac, attack, badge, epLoss: badge.epLoss,
       brilliant: !!brilliant, rankScore };
     if (!fallback || rankScore > fallback.rankScore) fallback = cand;
     if (brilliant) {
@@ -2615,6 +2626,38 @@ function brilliantPickMove(opts) {
     }
   }
   return bestBrilliant || fallback;
+}
+// Chess.com awards Brilliant for sound pawn sacrifices too (e.g. the Fried
+// Liver 4...d5!), not only piece offers — but NOT for pointless pawn pushes.
+// A pawn sac qualifies only when the pawn is genuinely offered to an enemy
+// piece (or captured in the engine's PV), the eval stays within the nearly-
+// best window, and the PV shows a real forcing attacking continuation.
+// Higher-rated players are held to a stricter bar, like Chess.com's rating
+// generosity for special classes.
+function chessComPawnSac(opts) {
+  const o = opts || {};
+  const board = o.boardBefore, uci = o.uci, side = o.side, pv = o.pvAfter || [];
+  if (!board || !uci || uci.length < 4 || !side) return false;
+  const F = sqToRC(uci.slice(0, 2)), T = sqToRC(uci.slice(2, 4));
+  const p = board[F.r] && board[F.r][F.f];
+  if (!p || p.toLowerCase() !== 'p' || pieceColor(p) !== side) return false;
+  const after = applyUci(board, uci), enemy = oppColor(side);
+  const attackers = attackedBy(after, T.r, T.f, enemy);
+  if (!attackers.length) return false;
+  const minAtt = Math.min(...attackers.map(x => PIECE_VALUE[x.toLowerCase()] || 0));
+  const defenders = attackedBy(after, T.r, T.f, side);
+  const minDef = defenders.length
+    ? Math.min(...defenders.map(x => PIECE_VALUE[x.toLowerCase()] || 0)) : 99;
+  const pvTakesPawn = pv.slice(0, 3).some(m => m && m.slice(2, 4) === uci.slice(2, 4) &&
+    m.slice(0, 2) !== uci.slice(2, 4));
+  const offered = pvTakesPawn || minDef <= minAtt; // cannot be defended profitably
+  if (!offered) return false;
+  const attack = o.attackScore != null ? o.attackScore : brilliantAttackScore(board, side, uci, pv);
+  const epLoss = o.epLoss != null ? o.epLoss : 0;
+  const rating = o.rating || 1200;
+  const generousEp = rating < 1200 ? 0.04 : rating < 1600 ? 0.03 : 0.02;
+  const minAttack = rating < 1400 ? 0.40 : 0.60;
+  return attack >= minAttack && epLoss <= generousEp;
 }
 // --- Chess.com Game Review compatibility helpers (pure) --------------------
 // Shared sacrifice/en-prise detector (used by both the live panel and the

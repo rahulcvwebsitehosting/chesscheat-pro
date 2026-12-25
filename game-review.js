@@ -24,6 +24,7 @@
   let orientation = yourColor;
   let filter = 'all';
   let currentPly = 0;
+  let deepMode = false;
   let positions = [];
   let results = [];
   let positionEval = []; // White-POV eval after each ply (0 = start)
@@ -64,7 +65,7 @@
   }
   function initEngine() {
     return new Promise((resolve, reject) => {
-      try { worker = new Worker('engine/sf19-lite.js'); }
+      try { if (worker) worker.terminate(); worker = new Worker('engine/sf19-lite.js'); }
       catch (e) { reject(e); return; }
       const timer = setTimeout(() => reject(new Error('engine timeout')), 10000);
       worker.onmessage = (ev) => {
@@ -75,7 +76,7 @@
           worker.postMessage('setoption name Skill Level value 20');
           worker.postMessage('setoption name Hash value 128');
           worker.postMessage('setoption name Threads value 1');
-          worker.postMessage('setoption name MultiPV value 8');
+          worker.postMessage('setoption name MultiPV value 6');
           worker.postMessage('isready');
         } else if (s === 'readyok') {
           ready = true; clearTimeout(timer); resolve();
@@ -108,8 +109,10 @@
     return new Promise((resolve) => {
       lines = {}; lastDepth = 0;
       waiting = { side, resolve };
+      worker.postMessage('setoption name MultiPV value ' + (deepMode ? 8 : 6));
       worker.postMessage('position fen ' + fen);
-      worker.postMessage(goOverride || 'go depth 20 movetime 1200');
+      worker.postMessage(goOverride || (deepMode
+        ? 'go depth 20 movetime 1400' : 'go depth 18 movetime 600'));
       setTimeout(() => {
         if (waiting && waiting.resolve === resolve) {
           waiting = null;
@@ -117,7 +120,7 @@
             (scoreForColor(b.scoreWhite, side) || -99) - (scoreForColor(a.scoreWhite, side) || -99));
           resolve({ lines: arr, best: lines[1] || arr[0] || null, depth: lastDepth });
         }
-      }, (goOverride ? 4000 : 9000));
+      }, (goOverride ? 2500 : (deepMode ? 6000 : 3500)));
     });
   }
   function formatEval(sc) {
@@ -149,30 +152,34 @@
         const p = board[r][f];
         const sq = FILES[f] + (8 - r);
         const light = (r + f) % 2 === 0;
+        const res = results[ply - 1];
+        const showBadge = res && res.badge &&
+          /brilliant|great|blunder|mistake/.test(res.badge.kind) &&
+          sq === last.slice(2, 4) ? res.badge.symbol : '';
         const cls = ['sq', light ? 'light' : 'dark',
           last && (sq === last.slice(0, 2) || sq === last.slice(2, 4)) ? 'last' : '',
-          results[ply - 1] && results[ply - 1].badge &&
-          /brilliant|great|blunder|mistake/.test(results[ply - 1].badge.kind) &&
-          sq === last.slice(2, 4) ? 'badge' : ''].join(' ');
+          showBadge ? 'badge' : ''].join(' ');
         const coordF = col === 7 ? '<span class="coord f">' + sq[0] + '</span>' : '';
         const coordR = row === 7 ? '<span class="coord r">' + sq[1] + '</span>' : '';
-        html += '<div class="' + cls + '">' + (p ? PIECE_GLYPH[p] : '') + coordF + coordR + '</div>';
+        html += '<div class="' + cls + '"' + (showBadge ? ' data-badge="' + showBadge + '"' : '') + '>' +
+          (p ? PIECE_GLYPH[p] : '') + coordF + coordR + '</div>';
       }
     }
     $('board').innerHTML = html;
     const ev = positionEval[ply] || { cp: 0 };
-    const wp = expectedPoints(ev, 'w');
-    $('eval-white').style.width = ((wp == null ? 0.5 : wp) * 100).toFixed(1) + '%';
+    $('eval-white').style.height = chessComEvalBarPct(ev) + '%';
     $('eval-text').textContent = formatEval(ev);
   }
   function renderSummary() {
     const per = { w: [], b: [] };
     results.forEach(r => { if (r && r.badge) per[r.mover].push(r); });
+    const total = {};
     let html = '';
     for (const side of ['w', 'b']) {
       const list = per[side], acc = chessComAccuracy(list);
       const counts = {};
-      list.forEach(r => { counts[r.badge.kind] = (counts[r.badge.kind] || 0) + 1; });
+      list.forEach(r => { counts[r.badge.kind] = (counts[r.badge.kind] || 0) + 1;
+        total[r.badge.kind] = (total[r.badge.kind] || 0) + 1; });
       html += '<div class="side-card"><h3><span>' + (side === 'w' ? 'White' : 'Black') +
         (side === yourColor ? ' (you)' : '') + '</span><span>' + (side === 'w' ? whiteElo : blackElo) + '</span></h3>' +
         '<div class="acc">' + (acc == null ? '—' : acc.toFixed(1) + '%') + '</div><div class="counts">';
@@ -181,8 +188,17 @@
           BADGE_SYM[k] + '</span> ' + counts[k] + ' ' + MOVE_BADGES[k].label + '</span>';
       });
       html += '</div></div>';
+      const accEl = $('acc-' + side);
+      if (accEl) accEl.textContent = acc == null ? '—' : acc.toFixed(1) + '%';
+      const ratingEl = $('rating-' + side);
+      if (ratingEl) ratingEl.textContent = (side === 'w' ? whiteElo : blackElo) + ' Elo';
+      const nameEl = $('name-' + side);
+      if (nameEl) nameEl.textContent = (side === 'w' ? 'White' : 'Black') + (side === yourColor ? ' (you)' : '');
     }
     $('summary').innerHTML = html;
+    $('chips').innerHTML = BADGE_ORDER.map(k =>
+      '<span class="chip"><span class="badge b-' + k + '">' + BADGE_SYM[k] + '</span>' +
+      (total[k] || 0) + '</span>').join('');
   }
   function renderMoveList() {
     let html = '';
@@ -280,8 +296,9 @@
   // --- Full-game uniform analysis ------------------------------------------
   async function analyzeAll() {
     if (!ucis.length) { $('progress').textContent = 'No moves to analyze'; renderAll(); return; }
+    analyzing = true; results = [];
     try { await initEngine(); }
-    catch (e) { $('progress').textContent = 'Engine failed: ' + e.message; return; }
+    catch (e) { analyzing = false; $('progress').textContent = 'Engine failed: ' + e.message; return; }
     positionEval = [{ cp: 0 }];
     for (let i = 0; i < positions.length - 1; i++) {
       const pos = positions[i], uci = ucis[i], mover = pos.side;
@@ -291,7 +308,7 @@
       let hit = cands.find(c => c.uci === uci);
       // Blunders are often outside MultiPV 8: verify the played move directly.
       if (!hit) {
-        const verify = await search(pos.fen, mover, 'go searchmoves ' + uci + ' depth 20 movetime 700');
+        const verify = await search(pos.fen, mover, 'go searchmoves ' + uci + (deepMode ? ' depth 20 movetime 700' : ' depth 18 movetime 350'));
         const v = verify.lines[0];
         if (v) { cands = cands.concat([v]); hit = v; }
       }
@@ -314,11 +331,15 @@
         sacrifice: info.sacrifice, enPrise: info.enPrise,
         bestUci: best.uci, bestPv: best.pv,
       });
+      const pvAfter = (hit.pv || []).slice(1);
+      const pawnSac = chessComPawnSac({ boardBefore: pos.board, uci, side: mover,
+        pvAfter, rating, epLoss,
+        attack: brilliantAttackScore(pos.board, mover, uci, pvAfter) });
       const book = startFenPart === START_FEN_PART && isBookMove(ucis.slice(0, i + 1));
       const badge = classifyMove({
         book, mover, bestScoreWhite: best.scoreWhite, playedScoreWhite: hit.scoreWhite,
         secondScoreWhite: cands[1] ? cands[1].scoreWhite : null,
-        playedIsBest: best.uci === uci, sacrifice: info.sacrifice, enPrise: info.enPrise,
+        playedIsBest: best.uci === uci, sacrifice: info.sacrifice, enPrise: info.enPrise, pawnSac,
         rating, miss: special.miss, tricky: special.tricky,
       });
       const expl = explainMove({
@@ -338,6 +359,7 @@
       if ((i % 2 === 1) || i === ucis.length - 1) renderAll();
     }
     $('progress').textContent = 'Review complete · ' + ucis.length + ' moves';
+    analyzing = false;
     renderAll();
     try { worker && worker.terminate(); } catch (e) {}
   }
@@ -347,6 +369,21 @@
   $('nav-prev').addEventListener('click', () => { currentPly = Math.max(0, currentPly - 1); renderAll(); });
   $('nav-next').addEventListener('click', () => { currentPly = Math.min(ucis.length, currentPly + 1); renderAll(); });
   $('nav-last').addEventListener('click', () => { currentPly = ucis.length; renderAll(); });
+  let analyzing = false;
+  $('btn-speed').addEventListener('click', () => {
+    if (analyzing) return;
+    deepMode = !deepMode;
+    $('btn-speed').textContent = deepMode ? 'Speed: Deep' : 'Speed: Fast';
+    analyzeAll();
+  });
+  $('tab-analysis').addEventListener('click', () => {
+    $('tab-analysis').classList.add('active'); $('tab-review').classList.remove('active');
+    if (!deepMode && !analyzing) $('btn-speed').click();
+  });
+  $('tab-review').addEventListener('click', () => {
+    $('tab-review').classList.add('active'); $('tab-analysis').classList.remove('active');
+    if (deepMode && !analyzing) $('btn-speed').click();
+  });
   $('btn-orient').addEventListener('click', () => { orientation = orientation === 'w' ? 'b' : 'w'; renderBoard(currentPly); });
   $('btn-close').addEventListener('click', () => { try { window.close(); } catch (e) {} });
   document.addEventListener('keydown', (e) => {

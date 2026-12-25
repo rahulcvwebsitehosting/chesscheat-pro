@@ -1195,11 +1195,15 @@ function gradeSameSearch(lp) {
     sacrifice: info.sacrifice, enPrise: info.enPrise,
     bestUci: cands[0] && cands[0].uci, bestPv: cands[0] && cands[0].pv,
   });
+  const pvAfter = (hit.pv && hit.pv.length) ? hit.pv.slice(1) : [];
+  const pawnSac = chessComPawnSac({ boardBefore: lp.boardBefore, uci: lp.uci,
+    side: lp.mover, pvAfter, rating: gradeRating, epLoss: epLossNow,
+    attack: brilliantAttackScore(lp.boardBefore, lp.mover, lp.uci, pvAfter) });
   const badge = classifyMove({
     mover: lp.mover, bestScoreWhite, playedScoreWhite: hit.scoreWhite,
     secondScoreWhite: cands[1] ? cands[1].scoreWhite : null,
     playedIsBest: hitIdx === 0 || !!lp.wasBest,
-    sacrifice: info.sacrifice, enPrise: info.enPrise,
+    sacrifice: info.sacrifice, enPrise: info.enPrise, pawnSac,
     rating: gradeRating,
     epTolerance: brilliantModeEnabled ? 0.05 : undefined,
     miss: special.miss, tricky: special.tricky,

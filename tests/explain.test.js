@@ -6,8 +6,8 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'chess-pure.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const api = new Function(m[1] + '\nreturn {START_FEN_PART, parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, uciToSan, sansToUcis, chessComSpecialFlags, chessComAccuracy, chessComMoveAccuracy, chessComEvalBarPct, moveSacrificeInfoPure, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel};')();
-const { START_FEN_PART, parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, uciToSan, sansToUcis, chessComSpecialFlags, chessComAccuracy, chessComMoveAccuracy, chessComEvalBarPct, moveSacrificeInfoPure, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel } = api;
+const api = new Function(m[1] + '\nreturn {START_FEN_PART, parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, uciToSan, sansToUcis, chessComSpecialFlags, chessComPawnSac, chessComAccuracy, chessComMoveAccuracy, chessComEvalBarPct, moveSacrificeInfoPure, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel};')();
+const { START_FEN_PART, parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, uciToSan, sansToUcis, chessComSpecialFlags, chessComPawnSac, chessComAccuracy, chessComMoveAccuracy, chessComEvalBarPct, moveSacrificeInfoPure, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel } = api;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -1081,6 +1081,36 @@ check('eval bar: win-percentage curve (not linear cp), mate = 100% / 0%',
   chessComEvalBarPct({ mate: 3 }) === 100 && chessComEvalBarPct({ mate: -3 }) === 0 &&
   chessComEvalBarPct({ cp: 0 }) === 50,
   [1, 3, 5].map(cp => chessComEvalBarPct({ cp }).toFixed(1)).join(' / '));
+
+// v6.0.3: sound pawn sacrifices (Fried Liver 4...d5) can be Brilliant, while
+// useless/pointless pawn or piece offers are rejected.
+const friedD5Board = parseBoard('r1bqkb1r/pppp1ppp/2n2n2/4p1N1/2B1P3/8/PPPP1PPP/RNBQK2R');
+const friedD5Lines = [
+  { uci: 'd7d5', scoreWhite: { cp: 0.12 },
+    pv: 'd7d5 e4d5 c6a5 c4b5 c7c6 d5c6 b7c6 b5d3 f6d5 g5f3 f8d6 e1g1'.split(' ') },
+  { uci: 'f8c5', scoreWhite: { cp: 0.93 },
+    pv: 'f8c5 g5f7 c5f2 e1f1 d8e7 f7h8 d7d5 e4d5 c6d4 d5d6 e7d6 d2d3'.split(' ') },
+];
+const p5 = brilliantPickMove({ boardBefore: friedD5Board, side: 'b', candidates: friedD5Lines,
+  beforeScoreWhite: { cp: 0.8 }, rating: 1400, epTolerance: 0.05 });
+check('brilliant: sound pawn sacrifice 4...d5 (Fried Liver) counts as Brilliant (!!)',
+  p5 && p5.uci === 'd7d5' && p5.brilliant && p5.pawnSac && p5.badge && p5.badge.kind === 'brilliant',
+  JSON.stringify(p5 && { uci: p5.uci, pawnSac: p5.pawnSac, attack: p5.attack, badge: p5.badge }));
+check('brilliant: useless pawn pushes and profitable pawn offers are NOT pawn-sac brilliants',
+  chessComPawnSac({ boardBefore: start, uci: 'a2a3', side: 'w', pvAfter: ['a2a3'],
+    rating: 1000, epLoss: 0, attack: 0 }) === false &&
+  chessComPawnSac({ boardBefore: start, uci: 'e2e4', side: 'w',
+    pvAfter: ['e2e4', 'd7d5', 'e4d5'], rating: 1400, epLoss: 0, attack: 0.1 }) === false);
+check('brilliant: unnecessary sacrifice in a clearly winning position is rejected',
+  (() => {
+    const lines = [
+      { uci: 'd3h7', scoreWhite: { cp: 9.0 }, pv: greekLines[1].pv },
+      { uci: 'c3d5', scoreWhite: { cp: 8.98 }, pv: greekLines[0].pv },
+    ];
+    const p = brilliantPickMove({ boardBefore: greekBoard, side: 'w', candidates: lines,
+      beforeScoreWhite: { cp: 5.4 }, rating: 1000, epTolerance: 0.05 });
+    return p && p.uci === 'd3h7' && !p.brilliant;
+  })());
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL TESTS PASSED');
 process.exit(failures ? 1 : 0);

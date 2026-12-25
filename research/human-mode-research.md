@@ -1065,3 +1065,42 @@ E2E `brilliant-e2e.js` **9/9 PASS on both Greek Gift and Fried Liver with a
 deliberately non-square board (94% height)**: `hl=2, hlLast=2` persistent
 highlights, `Brilliant (!!)` badges, eval +3.2 -> 76.2% / +7.2 -> 93.4%, move
 landed in 3.38s / 3.38s.
+
+### 10.11 v6.0.3 - Chess.com-style Game Review UI, faster analysis, pawn-sac brilliants
+
+Reported: *"The analysis is still not the same as chess.com the brilliant moves
+dont work for useless sacks and pawn sacks please fix"* and *"analysis tab must
+be exactly like chess.com ui and quicker"*.
+
+**Brilliant classification (pawn sacks + useless sacks)**
+- Pure `chessComPawnSac`: a pawn move can earn Brilliant only when the pawn is
+  genuinely offered to an enemy piece or captured in the engine PV, the eval
+  stays nearly best (`<=0.04/0.03/0.02 EP` by rating band), and the PV has a
+  forcing attacking continuation (`brilliantAttackScore >= 0.40 / 0.60` by
+  rating). The attack scorer now also counts threatening a valuable enemy
+  piece (not only taking it) and forced pawn recaptures.
+- `brilliantPickMove`, `classifyMove`, live `gradeSameSearch`, and the Game
+  Review page all share this rule (`pawnSac` flag), so picker and on-board
+  grade agree. Useless pawn pushes, unforced pawn offers, unsound sacks, and
+  pointless sacrifices in already completely winning positions are rejected.
+- Verified on real SF19 depth-18 lines: **Fried Liver `4...d5` pawn sacrifice**
+  is now chosen and graded `Brilliant (!!)` (alongside Greek Gift `Bxh7+` and
+  Fried Liver `6.Nxf7`), while `a2a3`, hanging pawn offers with no attack, and
+  +9.0 already-won sacrifices are refused.
+
+**Game Review UI + speed**
+- Rebuilt `game-review.html` to mirror Chess.com Game Review: header tabs
+  (Game Review / Analysis), two player cards with avatars/ratings/accuracy,
+  classification chip row, **vertical eval rail beside the board** (white
+  share from the bottom via `chessComEvalBarPct` win% curve), board with
+  coordinates, last-move highlight and on-board grade badge, eval graph,
+  per-move Coach explanation card, and a wider Chess.com-style move list.
+- Default **Fast** search is now `MultiPV 6`, `go depth 18 movetime 600`
+  (targeted verification 350ms) with an optional **Deep** toggle
+  (`MultiPV 8`, `depth 20 movetime 1400`). Full-game reviews run ~2x faster
+  while keeping targeted verification for moves outside MultiPV.
+
+**Verification:** `npm test` (pawn sac + useless sac + unnecessary sac tests),
+`npm run test:human`, `npm run check` pass. Chrome E2E `game-review-e2e.js`
+10/10 PASS with the new UI and faster search; `brilliant-e2e.js` 9/9 PASS
+(Greek Gift `d3h7`, 3.08s, persistent highlights, correct eval bar).
