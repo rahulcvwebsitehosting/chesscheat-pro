@@ -11,3 +11,12 @@ chrome.runtime.onMessage.addListener(function (msg, sender, respond) {
   }
   return true;
 });
+
+// Clicking the extension's toolbar icon restores a hidden panel (and is the
+// only way to reopen it once the user presses Hide).
+chrome.action.onClicked.addListener(function (tab) {
+  if (!tab || !tab.id) return;
+  chrome.tabs.sendMessage(tab.id, { type: 'cc-show-panel' }, function () {
+    void chrome.runtime.lastError;
+  });
+});

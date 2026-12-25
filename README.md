@@ -41,7 +41,7 @@ Beast, Fast and Human switch each other off. Settings (including badges and the 
 
 ### Easiest way: the release ZIP
 
-1. Go to the [Releases page](https://github.com/rahulcvwebsitehosting/chesscheat-pro/releases) and download **`ChessCheat-Pro-v6.0.3.zip`** from the latest release.
+1. Go to the [Releases page](https://github.com/rahulcvwebsitehosting/chesscheat-pro/releases) and download **`ChessCheat-Pro-v6.0.4.zip`** from the latest release.
 2. Unzip it somewhere you'll find it again (for example a new folder on your Desktop). On Windows: right-click the ZIP → **Extract All**. On macOS: double-click it.
 3. Open `chrome://extensions` in Chrome (or `edge://extensions` in Edge) and switch on **Developer mode** (top-right toggle).
 4. Click **Load unpacked** and select the extracted folder — the one that has `manifest.json` at the top level. (Don't pick the ZIP file itself; Chrome needs the unzipped folder.)
@@ -65,7 +65,7 @@ Then load the cloned folder the same way as above (**Load unpacked** → select 
 2. Click **Start Analysis**.
 3. Read the move and the reasons under it. After the opponent moves, the panel also explains what they just played and whether it was actually a mistake.
 4. Turn on **Autoplay** if you'd like it to make the move on your turn.
-5. Drag the panel out of the way if it's covering the board. **Stop Analysis** turns everything off.
+5. Drag the panel out of the way if it's covering the board. Use **−** in the panel header to minimize it to a small round tab (click the tab to restore), or **×** to hide it completely — a hidden panel can only be brought back by clicking the ChessCheat Pro extension icon in your browser toolbar. **Stop Analysis** turns everything off.
 
 In puzzles and Puzzle Rush it waits until the turn is actually proven before playing — the bot often moves first there, and dragging the wrong piece would waste a life.
 

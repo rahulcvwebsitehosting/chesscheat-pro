@@ -172,6 +172,35 @@ const STYLES = `
   .cc-logo-text { font-size: 15px; font-weight: 600; letter-spacing: -.01em; color: #fff; white-space: nowrap;
     text-shadow: 0 1px 2px rgba(0,0,0,.4); }
   .cc-header-right { display: flex; align-items: center; gap: 6px; }
+  .cc-win-btn {
+    width: 24px; height: 24px; padding: 0; flex: 0 0 auto; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    font: inherit; font-size: 15px; line-height: 1; font-weight: 600;
+    color: var(--cc-muted); background: var(--cc-surface);
+    border: 1px solid var(--cc-border-soft); border-radius: 7px;
+    transition: background .12s ease, color .12s ease;
+    user-select: none;
+  }
+  .cc-win-btn:hover { background: var(--cc-surface-strong); color: #fff; }
+  #cc-hide-btn:hover { color: var(--cc-danger); }
+  /* Minimized: the whole panel collapses into a small round tab. */
+  .cc-mini-tab {
+    display: none; box-sizing: border-box; width: 52px; height: 52px; border-radius: 50%;
+    align-items: center; justify-content: center;
+    font-size: 26px; color: #fff; cursor: pointer; user-select: none;
+    background: linear-gradient(180deg, #9bcb6a 0%, #81b64c 55%, #74a843 100%);
+    border: 1px solid rgba(255,255,255,.35);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 22px rgba(0,0,0,.45);
+  }
+  .cc-panel.cc-minimized {
+    width: 52px !important; height: 52px; border-radius: 50%;
+  }
+  .cc-panel.cc-minimized .cc-header,
+  .cc-panel.cc-minimized .cc-body,
+  .cc-panel.cc-minimized .cc-footer { display: none; }
+  .cc-panel.cc-minimized .cc-mini-tab { display: flex; }
+  /* Hidden: nothing on the page can restore it except the extension icon. */
+  .cc-panel.cc-hidden { display: none !important; }
   .cc-status-badge, .cc-player-indicator {
     display: inline-flex; align-items: center; gap: 5px;
     font-size: 12px; font-weight: 500; color: var(--cc-muted);
@@ -395,7 +424,8 @@ const STYLES = `
     .cc-panel { background: #272522; -webkit-backdrop-filter: none; backdrop-filter: none; }
     .cc-panel::before { display: none; }
   }
-  @media (max-width: 768px) { .cc-panel { width: calc(100% - 24px); right: 12px; left: 12px; top: auto; bottom: 12px; } }
+  @media (max-width: 768px) { .cc-panel { width: calc(100% - 24px); right: 12px; left: 12px; top: auto; bottom: 12px; }
+    .cc-panel.cc-minimized { right: 12px; left: auto; top: 80px; bottom: auto; } }
 `;
 
 function injectStyles() {
@@ -704,6 +734,8 @@ function createPanelHTML() {
         <div class="cc-logo-text">Chess Analysis</div>
       </div>
       <div class="cc-header-right">
+        <button class="cc-win-btn" id="cc-minimize-btn" title="Minimize — collapse to a small round tab" aria-label="Minimize panel">−</button>
+        <button class="cc-win-btn" id="cc-hide-btn" title="Hide — click the extension icon to show again" aria-label="Hide panel">×</button>
         <span class="cc-player-indicator" id="cc-player-indicator" title="Colour at the bottom of the board">
           <span class="cc-piece">♔</span><span class="cc-color-text">White</span>
         </span>
@@ -862,7 +894,8 @@ function createPanelHTML() {
         <ul class="cc-why" id="cc-why-reply"></ul>
       </div>
     </div>
-    <div class="cc-footer"><span id="cc-engine-label">Stockfish</span><span id="cc-live-depth"></span></div>`;
+    <div class="cc-footer"><span id="cc-engine-label">Stockfish</span><span id="cc-live-depth"></span></div>
+    <div class="cc-mini-tab" id="cc-mini-tab" title="Restore Chess Analysis" aria-label="Restore panel">♞</div>`;
 }
 
 function setWhy(elId, points) {
@@ -1466,97 +1499,104 @@ async function clickMove(uci, kind) {
 //  - If no picker ever appears (the pawn drop itself didn't register),
 //    return false and let the caller retry with the other input method —
 //    clicking random board pieces is how the old code "bugged out".
+function promoPickerOpen() {
+  const sel = '[class*="promot"], [class*="Promotion"], [class*="promo"], [data-cy*="promot"], [data-testid*="promot"]';
+  if (document.querySelector(sel)) return true;
+  for (const el of document.querySelectorAll('wc-chess-board, [class*="promot"], [class*="Promotion"]')) {
+    if (el.shadowRoot && el.shadowRoot.querySelector(sel)) return true;
+  }
+  return false;
+}
+// Collect promotion-picker options from light DOM and open shadow roots.
+// Chess.com has shipped several picker designs (.piece.wq, data-piece-type,
+// data-cy="promotion-queen", aria-label="Queen", centered button modals, ...).
+function promoChoiceElements() {
+  const out = [], seen = new Set();
+  const sels = [
+    '[data-piece-type]', '[data-cy*="promot"]', '[data-testid*="promot"]',
+    '.promo-choice', '.promotion-choice',
+    '[class*="promot"] button, [class*="Promotion"] button, [class*="promo"] button',
+    '[class*="promot"] [role="button"], [class*="Promotion"] [role="button"]',
+    '.piece[class*="wq"], .piece[class*="bq"], .piece[class*="wr"], .piece[class*="br"]',
+    '.piece[class*="wb"], .piece[class*="bb"], .piece[class*="wn"], .piece[class*="bn"]',
+  ];
+  const scan = (root) => {
+    if (!root || !root.querySelectorAll) return;
+    try { for (const el of root.querySelectorAll(sels.join(','))) {
+      if (!seen.has(el)) { seen.add(el); out.push(el); }
+    } } catch (e) {}
+  };
+  scan(document);
+  for (const host of document.querySelectorAll('wc-chess-board, [class*="promot"], [class*="Promotion"], [class*="promo"]')) {
+    if (host.shadowRoot) scan(host.shadowRoot);
+  }
+  return out;
+}
 async function tryPromotionPicker(uci, prePieces, expectedFen) {
-  const want = (S.sideToMove === 'w' ? 'w' : 'b') + uci[4];
+  const wantColor = S.sideToMove === 'w' ? 'w' : 'b';
+  const wantType = uci[4];
+  const want = wantColor + wantType;
+  const typeWord = { q: 'queen', r: 'rook', b: 'bishop', n: 'knight' }[wantType] || '';
+  const glyph = { q: '♕', r: '♖', b: '♗', n: '♘' }[wantType] || '';
   const dest = squareCenter(uci.slice(2, 4));
   const boardEl = document.querySelector('wc-chess-board');
   const sqSize = boardEl ? boardEl.getBoundingClientRect().width / 8 : 0;
-  const promoSel = '[class*="promot"], [class*="Promotion"], [class*="promo"]';
-  // Picker pieces may carry the two-letter class (wq), a type word (queen),
-  // data-piece-type, or an aria label — accept any of those signals.
-  const typeWord = { q: 'queen', r: 'rook', b: 'bishop', n: 'knight' }[uci[4]] || '';
+  const promoBoxSel = '[class*="promot"], [class*="Promotion"], [class*="promo"], [data-cy*="promot"], [data-testid*="promot"]';
   const matchesWant = (el) => {
-    if (!el || !el.classList) return false;
-    if (el.classList.contains(want)) return true;
-    if (el.getAttribute && el.getAttribute('data-piece-type') === uci[4]) return true;
-    const hay = (String(el.className && el.className.baseVal !== undefined ? '' : el.className || '') + ' ' +
-      (el.getAttribute ? (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') : '')).toLowerCase();
-    return !!typeWord && hay.includes(typeWord);
+    if (!el || (prePieces && prePieces.has(el))) return false;
+    if (el.closest && el.closest('#cc-panel')) return false;
+    const cls = String(el.className && el.className.baseVal !== undefined ? el.className.baseVal : (el.className || ''));
+    const attrs = ['data-piece-type', 'data-cy', 'data-testid', 'aria-label', 'title', 'data-piece']
+      .map(a => el.getAttribute ? String(el.getAttribute(a) || '') : '').join(' ');
+    const txt = (el.textContent || '').trim();
+    const hay = (cls + ' ' + attrs + ' ' + txt).toLowerCase();
+    if (el.getAttribute && el.getAttribute('data-piece-type') === wantType) return true;
+    if (new RegExp('(^|[^a-z])' + want + '([^a-z]|$)').test(hay)) return true;
+    const inPromo = !!(el.closest && el.closest(promoBoxSel));
+    if (typeWord && inPromo && (hay.includes(typeWord) || hay.includes(wantType) ||
+        (glyph && txt === glyph) || txt.toLowerCase() === typeWord.slice(0, 1))) return true;
+    return false;
   };
-  for (let i = 0; i < 24; i++) {
-    await sleep(75);
-    const found = new Set();
-    const consider = (el) => {
-      if (!el) return;
-      const cand = (el.classList && el.classList.contains('piece')) ? el
-        : (el.querySelector ? el.querySelector('.piece') : null) || el;
-      found.add(cand);
-    };
-    document.querySelectorAll('.piece.' + want).forEach(consider);
-    document.querySelectorAll('[data-piece-type="' + uci[4] + '"]').forEach(el => { if (matchesWant(el)) consider(el); });
-    if (typeWord) document.querySelectorAll('.piece').forEach(el => { if (matchesWant(el)) consider(el); });
-    document.querySelectorAll(promoSel).forEach(box => {
-      box.querySelectorAll('.piece, [data-piece-type]').forEach(el => { if (matchesWant(el)) consider(el); });
-    });
+  for (let i = 0; i < 40; i++) {
     let best = null, bestScore = Infinity;
-    for (const target of found) {
-      if (prePieces && prePieces.has(target)) continue; // a real board piece — never click it
-      const r = target.getBoundingClientRect();
+    for (const el of promoChoiceElements()) {
+      if (!matchesWant(el)) continue;
+      const r = el.getBoundingClientRect();
       if (!r.width || !r.height) continue;
       const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-      const inPromo = !!target.closest(promoSel);
-      const inBoard = !!target.closest('wc-chess-board');
-      // Picker sits on the promotion file; a same-type piece elsewhere on
-      // the board (e.g. your existing queen) is not in that column.
-      const inPromoFile = dest && sqSize && Math.abs(cx - dest.x) <= sqSize * 0.8;
+      const inPromo = !!(el.closest && el.closest(promoBoxSel));
+      const inBoard = !!(el.closest && el.closest('wc-chess-board'));
+      const inPromoFile = dest && sqSize && Math.abs(cx - dest.x) <= sqSize * 1.2;
+      // Centered Chess.com promotion modals are valid even away from the file.
       if (!inPromo && inBoard && !inPromoFile) continue;
-      if (!inPromo && !inBoard && !inPromoFile) continue;
       let score = dest ? Math.hypot(cx - dest.x, cy - dest.y) : 0;
       if (inPromo) score -= 10000;
-      if (inBoard) score += 5000;
-      if (score < bestScore) { bestScore = score; best = { el: target, cx, cy }; }
+      if (inBoard && !inPromo) score += 5000;
+      if (score < bestScore) { bestScore = score; best = { el, cx, cy }; }
     }
-    if (!best) {
-      // No type-matched candidate: fall back to the picker piece closest to
-      // the destination square inside a promotion container (the picker is
-      // laid out outward from the promotion square, queen first). Container
-      // only — this can never click an unrelated board piece.
-      for (const box of document.querySelectorAll(promoSel)) {
-        box.querySelectorAll('.piece').forEach(el => {
-          if (prePieces && prePieces.has(el)) return;
-          const r = el.getBoundingClientRect();
-          if (!r.width || !r.height) return;
-          const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-          const score = dest ? Math.hypot(cx - dest.x, cy - dest.y) : 0;
-          if (score < bestScore) { bestScore = score; best = { el, cx, cy }; }
-        });
+    if (best) {
+      firePointer('pointerdown', best.cx, best.cy, best.el);
+      firePointer('mousedown', best.cx, best.cy, best.el);
+      await sleep(35);
+      firePointer('pointerup', best.cx, best.cy, best.el);
+      firePointer('mouseup', best.cx, best.cy, best.el);
+      try {
+        best.el.dispatchEvent(new MouseEvent('click', {
+          bubbles: true, composed: true, cancelable: true, view: window,
+          clientX: best.cx, clientY: best.cy, button: 0,
+        }));
+      } catch (e) {}
+      for (let v = 0; v < 10; v++) {
+        await sleep(80);
+        const now = getFenString();
+        if (expectedFen ? now === expectedFen : now !== (S.fenPart || '')) return true;
       }
     }
-    if (!best) continue; // picker not open yet — keep waiting, click nothing
-    firePointer('pointerdown', best.cx, best.cy, best.el);
-    firePointer('mousedown', best.cx, best.cy, best.el);
-    await sleep(40);
-    firePointer('pointerup', best.cx, best.cy, best.el);
-    firePointer('mouseup', best.cx, best.cy, best.el);
-    best.el.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: best.cx, clientY: best.cy }));
-    // Verify the promotion actually happened (or that the board changed at
-    // all when no expected FEN was supplied).
-    for (let v = 0; v < 8; v++) {
-      await sleep(90);
-      const now = getFenString();
-      if (expectedFen ? now === expectedFen : now !== (S.fenPart || '')) return true;
-      if (now !== S.fenPart && !expectedFen) return true;
-    }
-    // Click had no effect — picker may still be open; loop and try again
-    // (possibly a different candidate element now that state may have moved).
+    await sleep(75);
   }
   return false;
 }
 
-// A bestmove is only playable on the CURRENT position if the from-square holds
-// a piece of the side to move. This rejects a stale engine result that arrives
-// after the board already changed (would otherwise make autoplay grab/click
-// the wrong piece).
 function moveLooksPlayable(uci) {
   if (!S.board || !uci || uci.length < 4) return false;
   const { r, f } = sqToRC(uci.slice(0, 2));
@@ -1627,21 +1667,26 @@ async function playBestMove(uci) {
       : 'Playing ' + uci.slice(0, 2) + '→' + uci.slice(2, 4) + '…';
     console.log('[ChessCheat] Autoplay:', uci, castle ? '(castle)' : '', uci[4] ? '(promote=' + uci[4] + ')' : '');
     let outcome = 'none';
-    for (let i = 0; i < AUTOPLAY_STRATEGIES.length; i++) {
+    // Promotions need the picker click to land: try click-to-move first.
+    const strategies = uci[4]
+      ? [['click', 'mouse'], ['click', 'both'], ['drag', 'both'], ['drag', 'mouse'], ['click', 'pointer']]
+      : AUTOPLAY_STRATEGIES;
+    for (let i = 0; i < strategies.length; i++) {
       // Never fire more input once the board has left the start position —
       // the previous attempt (or the site) already applied something.
       const before = getFenString();
-      if (before !== startFen) {
+      if (before !== startFen && !promoPickerOpen()) {
         const settled = await waitBoardOutcome(startFen, expectedFen, 900);
         outcome = settled === 'played' ? 'played' : 'wrong';
         break;
       }
-      if (i > 0) cancelSelection();
-      const [how, kind] = AUTOPLAY_STRATEGIES[i];
-      console.log('[ChessCheat] Autoplay attempt ' + (i + 1) + '/' + AUTOPLAY_STRATEGIES.length + ':', how, kind);
+      if (i > 0 && !promoPickerOpen()) cancelSelection();
+      const [how, kind] = strategies[i];
+      console.log('[ChessCheat] Autoplay attempt ' + (i + 1) + '/' + strategies.length + ':', how, kind);
       if (how === 'drag') await dragMove(uci, kind);
       else await clickMove(uci, kind);
-      outcome = await waitBoardOutcome(startFen, expectedFen, i === 0 ? 1400 : 1100);
+      outcome = await waitBoardOutcome(startFen, expectedFen,
+        uci[4] ? 2400 : (i === 0 ? 1400 : 1100));
       if (outcome !== 'none') break;
       await sleep(120); // let the board settle before the next method
     }
@@ -1716,7 +1761,7 @@ function maybeAutoplay() {
     }
     return;
   }
-  if (Date.now() - S.lastAutoplayFailAt < 1500 && S.lastAutoplayFailAt) return; // retry backoff
+  if (!promoPickerOpen() && Date.now() - S.lastAutoplayFailAt < 1500 && S.lastAutoplayFailAt) return; // retry backoff
   const uci = S.analysis.bestMove;
   // Defensive: never start a drag/click for a move that cannot exist on the
   // current board (a stale analysis would grab the wrong piece).
@@ -2818,7 +2863,13 @@ function tick() {
   // Promotion picker open (pawn parked on the back rank): not a settled
   // position — wait for the picker click to resolve the promotion, then
   // diff clean-board → promoted-board as one move.
-  if (hasBackRankPawn(fenPart)) return;
+  if (hasBackRankPawn(fenPart)) {
+    // A pawn parked on the back rank means the promotion picker is open.
+    // Keep trying to complete the promotion automatically instead of stalling
+    // until the user clicks it manually.
+    if (S.analysis && S.analysis.bestMove && S.analysis.bestMove[4]) maybeAutoplay();
+    return;
+  }
 
   if (fenPart !== S.fenPart) {
     const newBoard = parseBoard(fenPart);
@@ -3137,6 +3188,7 @@ async function startAnalysis() {
   S.oppPaceMs = null;
   S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
   S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
+  S.lastMoveHighlight = null;
   S.castleLost = ''; S.epSquare = '-';
   S.oppTurnStartedAt = isYourTurn() ? 0 : Date.now(); // opponent moves first: start timing them now
   S.needsAnalysis = false;
@@ -3185,12 +3237,28 @@ function stopAnalysis() {
 }
 
 /* ============================ PANEL WIRING ============================ */
+// Hide persists across page loads and can ONLY be undone by clicking the
+// extension's toolbar icon (background.js sends 'cc-show-panel').
+const PANEL_HIDDEN_KEY = 'cc-panel-hidden';
+function isPanelHidden() {
+  try { return localStorage.getItem(PANEL_HIDDEN_KEY) === '1'; } catch (e) { return false; }
+}
+function setPanelHidden(hidden) {
+  try { localStorage.setItem(PANEL_HIDDEN_KEY, hidden ? '1' : '0'); } catch (e) {}
+}
+function showPanelFromExtension() {
+  const panel = document.getElementById('cc-panel');
+  if (panel) panel.classList.remove('cc-hidden', 'cc-minimized');
+  setPanelHidden(false);
+}
+
 function setupPanelDrag(panel) {
   const header = panel.querySelector('.cc-header');
   if (!header) return;
   let drag = null;
   header.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return;
+    if (event.target.closest('.cc-win-btn')) return; // let minimize/hide buttons work
     event.preventDefault();
     const rect = panel.getBoundingClientRect();
     drag = { startX: event.clientX, startY: event.clientY, startLeft: rect.left, startTop: rect.top, transition: panel.style.transition };
@@ -3219,7 +3287,26 @@ function initialize() {
   panel.innerHTML = createPanelHTML();
   const mainBody = document.querySelector('.board-layout-main');
   mainBody ? mainBody.prepend(panel) : document.body.appendChild(panel);
+  if (isPanelHidden()) panel.classList.add('cc-hidden');
   setupPanelDrag(panel);
+
+  const minimizeBtn = document.getElementById('cc-minimize-btn');
+  const hideBtn = document.getElementById('cc-hide-btn');
+  const miniTab = document.getElementById('cc-mini-tab');
+  if (minimizeBtn) minimizeBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    panel.classList.add('cc-minimized');
+  });
+  if (miniTab) miniTab.addEventListener('click', (e) => {
+    e.stopPropagation();
+    panel.classList.remove('cc-minimized');
+  });
+  if (hideBtn) hideBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    panel.classList.remove('cc-minimized');
+    panel.classList.add('cc-hidden');
+    setPanelHidden(true);
+  });
 
   // Fixed-position highlights must follow the board when the window is
   // resized/scrolled (or the board re-lays-out) — not only when analysis
@@ -3457,6 +3544,15 @@ function initialize() {
     };
     resume(0);
   }
+}
+
+// Toolbar icon click is the ONLY way to bring back a hidden panel.
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener((msg, sender, respond) => {
+    if (!msg || msg.type !== 'cc-show-panel') return;
+    showPanelFromExtension();
+    if (respond) respond({ ok: true });
+  });
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initialize);

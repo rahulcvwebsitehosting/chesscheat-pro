@@ -1104,3 +1104,38 @@ be exactly like chess.com ui and quicker"*.
 `npm run test:human`, `npm run check` pass. Chrome E2E `game-review-e2e.js`
 10/10 PASS with the new UI and faster search; `brilliant-e2e.js` 9/9 PASS
 (Greek Gift `d3h7`, 3.08s, persistent highlights, correct eval bar).
+
+### 10.12 v6.0.4 - Hands-free promotion, minimize round tab, hide via extension icon
+
+Reported: *"The bot cannot promote without manual input fix that"* and
+*"Also add a minimize / hide button, minimize shd show a small round tab and
+hide must open only if extension is pressed"*.
+
+**Promotion autoplay**
+- Root cause: promotion picks were scanned with a selector list built from a
+  trailing-comma entry (`.piece[class*="br"],` joined with `,`), producing an
+  invalid CSS selector list; `querySelectorAll` threw and the scanner returned
+  zero candidates, so the picker stayed open until the user clicked it.
+- Fixed selector construction and generalized `promoChoiceElements()` /
+  `promoPickerOpen()` to cover light DOM and open shadow roots, Chess.com's
+  `.piece.wq` / `data-piece-type` / `data-cy` / centered-modal picker designs,
+  with `prePieces` exclusion, promotion-file/container validation, and
+  expected-FEN verification after the click.
+- Promotion autoplay now tries click-to-move first (more reliable for synthetic
+  picker clicks), waits longer for picker settlement, and retries
+  `maybeAutoplay()` while a back-rank pawn / open picker is detected instead of
+  stalling on the `hasBackRankPawn` guard.
+
+**Minimize / hide panel controls**
+- Header **−** minimizes the panel into a 52×52 round tab (border-radius 50%)
+  with the full header/body hidden; clicking the tab restores the panel.
+- Header **×** hides the panel completely and persists the hidden state in
+  `localStorage` (`cc-panel-hidden`). No on-page element can restore it:
+  `background.js` listens to `chrome.action.onClicked` and sends
+  `cc-show-panel` to the active tab, which removes `cc-hidden` and clears the
+  flag. `manifest.json` declares the toolbar `action`.
+
+**Verification:** `npm test`, `npm run test:human`, `npm run check` pass.
+Chrome E2E: `promotion-e2e.js` PROMOTED (`a7b8q`, no manual click,
+`wqB8: true`), `panel-ui-e2e.js` 12/12, `castle-e2e.js` 10/10,
+`brilliant-e2e.js` 9/9, `game-review-e2e.js` 10/10, `human-e2e.js` PASS.

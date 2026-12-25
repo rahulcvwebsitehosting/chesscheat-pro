@@ -1,11 +1,15 @@
 {
   "manifest_version": 3,
   "name": "ChessCheat Pro",
-  "version": "6.0.3",
+  "version": "6.0.4",
   "icons": {
     "16": "icon.png",
     "48": "icon.png",
     "128": "icon.png"
+  },
+  "action": {
+    "default_icon": "icon.png",
+    "default_title": "ChessCheat Pro — click to show panel"
   },
   "browser_specific_settings": {
     "gecko": {
