@@ -1358,3 +1358,109 @@ Single non-book opening move at 1200/10+0 with a 20s opponent pace and a
 12s previous think (2,000 samples): mean **10.9s, max 12.0s** before → mean
 **2.0s, max 2.2s** after. Midgame at 10+0 (complexity 0.5, 4s opponent pace)
 now averages ~2.9s with a 6.5s cap.
+
+*(v6.1.2 replaced these timing constants with a more human think-time model
+and hardened the timer scheduling — see §10.15.)*
+
+### 10.15 v6.1.2 - Human-like thinking-time rework (no instant first move, no minute stalls)
+
+Reported: *"The first move is instantly played but second move takes a minute
+again, please make the timeings a little better man understand how thibking
+works and apply timeing like that"*.
+
+Two problems with v6.1.1's timing:
+
+1. **The first move could be a reflex snap.** At the default 1200 the first
+   move had a ~25% chance of landing in the 160–420ms reflex branch; with the
+   ~1s full-strength search and the humanized drag the whole response was
+   under 2s — it read as "instantly played". Humans settle in before move one.
+2. **Timer scheduling was fire-and-forget.** Think timeouts were anonymous
+   `setTimeout` handles that board changes / mode switches could not cancel,
+   while `S.playScheduledFor` was still cleared on board changes. A stale
+   callback could clear or steal the next position's schedule, and a
+   `playScheduledFor` marker without a live timer had no recovery path.
+
+**New think-time model (`humanThinkDelayMs`)** — structured the way people use
+time:
+
+1. baseline = band `thinkBaseMs` × `(0.75 + 0.55·complexity)` × mode scale
+   (gentle 0.75–1.30× choice-breadth nudge; the fitted base does the work);
+2. phase: opening `0.68 − 0.28·eNorm`, middlegame 1.0, endgame
+   `0.62 − 0.04·eNorm`;
+3. familiarity/tactics: book/early ×0.55; first move ×1.5 (settling in);
+   recapture ×0.32; capture/check ×0.72; critical (never opening/book) ×1.45;
+   |material| ≥ 3 ×0.85; blunder ×0.80; tilt ×(1−0.15·tilt); personality
+   speed;
+4. clock size: `clamp(1 + (myMs − 75s)/300s × 0.45, 1, 1.75)` (5-min 1.34×,
+   10-min 1.75×; no-clock game 1.05×);
+5. clock pressure: panic tiers <15s ×0.30, <30s ×0.45, bullet (≤75s) ×0.45,
+   <3min ×0.85; relative-clock ratio multipliers 0.65/0.85/1.05/1.12;
+6. reflex snaps: **220–560ms** (110–280ms in a scramble) instead of
+   160–420ms; book/early +0.26, recapture +0.34, capture/check +0.12,
+   opening/endgame +0.05, fast clock +0.14; **the first move's quick chance is
+   forced to 0** (never a reflex);
+7. log-normal thinking tail with the band's sigma;
+8. occasional deep think (chance
+   `(0.025 + 0.045·complexity)·patience·(0.8 + 0.4·eNorm)`): never in
+   openings/book/recaptures/time trouble; ×1.25–2.05 in bullet, ×1.6–2.7
+   otherwise;
+9. AR(1) tempo streak: rho damped to 80% of the fitted value, previous think
+   clamped to 8s (was 12s);
+10. opponent-pace blend: `0.85·delay + 0.15·min(oppPace, 8s)`, pull bounded
+    to `delay·1.35 + 300ms` (bullet `delay·1.15 + 80ms`), clock-surplus
+    correction ≤ 600ms (bullet ≤ 120ms), behind-clock ×0.85;
+11. jitter ×(0.88–1.14);
+12. caps: 6s routine, 7.5s with >180s on the clock, opening ≤ 2.4s,
+    book/early ≤ 1.5s, recapture ≤ 2.4s; fast clocks (≤75s) ≤ 3.5% of the
+    remaining clock (300ms floor); any clocked move ≤ 5% of the clock (180ms
+    floor); floors 180ms normal / 80ms scramble; the first move has a
+    settling floor of 650ms (420ms bullet, 240ms scramble) and never takes the
+    reflex branch.
+
+**Scheduling hardening (`scripts/main.js`):**
+
+- `clearPlaySchedule()` keeps a single `S.playTimer` handle and a monotonically
+  increasing `S.playToken`; every board change, `startAnalysis`,
+  `stopAnalysis`, mode switch (Fast/Human/Beast/Brilliant/Depth),
+  autoplay-off, new position and `clearPlaySchedule()` itself cancels the
+  pending think timeout and invalidates any queued callback.
+- The timeout callback checks its token before touching state, so a stale
+  callback can no longer clear or trigger the next position's schedule.
+- `maybeAutoplay` recovers when `S.playScheduledFor` claims a move is
+  scheduled but `S.playTimer == null` (re-schedules instead of waiting
+  forever), then clamps the delay to 60ms–8s as a final safety net.
+- Logs include the computed think time:
+  `Human mode: thinking Xms …` and `Autoplay scheduled: uci (game, think Xms)`.
+
+**Measured before/after** (same RNG seeds; 10+0 unless noted, opponent pace
+5s, Elo 1200):
+
+| Scenario | v6.1.1 mean / p50 / p90 / max | v6.1.2 mean / p50 / p90 / max |
+|---|---|---|
+| First move, 10+0 | 692 / 599 / 1400 / 1400 ms | 1080 / 1057 / 1500 / 1500 ms |
+| First move, 5+0 | 572 / 458 / 1127 / 1400 ms | 942 / 808 / 1500 / 1500 ms |
+| Book opening move | 819 / 884 / 1400 / 1400 ms | 879 / 854 / 1500 / 1500 ms |
+| Off-book opening move | 1781 / 2200 / 2200 / 2200 ms | 1624 / 1702 / 2400 / 2400 ms |
+| Quiet middlegame | 3111 / 2931 / 5102 / 6500 ms | 2494 / 2260 / 4138 / 7500 ms |
+| Critical middlegame | 2910 / 2690 / 4465 / 6500 ms | 2815 / 2505 / 4582 / 7500 ms |
+| Endgame | 2227 / 2213 / 3518 / 6500 ms | 1698 / 1622 / 2766 / 7500 ms |
+| Recapture in middlegame | 597 / 405 / 1198 / 6500 ms | 563 / 461 / 1018 / 2400 ms |
+| Quiet middlegame, 1+0 (60s) | 651 / 502 / 1228 / 4800 ms | 529 / 442 / 935 / 2100 ms |
+| Middlegame, 12s left | 236 / 193 / 428 / 960 ms | 216 / 198 / 390 / 420 ms |
+| Middlegame vs 40s opponent pace | 3963 / 3955 / 6500 / 6500 ms | 2785 / 2662 / 4603 / 7500 ms |
+
+The first move is now a natural ~1.1s think (≈3s wall with the ~1s
+full-strength search and humanized drag) instead of a possible 160–420ms
+snap; later opening moves cap at 1.5s (book) / 2.4s (off-book), so each
+response stays ~2.5–4.2s. In the simulated 8-move opening chain (4 book + 4
+off-book, AR(1), 5s opponent pace) think time totals 12.4s at 1200 (vs 9.1s
+in v6.1.1 — the extra is the real settling beat on the first two moves
+instead of reflex snaps), while middlegame is ~20% faster, bullet max drops
+4800→2100ms and 12s-scramble max drops 960→420ms.
+
+**Verification:** `npm run test:human` — **125 passed, 0 failed** (retuned
+deterministic checks for every timing modifier; new tests for the bounded
+pace pull, caps/clock-share limits, realistic 10+0 opening speed across all
+36 bands and the first-move settling beat 0.65–1.5s at every band); `npm test`
+— ALL TESTS PASSED; `npm run check` — syntax OK; mocked-DOM auto
+resign/draw/helpers smoke test 30/30.

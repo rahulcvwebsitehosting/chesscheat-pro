@@ -85,6 +85,9 @@ const S = {
   playing: false,         // autoplay is mid-drag
   playingSince: 0,        // when the current synthetic move started (stuck-lock guard)
   playScheduledFor: null, // "fenPart|uci" we already scheduled/played
+  playTimer: null,        // the single pending think-timeout handle
+  playToken: 0,           // invalidates callbacks of cleared think timeouts
+  playDueAt: 0,           // when the pending think timeout is due (diagnostics)
   lastAutoplayedKey: null,
   lastAutoplayFailAt: 0,  // backoff after a drag/click that didn't register
   retryCount: 0,
@@ -1763,6 +1766,15 @@ function noteOpponentPace(mover, now) {
   }
 }
 
+// Cancel any pending Human-mode think timeout (board changed, analysis
+// restarted, mode switched, …). The token makes sure a callback that was
+// already queued cannot touch the NEXT position's schedule.
+function clearPlaySchedule() {
+  if (S.playTimer != null) { clearTimeout(S.playTimer); S.playTimer = null; }
+  S.playToken = (S.playToken || 0) + 1;
+  S.playScheduledFor = null; S.playDueAt = 0;
+}
+
 function maybeAutoplay() {
   if (!autoplayEnabled || !hackRunning || S.playing) return;
   if (!isYourTurn()) return;
@@ -1797,9 +1809,14 @@ function maybeAutoplay() {
     return;
   }
   const key = S.fenPart + '|' + uci;
-  if (!uci || S.lastAutoplayedKey === key || S.playScheduledFor === key) return;
-  S.playScheduledFor = key;
-  console.log('[ChessCheat] Autoplay scheduled:', uci, '(' + S.mode + ')');
+  if (!uci || S.lastAutoplayedKey === key) return;
+  if (S.playScheduledFor === key) {
+    // Safety net: if the pending think timer vanished (cleared elsewhere or
+    // lost), drop the stale claim so a fresh one is scheduled below instead
+    // of waiting forever.
+    if (S.playTimer == null) { S.playScheduledFor = null; S.playDueAt = 0; }
+    else return;
+  }
   let delay = S.mode === 'puzzle-rush' ? 150 : S.mode === 'puzzle' ? 250 : 800;
   if (brilliantModeEnabled && S.mode === 'game') {
     // Turbo attacking tempo: short calculation beat so moves come quickly.
@@ -1872,8 +1889,19 @@ function maybeAutoplay() {
         (clocksNow.oppMs != null ? Math.round(clocksNow.oppMs / 1000) + 's' : '?') : '') +
       (S.mode === 'game' && S.oppPaceMs != null ? ' | opp pace ~' + Math.round(S.oppPaceMs / 100) / 10 + 's/move' : ''));
   }
-  setTimeout(() => {
+  // Belt-and-suspenders clamp: the think delay can never stall autoplay for
+  // long, whatever a future caller passes in.
+  delay = Number.isFinite(delay) ? Math.max(60, Math.min(delay, 8000)) : 800;
+  if (S.playTimer != null) clearTimeout(S.playTimer);
+  const token = ++S.playToken;
+  S.playScheduledFor = key;
+  S.playDueAt = Date.now() + delay;
+  console.log('[ChessCheat] Autoplay scheduled:', uci, '(' + S.mode + ', think ' + delay + 'ms)');
+  S.playTimer = setTimeout(() => {
+    if (token !== S.playToken) return; // superseded/cleared schedule
+    S.playTimer = null;
     S.playScheduledFor = null;
+    S.playDueAt = 0;
     // An auto resign/draw click or its confirm dialog started while we were
     // "thinking": never also play a move behind the site modal.
     if (humanModeEnabled && autoResignDrawEnabled &&
@@ -3256,8 +3284,8 @@ function tick() {
     renderEvalRail();
     S.stallCount = 0;
     S.lastAutoplayedKey = null;
-    S.playScheduledFor = null;
     S.lastAutoplayFailAt = 0;
+    clearPlaySchedule();
     clearHighlights();
     const bestEl = document.getElementById('cc-best-move');
     if (bestEl) {
@@ -3418,7 +3446,7 @@ async function startAnalysis() {
   S.board = parseBoard(fenPart);
   S.analysis = null; S.lastAnalysis = null; S.oppLast = null;
   S.lastPlayed = null; setMoveBadge(null);
-  S.lastAutoplayedKey = null; S.playScheduledFor = null; S.playing = false; S.playingSince = 0; S.lastAutoplayFailAt = 0;
+  S.lastAutoplayedKey = null; clearPlaySchedule(); S.playing = false; S.playingSince = 0; S.lastAutoplayFailAt = 0;
   S.preAmbiguousBoard = null;
   S.oppPaceMs = null;
   S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
@@ -3464,6 +3492,7 @@ function stopAnalysis() {
   clearTimeout(S.stopWatchdog);
   clearTimeout(S.aliveWatchdog);
   clearTimeout(S.searchWatchdog);
+  clearPlaySchedule();
   if (engine) { try { engine.terminate(); } catch (e) {} engine = null; }
   S.evalScore = null;
   renderEvalRail();
@@ -3653,6 +3682,7 @@ function initialize() {
     if (fastModeEnabled) { beastModeEnabled = false; humanModeEnabled = false; brilliantModeEnabled = false; resetHumanAutoEndState(); } // modes are exclusive
     saveSettings();
     syncFastUI();
+    clearPlaySchedule();
     if (hackRunning && S.fenPart) requestAnalysis(); // re-analyse with new budget
   });
 
@@ -3665,6 +3695,7 @@ function initialize() {
     }
     saveSettings();
     syncFastUI();
+    clearPlaySchedule();
     if (hackRunning && S.fenPart) requestAnalysis(); // re-search with MultiPV candidates
   });
 
@@ -3690,6 +3721,7 @@ function initialize() {
     if (beastModeEnabled) { fastModeEnabled = false; humanModeEnabled = false; brilliantModeEnabled = false; resetHumanAutoEndState(); } // Beast supersedes Fast/Human
     saveSettings();
     syncFastUI();
+    clearPlaySchedule();
     if (!hackRunning || !S.fenPart) return;
     if (beastModeEnabled) {
       // Swap to the strongest engine we have (bundled Stockfish 19 NNUE)
@@ -3711,6 +3743,7 @@ function initialize() {
     }
     saveSettings();
     syncFastUI();
+    clearPlaySchedule();
     if (!hackRunning || !S.fenPart) return;
     if (brilliantModeEnabled) {
       if (brilliantStatus) brilliantStatus.textContent = 'On — loading Stockfish 19 NNUE…';
@@ -3735,11 +3768,13 @@ function initialize() {
     fill.style.width = (globalDepth / 40 * 100) + '%';
     saveSettings();
     syncFastUI();
+    clearPlaySchedule();
     if (hackRunning && S.fenPart) requestAnalysis(); // re-analyse at new depth
   });
 
   autoplayToggle.addEventListener('change', (e) => {
     autoplayEnabled = e.target.checked;
+    if (!autoplayEnabled) clearPlaySchedule();
     saveSettings();
     autoplayStatus.textContent = autoplayEnabled
       ? (hackRunning ? 'On — watching for your turn' : 'On — will move for you once analysis starts')
