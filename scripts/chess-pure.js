@@ -1978,8 +1978,10 @@ function humanPickMove(opts) {
 //    critical positions get a real think
 //  - time trouble (<20-30s) speeds up and suppresses long thinks; being
 //    ahead on the clock buys longer thinks
-//  - longer time controls use more real clock per move (time-management is
-//    the strongest rating signal in the 1M-game Lichess study)
+//  - longer time controls use more real clock per move, but gently: a slow
+//    clock must not turn opening moves into multi-second stalls
+//  - opening/book moves are capped tightly (<= 1.4s book, <= 2.2s opening,
+//    <= 6.5s any single move) and never take a critical-think or tank boost
 // opts: {elo, mode, complexity, isCapture, isCheck, isRecapture, isBook,
 // isFirstMove, isCritical, moveNumber, phase, materialDiff, isBlunder, tilt,
 // style, myTimeMs, oppTimeMs, oppPaceMs, prevThinkMs, rng}. Returns ms.
@@ -2005,30 +2007,35 @@ function humanThinkDelayMs(opts) {
   // Inverted-U phase timing: opening fast (more so at high Elo — pattern
   // recognition), middlegame slowest, endgame faster again. When no phase is
   // supplied (fixed-position tests/harness) this stays 1.0.
-  if (o.phase === 'opening') median *= 0.86 - 0.28 * eNorm;
+  if (o.phase === 'opening') median *= 0.62 - 0.24 * eNorm;
   else if (o.phase === 'middlegame') median *= 1.04;
   else if (o.phase === 'endgame') median *= 0.64 - 0.04 * eNorm;
 
   // Book/opening moves are fast — humans know them; recaptures are reflexes.
   const earlyMove = o.moveNumber != null && o.moveNumber <= 2;
-  if (o.isBook || earlyMove) median *= 0.55;
-  if (o.isFirstMove) median *= 1.15; // settling into the game
+  const openingBook = !!(o.isBook || earlyMove);
+  const inOpening = o.phase === 'opening';
+  if (openingBook) median *= 0.42;
+  if (o.isFirstMove) median *= 1.08; // settling into the game
   if (o.isRecapture) median *= 0.30;
   else if (o.isCapture || o.isCheck) median *= 0.68;
   // Critical positions get a real think; dead-won/dead-lost ones get rushed.
-  if (o.isCritical) median *= 1.55;
+  // Opening/book moves are never critical tanks: recognising the line is the
+  // whole point of opening speed, so the boost never applies there.
+  if (o.isCritical && !openingBook && !inOpening) median *= 1.45;
   if (o.materialDiff != null && Math.abs(o.materialDiff) >= 3) median *= 0.82;
   if (o.isBlunder) median *= 0.72; // humans bang out their blunders
   if (o.tilt) median *= (1 - 0.18 * clamp(o.tilt, 0, 1)); // frustrated = quicker
   median *= style.speed;
 
-  // Time-control scale: with 5/10-minute clocks humans think noticeably longer
-  // per move than in 3+0, without touching the 1-minute bullet scaling below.
+  // Time-control scale: longer clocks see somewhat longer thinks, but a
+  // 10-minute clock must not multiply every move by ~2.7 — that turned normal
+  // opening moves into multi-second stalls. Kept gentle and capped at 1.75.
   let tcFactor = 1;
   if (myMs != null && !fastClock) {
-    tcFactor = clamp(1 + (myMs - 75000) / 300000 * 0.85, 1, 2.7);
+    tcFactor = clamp(1 + (myMs - 75000) / 300000 * 0.4, 1, 1.75);
   } else if (myMs == null) {
-    tcFactor = o.mode === 'game' ? 1.15 : 1;
+    tcFactor = o.mode === 'game' ? 1.10 : 1;
   }
   median *= tcFactor;
 
@@ -2055,14 +2062,14 @@ function humanThinkDelayMs(opts) {
   // moves, recaptures and forced replies. The rate rises with Elo (instant
   // moves 32% @1200 -> 53% @2800 in 3+0) and in fast clocks / simple endgames.
   let quickChance = params.quickRate;
-  if (o.isBook || earlyMove) quickChance += 0.20;
+  if (o.isBook || earlyMove) quickChance += 0.30;
   if (o.isRecapture) quickChance += 0.34;
   else if (o.isCapture || o.isCheck) quickChance += 0.14;
   if (o.isFirstMove) quickChance *= 0.45;
   if (o.isCritical) quickChance *= 0.30;
   if (o.isBlunder) quickChance += 0.10;
   if (timeShort || fastClock) quickChance += 0.14;
-  if (o.phase === 'opening') quickChance += 0.04;
+  if (o.phase === 'opening') quickChance += 0.08;
   if (o.phase === 'endgame') quickChance += 0.05;
   quickChance = clamp(quickChance, 0.02, 0.62);
   const quick = rng() < quickChance;
@@ -2087,38 +2094,44 @@ function humanThinkDelayMs(opts) {
   // selectively; personality scales how often. In a fast clock (bullet)
   // tanks stay short — long thinks there lose on time.
   const tankChance = (0.025 + complexity * 0.05) * style.patience * (0.8 + 0.4 * eNorm);
-  if ((fastClock || clockFactor >= 0.55) && !timeShort && !o.isRecapture && !o.isBook && rng() < tankChance)
-    delay *= fastClock ? 1.35 + rng() * 1.25 : 1.9 + rng() * 2.3;
+  if ((fastClock || clockFactor >= 0.55) && !timeShort && !o.isRecapture && !openingBook && !inOpening && rng() < tankChance)
+    delay *= fastClock ? 1.35 + rng() * 1.25 : 1.7 + rng() * 1.7;
 
   // AR(1) autocorrelation: people have quick streaks and slow streaks. Each
   // move's log-time is pulled toward the previous own think time
   // (rho ~0.34 @600 -> ~0.42 @2200), without flattening the move-level noise.
   if (o.prevThinkMs != null && o.prevThinkMs > 0) {
     const rho = params.lagRho != null ? params.lagRho : 0.35; // per-band lag-1 correlation
-    const prev = clamp(o.prevThinkMs, 100, 30000);
+    const prev = clamp(o.prevThinkMs, 100, 12000);
     delay = Math.exp((1 - rho) * Math.log(Math.max(40, delay)) + rho * Math.log(prev));
   }
 
   // Pace matching: keep the opponent's tempo without flattening our own
   // variation — if they average 800ms/move we don't spend 5s, and if they
-  // think for 4s we don't blitz every move. Blend is deliberately under half
-  // so the two players' timing patterns never synchronise. Clock drift
-  // correction: a big time surplus gets spent a little each move. With a
-  // fast clock, a slow opponent must not drag our own clock down.
+  // think for 4s we don't blitz every move. The pull toward a slow opponent
+  // is bounded (at most +60% + 400ms) so one AFK/slow opponent can never pin
+  // every one of our moves to the cap. With a fast clock, a slow opponent
+  // must not drag our own clock down.
   if (o.oppPaceMs != null && o.oppPaceMs > 0) {
-    let paceDelay = delay * 0.62 + o.oppPaceMs * 0.38;
+    let paceDelay = delay * 0.75 + Math.min(o.oppPaceMs, 12000) * 0.25;
+    paceDelay = Math.min(paceDelay, delay * 1.6 + 400);
     if (fastClock) paceDelay = Math.min(paceDelay, delay * 1.25 + 100);
     if (myMs != null && oppMs != null) {
       const gap = myMs - oppMs;
-      if (gap > 30000) paceDelay += Math.min(fastClock ? 200 : 2500, gap * 0.02);
+      if (gap > 30000) paceDelay += Math.min(fastClock ? 200 : 900, gap * 0.006);
       else if (gap < -30000) paceDelay *= 0.8;
     }
     delay = paceDelay;
   }
   // Final human jitter (after pace blending, so times never march in lockstep).
   delay *= 0.85 + rng() * 0.32;
-  const cap = o.mode === 'puzzle-rush' ? 2600 : o.mode === 'puzzle' ? 6000
-    : (myMs != null && myMs > 180000 ? 12000 : 9000);
+  let cap = o.mode === 'puzzle-rush' ? 2600 : o.mode === 'puzzle' ? 6000
+    : (myMs != null && myMs > 180000 ? 6500 : 5000);
+  // Opening moves are quick by design: humans do not burn minutes on book
+  // theory. Cap the opening phase hard and book/early moves harder still.
+  if (inOpening || earlyMove) cap = Math.min(cap, 2200);
+  if (openingBook) cap = Math.min(cap, 1400);
+  if (o.isFirstMove) cap = Math.min(cap, 1600);
   // A single bullet move should never eat a large slice of the remaining
   // clock (at most ~8% when under 75s, with a 400ms floor for quick turns).
   if (fastClock) delay = Math.min(delay, Math.max(400, myMs * 0.08));

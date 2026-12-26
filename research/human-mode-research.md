@@ -1240,6 +1240,8 @@ resignEval, resignHazard, drawEval, drawMoveMin, drawHazard]`
   fast-clock, 960 ms fast under 15s, 400 ms minimum cap, 6000 ms puzzles,
   2600 ms Puzzle Rush. The UI feeds `timePressure` from real clocks
   (`<20s → 1`, `<60s → 0.6`, `<180s → 0.3`).
+  *(v6.1.1 retuned these caps and multipliers and fixed the opening "critical"
+  flag — see §10.14.)*
 - **Tilt/form state machine (`humanFormUpdate`):** clean moves and book moves
   decay tilt (−0.015) and reset the streak; mistakes add `tiltMistake`, blunders
   add `tiltBlunder`; opponent moves decay × `tiltDecay`; values are clamped to
@@ -1274,3 +1276,85 @@ resign/draw branches; `npm test` (explain/regression suite) — ALL TESTS PASSED
 `npm run check` — syntax OK. A mocked-DOM smoke test exercised the new
 auto resign/draw helpers (visibility filters, action selection, confirm
 handling, modal/autoplay interplay) 30/30.
+
+### 10.14 v6.1.1 - Human mode think-time fix (fast openings, no multi-second stalls)
+
+Reported: *"There is an issue with time taken, the time per move is too slow
+in human mode like it thinks for like 2 mins in the opening moves itself. fix
+that"*.
+
+The fitted 36-band table (mistake/blunder rates, move-quality buckets, book
+tries, timing base/sigma/quickRate/lagRho, tilt, resign/draw) is unchanged.
+The problem was in the timing transform and the runtime inputs feeding it:
+
+- **`isCritical` was backwards in `scripts/main.js`.** The timing "critical
+  position" flag used `complexity > 0.55`, where complexity is
+  `(candidates within 50cp - 1) / 5` from the MultiPV-10 search. In the
+  opening almost every legal move is within 50cp of the best, so complexity
+  was ~1 and **nearly every opening move was flagged critical**: it received
+  the ×1.55 critical-think multiplier *and* its quick/reflex chance was
+  multiplied by 0.30. A critical position is the opposite — essentially one
+  good move (complexity ≤ 0.25).
+- **Time-control multiplier was too steep.** `clamp(1 + (myMs − 75s)/300s ×
+  0.85, 1, 2.7)` multiplied every move by 2.49× on a 10-minute clock (1.64×
+  on 5 minutes), on top of the refitted `thinkBaseMs` (1.0–1.8s for bands
+  100–2600).
+- **Opening/book multipliers were too weak, caps too high.** Book/early was
+  0.55×, opening phase `0.86 − 0.28·eNorm`, tanks were allowed in the opening,
+  and the hard cap was 9s (12s with >180s left), so opening moves (especially
+  non-book ones) regularly ran 6–12s.
+- **Opponent-pace matching was unbounded.** `delay × 0.62 + oppPace × 0.38`
+  pinned every move near the cap whenever the opponent took 20–60s per move
+  (pace samples were accepted up to 180s and stored in an EMA), and the
+  AR(1) step pulled toward a previous think clamped at 30s.
+- With engine search (~1s) plus the humanized drag/click (~0.5–1s), a run of
+  slow opening moves easily consumed 1–2 minutes.
+
+**Fixes**
+
+- `scripts/main.js`:
+  - `isCritical` is now `phase !== 'opening' && moveNumber > 10 (or unknown)
+    && complexity <= 0.25 && |materialDiff| < 2.5` — only genuinely sharp
+    positions with at most two candidates within 50cp; never openings.
+  - `noteOpponentPace` clamps a single pace sample to 12s (was 180s) so one
+    slow/AFK opponent cannot pin our pace to the cap.
+- `scripts/chess-pure.js` — `humanThinkDelayMs`:
+  - opening phase multiplier `0.62 − 0.24·eNorm` (was `0.86 − 0.28·eNorm`);
+    book/early multiplier 0.42× (was 0.55×); first move ×1.08 (was ×1.15).
+  - critical boost 1.45× (was 1.55×) only applies when not opening, not
+    book/early; quick-chance boost for book/early is +0.30 (was +0.20) and
+    for the opening phase +0.08 (was +0.04).
+  - gentle time-control scaling: `clamp(1 + (myMs − 75s)/300s × 0.4, 1, 1.75)`
+    (5-min 1.30×, 10-min 1.70×; no-clock game 1.10×).
+  - tanks suppressed in opening/book/early moves; non-bullet tank size
+    1.7–3.4× (was 1.9–4.2×).
+  - AR(1) previous think clamped to 12s (was 30s).
+  - pace matching `0.75·delay + 0.25·min(oppPace, 12s)`, pull bounded to
+    `delay × 1.6 + 400ms` (bullet `delay × 1.25 + 100ms`); clock-surplus
+    addition capped at 900ms (was 2.5s).
+  - caps: **5s normal / 6.5s with >180s on the clock** (was 9s/12s),
+    **opening phase 2.2s**, **book/early 1.4s**, first move 1.6s;
+    fast-clock ≤75s still capped at 8% of the clock with a 400ms floor
+    (4800ms at 60s, 960ms under 15s); puzzles 6s; Puzzle Rush 2.6s; floors
+    160ms normally, 80ms under 15s.
+
+**Verification:** `npm run test:human` — **124 passed, 0 failed** (new checks:
+bounded pace pull including opponent pace 120s, hard opening/book caps, and a
+realistic 10+0 opening speed test across all 36 bands: book average <1.2s /
+cap 1.4s, non-book average <2s / cap 2.2s; default 1200 book avg ~0.8s);
+`npm test` — ALL TESTS PASSED; `npm run check` — syntax OK; mocked-DOM auto
+resign/draw smoke test 30/30.
+
+**Measured before/after** (same RNG seeds, 10+0 clock, complexity 0.8, 5s
+opponent pace, AR(1) chain across 8 opening moves — 4 book + 4 off-book):
+
+| Band | v6.1.0 opening chain (critical glitch) | v6.1.1 opening chain |
+|---|---|---|
+| 600 | 5.3s, 3.5s, 3.7s, 3.8s, 3.6s, 5.2s, 4.7s, 7.8s = **37.6s** | 1.4s, 1.4s, 0.3s, 1.3s, 2.2s, 2.2s, 0.2s, 0.2s = **9.3s** |
+| 1200 | 4.9s, 3.4s, 3.6s, 3.6s, 3.4s, 4.6s, 4.4s, 6.8s = **34.8s** | 1.4s, 1.4s, 0.3s, 1.2s, 2.2s, 2.2s, 0.2s, 0.2s = **9.1s** |
+| 2200 | 5.1s, 3.6s, 0.3s, 2.6s, 4.7s, 4.7s, 3.7s, 4.8s = **29.4s** | 1.4s, 1.4s, 0.3s, 1.1s, 2.2s, 2.2s, 0.2s, 0.2s = **9.0s** |
+
+Single non-book opening move at 1200/10+0 with a 20s opponent pace and a
+12s previous think (2,000 samples): mean **10.9s, max 12.0s** before → mean
+**2.0s, max 2.2s** after. Midgame at 10+0 (complexity 0.5, 4s opponent pace)
+now averages ~2.9s with a 6.5s cap.

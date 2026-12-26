@@ -1001,26 +1001,26 @@ const tdelay = (elo, extra, seq) => humanThinkDelayMs(Object.assign({
 check('timing: neutral deterministic think delay matches base*comp*lognormal formula at every band',
   BANDS36.every(e => {
     const p = humanBandParams(e);
-    const expected = Math.round(p.thinkBaseMs * 1.275 * 1.15 *
+    const expected = Math.round(p.thinkBaseMs * 1.275 * 1.10 *
       Math.exp(-0.5 * p.thinkSigma * p.thinkSigma) * 1.01);
     return humanThinkDelayMs({ elo: e, mode: 'game', complexity: 0.5, rng: seqRng(TANK_SEQ) }) === expected;
   }), [600, 1400, 2200, 3000, 3600].map(e => e + ':' +
     humanThinkDelayMs({ elo: e, mode: 'game', complexity: 0.5, rng: seqRng(TANK_SEQ) })).join(' '));
-check('timing: mode scales think time (puzzle x0.8, puzzle-rush x0.45; no game tc x1.15)',
+check('timing: mode scales think time (puzzle x0.8, puzzle-rush x0.45; no game tc x1.10)',
   (() => {
     const p = p1400;
     const lf = p.thinkBaseMs * 1.275 * Math.exp(-0.5 * p.thinkSigma * p.thinkSigma) * 1.01;
     return humanThinkDelayMs({ elo: 1400, mode: 'puzzle', complexity: 0.5, rng: seqRng(TANK_SEQ) }) === Math.round(lf * 0.8) &&
       humanThinkDelayMs({ elo: 1400, mode: 'puzzle-rush', complexity: 0.5, rng: seqRng(TANK_SEQ) }) === Math.round(lf * 0.45) &&
-      humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, rng: seqRng(TANK_SEQ) }) === Math.round(lf * 1.15);
+      humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, rng: seqRng(TANK_SEQ) }) === Math.round(lf * 1.10);
   })());
-check('timing: shape multipliers (book/early .55, recapture .30, capture/check .68, critical 1.55, blunder .72)',
+check('timing: shape multipliers (book/early .42, recapture .30, capture/check .68, critical 1.45, blunder .72)',
   (() => {
     const base = tdelay(1400);
     const r = (v) => Math.round(base * v);
     const approx = (a, b) => Math.abs(a - b) <= 1;
     const book = tdelay(1400, { isBook: true }, NOTANK_SEQ);
-    const early = tdelay(1400, { moveNumber: 2 }, TANK_SEQ);
+    const early = tdelay(1400, { moveNumber: 2 }, NOTANK_SEQ);
     const recap = tdelay(1400, { isRecapture: true }, NOTANK_SEQ);
     const cap = tdelay(1400, { isCapture: true }, TANK_SEQ);
     const chk = tdelay(1400, { isCheck: true }, TANK_SEQ);
@@ -1033,28 +1033,32 @@ check('timing: shape multipliers (book/early .55, recapture .30, capture/check .
     const slow = tdelay(1400, { style: { speed: 1.4 } }, TANK_SEQ);
     const c0 = tdelay(1400, { complexity: 0 }, TANK_SEQ);
     const c1 = tdelay(1400, { complexity: 1 }, TANK_SEQ);
-    return approx(book, r(0.55)) && approx(early, r(0.55)) && approx(recap, r(0.30)) &&
-      approx(cap, r(0.68)) && approx(chk, r(0.68)) && approx(crit, r(1.55)) &&
-      approx(blun, r(0.72)) && approx(first, r(1.15)) && approx(mat, r(0.82)) &&
+    // Openings are never "critical": a book/opening critical flag adds no boost.
+    const critOpen = tdelay(1400, { isCritical: true, phase: 'opening' }, NOTANK_SEQ);
+    const noCritOpen = tdelay(1400, { phase: 'opening' }, NOTANK_SEQ);
+    return approx(book, r(0.42)) && approx(early, r(0.42)) && approx(recap, r(0.30)) &&
+      approx(cap, r(0.68)) && approx(chk, r(0.68)) && approx(crit, r(1.45)) &&
+      approx(blun, r(0.72)) && approx(first, r(1.08)) && approx(mat, r(0.82)) &&
       approx(tilt, r(1 - 0.18 * 0.5)) && approx(fast, r(0.78)) && approx(slow, r(1.4)) &&
-      approx(c0, Math.round(base * 0.6 / 1.275)) && approx(c1, Math.round(base * 1.95 / 1.275));
+      approx(c0, Math.round(base * 0.6 / 1.275)) && approx(c1, Math.round(base * 1.95 / 1.275)) &&
+      approx(critOpen, noCritOpen);
   })());
 check('timing: phase inverted-U factors match the calibrated linear-in-Elo formulas',
   (() => {
-    return [600, 1400, 2200, 3600].every(e => {
+    return [600, 1400, 2200, 2800].every(e => {
       const p = humanBandParams(e);
       const en = Math.max(0, Math.min(1, (p.elo - 100) / 3500));
       const base = tdelay(e);
-      const op = tdelay(e, { phase: 'opening' });
+      const op = tdelay(e, { phase: 'opening' }, NOTANK_SEQ);
       const mid = tdelay(e, { phase: 'middlegame' });
       const eg = tdelay(e, { phase: 'endgame' });
-      const approx = (a, b) => Math.abs(a - b) <= 1;
-      return approx(op, Math.round(base * (0.86 - 0.28 * en))) &&
+      const approx = (a, b) => Math.abs(a - b) <= 2;
+      return approx(op, Math.max(160, Math.round(base * (0.62 - 0.24 * en)))) &&
         approx(mid, Math.round(base * 1.04)) &&
         approx(eg, Math.round(base * (0.64 - 0.04 * en))) &&
         op < mid && eg < mid;
     });
-  })(), [600, 2200, 3600].map(e => e + ':' + tdelay(e, { phase: 'opening' }) + '/' +
+  })(), [600, 2200, 2800].map(e => e + ':' + tdelay(e, { phase: 'opening' }, NOTANK_SEQ) + '/' +
     tdelay(e, { phase: 'middlegame' }) + '/' + tdelay(e, { phase: 'endgame' })).join(' '));
 check('timing: quick reflex branch and quickChance boosts/clamps',
   (() => {
@@ -1065,13 +1069,13 @@ check('timing: quick reflex branch and quickChance boosts/clamps',
       const timeShort = myMs != null && myMs < 15000;
       const earlyMove = o.moveNumber != null && o.moveNumber <= 2;
       let q = p.quickRate;
-      if (o.isBook || earlyMove) q += 0.20;
+      if (o.isBook || earlyMove) q += 0.30;
       if (o.isRecapture) q += 0.34; else if (o.isCapture || o.isCheck) q += 0.14;
       if (o.isFirstMove) q *= 0.45;
       if (o.isCritical) q *= 0.30;
       if (o.isBlunder) q += 0.10;
       if (timeShort || fastClock) q += 0.14;
-      if (o.phase === 'opening') q += 0.04;
+      if (o.phase === 'opening') q += 0.08;
       if (o.phase === 'endgame') q += 0.05;
       return Math.max(0.02, Math.min(0.62, q));
     }
@@ -1108,19 +1112,20 @@ check('timing: quick reflex branch and quickChance boosts/clamps',
   })());
 const p14 = p1400;
 const base14 = p14.thinkBaseMs * 1.275 * Math.exp(-0.5 * p14.thinkSigma * p14.thinkSigma);
+const tcFactorAt = (ms) => Math.max(1, Math.min(1.75, 1 + (ms - 75000) / 300000 * 0.4));
 check('timing: clock factors, time-control scaling, relative time and fast-clock caps',
   (() => {
     const approx = (a, b) => Math.abs(a - b) <= 1;
     const md = (extra) => humanThinkDelayMs(Object.assign({ elo: 1400, mode: 'game', complexity: 0.5,
       rng: seqRng(TANK_SEQ) }, extra));
     const even5 = md({ myTimeMs: 300000, oppTimeMs: 300000 });
-    const exp5 = base14 * 1.6375 * 1.01;
+    const exp5 = base14 * tcFactorAt(300000) * 1.01;
     const even10 = md({ myTimeMs: 600000, oppTimeMs: 600000 });
-    const exp10 = base14 * 2.4875 * 1.01;
+    const exp10 = base14 * tcFactorAt(600000) * 1.01;
     const oneMin = md({ myTimeMs: 60000, oppTimeMs: 60000 });
     const exp1 = base14 * 0.45 * 1.01;
     const ahead = md({ myTimeMs: 600000, oppTimeMs: 60000 });
-    const expAhead = base14 * 2.4875 * 1.25 * 1.01;
+    const expAhead = base14 * tcFactorAt(600000) * 1.25 * 1.01;
     const short = md({ myTimeMs: 12000, oppTimeMs: 300000 });
     // Under 15s the tank roll is short-circuited, so the jitter draw lands on .99.
     const expShort = base14 * 0.30 * 0.55 * (0.85 + 0.99 * 0.32);
@@ -1128,18 +1133,18 @@ check('timing: clock factors, time-control scaling, relative time and fast-clock
     const expNear30 = base14 * 0.45 * 0.55 * 1.01;
     return approx(even5, exp5) && approx(even10, exp10) && approx(oneMin, exp1) &&
       approx(ahead, expAhead) && approx(short, expShort) && approx(near30, expNear30) &&
-      inBounds(even5, 160, 9000) && inBounds(oneMin, 160, 4800) && inBounds(short, 80, 960);
+      tcFactorAt(600000) <= 1.75 && tcFactorAt(300000) < 1.4 &&
+      inBounds(even5, 160, 6500) && inBounds(oneMin, 160, 4800) && inBounds(short, 80, 960);
     function inBounds(v, lo, hi) { return v >= lo && v <= hi; }
   })(), '5min=' + tdelay(1400, { myTimeMs: 300000, oppTimeMs: 300000 }) +
   ' 1min=' + tdelay(1400, { myTimeMs: 60000, oppTimeMs: 60000 }));
 check('timing: AR(1) lag interpolation toward previous think time and clamping',
   (() => {
     let ok = true;
-    const raw = base14; // neutral elo 1400 (z=0, no jitter)
     for (const [e, prev] of [[600, 3000], [1400, 3000], [3600, 3000], [1400, 200], [1400, 99999]]) {
       const p = humanBandParams(e);
-      const rawe = p.thinkBaseMs * 1.275 * 1.15 * Math.exp(-0.5 * p.thinkSigma * p.thinkSigma);
-      const prevC = Math.max(100, Math.min(30000, prev));
+      const rawe = p.thinkBaseMs * 1.275 * 1.10 * Math.exp(-0.5 * p.thinkSigma * p.thinkSigma);
+      const prevC = Math.max(100, Math.min(12000, prev));
       const expected = Math.round(Math.exp((1 - p.lagRho) * Math.log(rawe) + p.lagRho * Math.log(prevC)) * 1.01);
       const obs = humanThinkDelayMs({ elo: e, mode: 'game', complexity: 0.5, prevThinkMs: prev,
         rng: seqRng(TANK_SEQ) });
@@ -1149,25 +1154,29 @@ check('timing: AR(1) lag interpolation toward previous think time and clamping',
     const sameHi = tdelay(1400, { prevThinkMs: 99999 });
     return ok && sameLo === sameHi && tdelay(1400, { prevThinkMs: 200 }) < tdelay(1400, { prevThinkMs: 3000 });
   })());
-check('timing: pace matching blends opponent pace; banked clock adds time; <=8% fast-clock cap',
+check('timing: pace matching blends opponent pace with a bounded pull; banked clock adds little; <=8% fast-clock cap',
   (() => {
     const md = (extra) => humanThinkDelayMs(Object.assign({ elo: 1400, mode: 'game', complexity: 0.5,
       rng: seqRng(TANK_SEQ) }, extra));
-    const raw5 = base14 * 1.6375;
+    const pace = (raw, oppPace) => Math.min(raw * 0.75 + Math.min(oppPace, 12000) * 0.25, raw * 1.6 + 400);
+    const raw5 = base14 * tcFactorAt(300000);
     const slow = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 4000 });
     const fast = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 700 });
-    const expSlow = Math.round((raw5 * 0.62 + 4000 * 0.38) * 1.01);
-    const expFast = Math.round((raw5 * 0.62 + 700 * 0.38) * 1.01);
-    const rawAhead = base14 * 1.9208333333;
+    const expSlow = Math.round(pace(raw5, 4000) * 1.01);
+    const expFast = Math.round(pace(raw5, 700) * 1.01);
+    const rawAhead = base14 * tcFactorAt(400000);
     const aheadPace = md({ myTimeMs: 400000, oppTimeMs: 360000, oppPaceMs: 2000 });
-    const expAheadPace = Math.round((rawAhead * 0.62 + 2000 * 0.38 + 800) * 1.01);
+    const expAheadPace = Math.round((pace(rawAhead, 2000) + 240) * 1.01);
+    // A huge opponent pace must not pin every move to the cap: bounded pull.
+    const afkPace = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 120000 });
     const bulletSlow = md({ myTimeMs: 55000, oppTimeMs: 55000, oppPaceMs: 4000 });
     return Math.abs(slow - expSlow) <= 1 && Math.abs(fast - expFast) <= 1 &&
       Math.abs(aheadPace - expAheadPace) <= 2 && slow > fast * 1.4 &&
       aheadPace > md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 2000 }) &&
-      bulletSlow <= 4400;
+      afkPace > slow && afkPace <= Math.ceil((raw5 * 1.6 + 400) * 1.01) &&
+      bulletSlow <= Math.ceil((base14 * 0.45 * 1.25 + 100) * 1.01);
   })());
-check('timing: caps by mode/clock and human floors (normal 160ms, scramble 80ms)',
+check('timing: caps by mode/clock, hard opening/book caps and human floors (normal 160ms, scramble 80ms)',
   (() => {
     const huge = [0.99, 1e-6, 0.01, 0.99, 0.5];
     const h = (extra) => humanThinkDelayMs(Object.assign({ elo: 1400, mode: 'game', complexity: 0.5,
@@ -1180,12 +1189,20 @@ check('timing: caps by mode/clock and human floors (normal 160ms, scramble 80ms)
     const tiny = h({ myTimeMs: 1000 });
     const puzzle = h({ mode: 'puzzle' });
     const rush = h({ mode: 'puzzle-rush' });
+    const hugeNoTank = [0.99, 1e-6, 0.01, 0.5];
+    const oh = (extra) => humanThinkDelayMs(Object.assign({ elo: 1400, mode: 'game', complexity: 1,
+      rng: seqRng(hugeNoTank) }, extra));
+    const opBook = oh({ phase: 'opening', isBook: true, moveNumber: 5, myTimeMs: 600000, oppTimeMs: 600000 });
+    const opNonBook = oh({ phase: 'opening', moveNumber: 6, myTimeMs: 600000, oppTimeMs: 600000 });
+    const firstMove = oh({ isFirstMove: true, isBook: true, moveNumber: 1, myTimeMs: 600000, oppTimeMs: 600000 });
+    const midGame = oh({ phase: 'middlegame', isCritical: true, myTimeMs: 600000, oppTimeMs: 600000 });
     const quickScramble = humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5,
       myTimeMs: 12000, rng: seqRng([0.001, 0.5]) });
     const quickNormal = humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5,
       rng: seqRng([0.001, 0.5]) });
-    return norm === 9000 && longClock === 12000 && five === 12000 && one === 4800 &&
+    return norm === 5000 && longClock === 6500 && five === 6500 && one === 4800 &&
       scramble === 960 && tiny === 400 && puzzle === 6000 && rush === 2600 &&
+      opBook === 1400 && opNonBook === 2200 && firstMove === 1400 && midGame === 6500 &&
       quickScramble === 150 && quickNormal === 290;
   })());
 check('timing: long-think tail is heavier at 2200 (sigma .67) than 600 (sigma .56); quickRate rises at 3000+',
@@ -1193,6 +1210,25 @@ check('timing: long-think tail is heavier at 2200 (sigma .67) than 600 (sigma .5
   p3000.quickRate > p2200.quickRate * 2 && p3600.quickRate > p3000.quickRate &&
   p3000.thinkBaseMs < p1400.thinkBaseMs * 0.3 && p3600.thinkBaseMs === 260 &&
   p2200.lagRho > p600.lagRho);
+check('timing: realistic 10+0 opening is fast at every band (book avg<1.2s cap 1.4s, non-book avg<2s cap 2.2s)',
+  BANDS36.every(e => {
+    const rng = mulberry32(e + 4321);
+    let sumB = 0, sumN = 0, maxB = 0, maxN = 0;
+    const n = 400;
+    for (let i = 0; i < n; i++) {
+      const b = humanThinkDelayMs({ elo: e, mode: 'game', complexity: 0.8, phase: 'opening',
+        moveNumber: 4, isBook: true, myTimeMs: 600000, oppTimeMs: 600000, oppPaceMs: 5000, rng });
+      const nb = humanThinkDelayMs({ elo: e, mode: 'game', complexity: 0.8, phase: 'opening',
+        moveNumber: 7, isBook: false, myTimeMs: 600000, oppTimeMs: 600000, oppPaceMs: 5000, rng });
+      sumB += b; sumN += nb; if (b > maxB) maxB = b; if (nb > maxN) maxN = nb;
+    }
+    return maxB <= 1400 && maxN <= 2200 && sumB / n <= 1200 && sumN / n <= 2000;
+  }), '1200: book avg ' + (() => {
+    const rng = mulberry32(1200 + 4321); let s = 0;
+    for (let i = 0; i < 400; i++) s += humanThinkDelayMs({ elo: 1200, mode: 'game', complexity: 0.8,
+      phase: 'opening', moveNumber: 4, isBook: true, myTimeMs: 600000, oppTimeMs: 600000, oppPaceMs: 5000, rng });
+    return Math.round(s / 400) + 'ms';
+  })());
 check('timing: empirical AR(1) log correlation sits in the calibrated band',
   (() => {
     function ac(elo) {

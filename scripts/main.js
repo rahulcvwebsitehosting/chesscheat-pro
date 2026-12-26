@@ -1754,7 +1754,8 @@ function noteOpponentPace(mover, now) {
   if (S.oppTurnStartedAt) {
     const sample = now - S.oppTurnStartedAt;
     if (sample >= 250 && sample <= 180000) {
-      const adjusted = Math.max(300, sample - 350);
+      // Cap a single slow/AFK sample so it cannot pin our pace to the cap.
+      const adjusted = Math.max(300, Math.min(12000, sample - 350));
       S.oppPaceMs = S.oppPaceMs == null ? adjusted
         : Math.round(S.oppPaceMs * 0.65 + adjusted * 0.35);
     }
@@ -1838,7 +1839,17 @@ function maybeAutoplay() {
     } else if (nonPawnNow != null) {
       thinkPhase = nonPawnNow <= 20 ? 'endgame' : (nonPawnNow >= 34 ? 'opening' : 'middlegame');
     }
-    const isCritical = complexity > 0.55 && (materialDiff == null || Math.abs(materialDiff) < 2.5);
+    // A "critical" position is one with essentially ONE good engine move
+    // (complexity near 0: <= 2 candidates within 50cp), never the opening and
+    // never a quiet position with many near-equal choices. The old `> 0.55`
+    // test was true almost every opening move with MultiPV 10 (many moves are
+    // within 50cp), which applied the critical-think boost AND cut the reflex
+    // chance by 70% on every opening move — why Human mode took many seconds
+    // per opening move.
+    const isCritical = thinkPhase !== 'opening' &&
+      (moveNumber == null || moveNumber > 10) &&
+      complexity <= 0.25 &&
+      (materialDiff == null || Math.abs(materialDiff) < 2.5);
     const isFirstMove = !!(S.historyFromStart && S.uciHistory && !S.uciHistory.length);
     const hp = S.analysis && S.analysis.humanPick;
     const isBlunder = !!(hp && (hp.kind === 'blunder' ||
