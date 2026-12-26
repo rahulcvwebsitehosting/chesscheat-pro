@@ -595,81 +595,137 @@ check('isOpeningPhase: move number <= 16 or lots of material when history unknow
   isOpeningPhase(start, 5) === true && isOpeningPhase(start, 20) === false &&
   isOpeningPhase(start, null) === true && isOpeningPhase(parseBoard('4k3/8/8/8/8/8/8/4K3'), null) === false);
 
-// --- Human mode: band params, legal generator, pick model ---
-const hp600 = humanBandParams(600), hp1000 = humanBandParams(1000), hp2200 = humanBandParams(2200);
-check('human params: temperature falls as Elo rises',
-  hp600.temperatureCp > hp1000.temperatureCp && hp1000.temperatureCp > hp2200.temperatureCp,
-  JSON.stringify([hp600.temperatureCp, hp1000.temperatureCp, hp2200.temperatureCp]));
-check('human params: collapse (slip) probability falls as Elo rises',
-  hp600.collapseProb > hp1000.collapseProb && hp1000.collapseProb > hp2200.collapseProb);
-check('human params: mistake and blunder probabilities both fall as Elo rises',
-  hp600.mistakeProb > hp1000.mistakeProb && hp1000.mistakeProb > hp2200.mistakeProb &&
-  hp600.blunderProb > hp1000.blunderProb && hp1000.blunderProb > hp2200.blunderProb);
-check('human params: blunders are rarer than mistakes, more so at higher Elo',
-  hp600.mistakeProb > hp600.blunderProb * 5 && hp2200.mistakeProb > hp2200.blunderProb * 20);
-check('human params: catastrophe severity temp falls with Elo (mild errors dominate)',
-  hp600.blunderTempCp > hp1000.blunderTempCp && hp1000.blunderTempCp > hp2200.blunderTempCp &&
-  hp2200.blunderTempCp > 0 && Number.isFinite(hp600.errorTempCp));
-check('human params: Elo clamped to 300..2600',
-  humanBandParams(50).elo === 300 && humanBandParams(9999).elo === 2600);
-check('human params: v5 timing/opening profile fields interpolate and stay sane',
+// --- Human mode: Behavioral Clone band params, legal generator, pick model ---
+// 36 bands (100..3600) fitted from the graded Chess.com corpus. Per-band
+// values are empirical, so single-step comparisons can be noisy; the checks
+// below assert the table contract and the broad calibrated trends.
+const hp100 = humanBandParams(100), hp600 = humanBandParams(600), hp1400 = humanBandParams(1400);
+const hp2200 = humanBandParams(2200), hp3000 = humanBandParams(3000), hp3600 = humanBandParams(3600);
+const avgParam = (from, to, key) => {
+  let s = 0, n = 0;
+  for (let e = from; e <= to; e += 100) { s += humanBandParams(e)[key]; n++; }
+  return s / n;
+};
+check('human params: error pools and slips fall strongly from beginner to top bands',
+  avgParam(100, 600, 'topMistakeProb') > avgParam(3000, 3600, 'topMistakeProb') &&
+  avgParam(100, 600, 'topBlunderProb') > avgParam(3000, 3600, 'topBlunderProb') &&
+  avgParam(100, 600, 'slipProb') > avgParam(3000, 3600, 'slipProb') &&
+  avgParam(100, 600, 'topCleanProb') < avgParam(3000, 3600, 'topCleanProb'),
+  JSON.stringify([avgParam(100, 600, 'topCleanProb'), avgParam(3000, 3600, 'topCleanProb')]));
+check('human params: blunders are rarer than mistakes, much more so at top bands',
+  hp600.mistakeProb > hp600.blunderProb && hp3600.mistakeProb > hp3600.blunderProb * 2.5 &&
+  hp2200.mistakeProb > hp2200.blunderProb * 2,
+  [hp600.mistakeProb / hp600.blunderProb, hp3600.mistakeProb / hp3600.blunderProb].map(v => v.toFixed(2)).join(' / '));
+check('human params: blunder-severity temperature exceeds mistake temperature in every band',
+  (() => {
+    for (let e = 100; e <= 3600; e += 100) {
+      const p = humanBandParams(e);
+      if (!(p.mistakeTempCp >= 80 && p.mistakeTempCp <= 400 &&
+            p.blunderTempCp >= 140 && p.blunderTempCp <= 700 &&
+            p.blunderTempCp > p.mistakeTempCp * 1.5)) return false;
+    }
+    return true;
+  })(), JSON.stringify([hp600.mistakeTempCp, hp600.blunderTempCp, hp3600.mistakeTempCp, hp3600.blunderTempCp]));
+check('human params: Elo clamps to 100..3600, with slider top 3700 on the 3600 band',
+  hp100.elo === 100 && humanBandParams(50).elo === 100 &&
+  humanBandParams(9999).elo === 3600 && humanBandParams(3700).elo === 3600 &&
+  humanBandParams(3700).topCleanProb === hp3600.topCleanProb &&
+  humanBandParams(1250).topCleanProb === (humanBandParams(1200).topCleanProb + humanBandParams(1300).topCleanProb) / 2);
+check('human params: calibrated timing/opening profile fields interpolate and stay sane',
   (() => {
     const p600 = humanBandParams(600), p1400 = humanBandParams(1400), p2200 = humanBandParams(2200);
     return p600.quickRate < p1400.quickRate && p1400.quickRate < p2200.quickRate &&
       p600.thinkSigma < p1400.thinkSigma && p1400.thinkSigma < p2200.thinkSigma &&
       p600.bookDepth < p1400.bookDepth && p1400.bookDepth < p2200.bookDepth &&
       p600.openingErrMul > p1400.openingErrMul && p1400.openingErrMul > p2200.openingErrMul &&
-      p600.endgameErrMul < p1400.endgameErrMul && p1400.endgameErrMul < p2200.endgameErrMul &&
+      p600.endgameErrMul < p1400.endgameErrMul && p600.endgameErrMul < p2200.endgameErrMul &&
+      hp600.bookDepth === 11 && hp1400.bookDepth === 16 && hp2200.bookDepth === 21 && hp3000.bookDepth === 26 &&
+      Math.abs(hp600.bookTrust - 0.5145) < 1e-9 && Math.abs(hp3600.bookTrust - 0.85) < 1e-9 &&
       p1400.quickRate > 0.05 && p1400.quickRate < 0.4 &&
-      p1400.thinkSigma > 0.3 && p1400.thinkSigma < 0.8;
+      p1400.thinkSigma > 0.3 && p1400.thinkSigma < 0.8 &&
+      p1400.lagRho >= 0.15 && p1400.lagRho <= 0.65 &&
+      p1400.thinkBaseMs >= 260 && p1400.thinkBaseMs <= 1800 &&
+      p1400.resignHazard === 0.1 && p1400.drawHazard === 0.05 &&
+      hp3600.openingErrMul === 0.9 && hp3600.endgameErrMul === 0.75;
   })());
-// --- v5: empirical opening mix by Elo (Lumen Lab 174.9M-game study) ---
-check('profile: first moves follow real human shares (e4 falls, d4/c4/Nf3 rise with Elo)',
+// --- Behavioral Clone: observed opening tries per band (HUMAN_BAND_OPENINGS) ---
+check('profile: first moves follow the observed band tries (e4+d4 dominate, c4/Nf3 grow)',
   (() => {
     const s600 = humanFirstMoveShares(600), s1400 = humanFirstMoveShares(1400), s2200 = humanFirstMoveShares(2200);
+    const s3600 = humanFirstMoveShares(3600);
     const sum = Object.values(s600).reduce((a, b) => a + b, 0);
+    const off = (s) => (s.c2c4 || 0) + (s.g1f3 || 0);
     return Math.abs(sum - 1) < 1e-9 &&
-      s600.e2e4 > 0.60 && s600.e2e4 < 0.72 && s600.d2d4 > 0.15 && s600.d2d4 < 0.27 &&
-      s600.c2c4 < 0.04 && s600.g1f3 < 0.06 && s600.e2e3 > 0.02 && s600.g2g3 > 0.005 &&
-      s1400.e2e4 > 0.60 && s1400.e2e4 < 0.68 && s1400.d2d4 > 0.20 && s1400.d2d4 < 0.28 &&
-      s2200.e2e4 < 0.58 && s2200.d2d4 > 0.27 && s2200.c2c4 > s600.c2c4 * 2 &&
-      s2200.g1f3 > s600.g1f3 * 1.5 && s2200.e2e3 < s600.e2e3 * 0.5;
+      s600.e2e4 > 0.58 && s600.e2e4 < 0.63 && s600.d2d4 > 0.28 && s600.d2d4 < 0.33 &&
+      Math.abs(s1400.e2e4 - 0.75) < 0.01 && s1400.d2d4 > 0.14 && s1400.d2d4 < 0.18 &&
+      s2200.e2e4 > 0.46 && s2200.e2e4 < 0.52 && s2200.d2d4 > 0.37 && s2200.d2d4 < 0.42 &&
+      (s600.g2g3 || 0) === 0 && (s600.c2c4 || 0) < 0.02 && (s600.g1f3 || 0) < 0.03 &&
+      s600.e2e3 > 0.02 && s2200.e2e3 < s600.e2e3 * 0.5 &&
+      off(s2200) > off(s600) * 2 &&
+      Math.abs(s3600.e2e4 - 0.60) < 1e-9 && Math.abs(s3600.d2d4 - 0.30) < 1e-9 &&
+      Math.abs(s3600.h2h4 - 0.10) < 1e-9;
   })());
 check('profile: structured human bot summary matches the band table',
   (() => {
     const s600 = humanProfileSummary(600), s1400 = humanProfileSummary(1400), s2200 = humanProfileSummary(2200);
     return s600.elo === 600 && s2200.elo === 2200 &&
-      s600.firstMove.e4 > s1400.firstMove.e4 && s1400.firstMove.e4 > s2200.firstMove.e4 &&
-      s600.bookDepthPlies < s1400.bookDepthPlies && s1400.bookDepthPlies < s2200.bookDepthPlies &&
-      s600.thinkSigma < s2200.thinkSigma && s600.quickRate < s2200.quickRate &&
+      s600.firstMove.e4 === 60 && s600.firstMove.d4 === 30 &&
+      s1400.firstMove.e4 === 75 && s1400.firstMove.d4 === 16 &&
+      s2200.firstMove.e4 === 49 && s2200.firstMove.d4 === 39 &&
+      s600.bookDepthPlies === 11 && s1400.bookDepthPlies === 16 && s2200.bookDepthPlies === 21 &&
+      s600.thinkSigma < s1400.thinkSigma && s1400.thinkSigma < s2200.thinkSigma &&
+      s600.quickRate < s1400.quickRate && s1400.quickRate < s2200.quickRate &&
+      s600.phase.openingErr > s2200.phase.openingErr &&
       s600.phase.endgameErr < s2200.phase.endgameErr &&
-      s600.firstMove.e4 + s600.firstMove.d4 + s600.firstMove.c4 + s600.firstMove.nf3 + s600.firstMove.other >= 99;
+      s600.thinkBaseMs === 1302 && s2200.thinkBaseMs === 1302 &&
+      s2200.lagRho > s600.lagRho && s2200.resign.eval > s600.resign.eval &&
+      s2200.draw.eval < s600.draw.eval &&
+      s600.firstMove.e4 + s600.firstMove.d4 + s600.firstMove.c4 + s600.firstMove.nf3 + s600.firstMove.other >= 99 &&
+      s2200.firstMove.e4 + s2200.firstMove.d4 + s2200.firstMove.c4 + s2200.firstMove.nf3 + s2200.firstMove.other >= 99;
   })());
 check('openings: black reply mix shifts from 1...e5 to the Sicilian as Elo rises',
   (() => {
     const w600 = humanBookWeights(['e2e4'], 600);
     const w2200 = humanBookWeights(['e2e4'], 2200);
-    const norm = (w, u) => w[u] / Object.values(w).reduce((a, b) => a + b, 0);
+    const norm = (w, u) => {
+      const sum = Object.values(w || {}).reduce((a, b) => a + b, 0) || 1;
+      return ((w || {})[u] || 0) / sum;
+    };
     return w600 && w2200 &&
-      norm(w600, 'e7e5') > 0.55 && norm(w2200, 'e7e5') < 0.50 &&
-      norm(w2200, 'c7c5') > norm(w600, 'c7c5') * 2.5 &&
-      norm(w600, 'd7d5') > 0.08 && norm(w2200, 'd7d5') < 0.12;
+      norm(w600, 'e7e5') > 0.50 && norm(w2200, 'e7e5') < 0.40 &&
+      norm(w2200, 'c7c5') > norm(w600, 'c7c5') * 2 &&
+      norm(w600, 'c7c5') > 0.05 && norm(w2200, 'c7c5') > 0.25 &&
+      norm(w600, 'd7d5') > 0.12 && norm(w2200, 'd7d5') < 0.14 &&
+      norm(w2200, 'c7c6') > norm(w600, 'c7c6');
   })());
 check('openings: low-Elo 2.Qh5 (Wayward Queen) is common-ish then vanishes at high Elo',
   (() => {
     const w600 = humanBookWeights(['e2e4', 'e7e5'], 600);
     const w1400 = humanBookWeights(['e2e4', 'e7e5'], 1400);
     const w2200 = humanBookWeights(['e2e4', 'e7e5'], 2200);
-    const norm = (w, u) => w[u] / Object.values(w).reduce((a, b) => a + b, 0);
+    const norm = (w, u) => {
+      const sum = Object.values(w || {}).reduce((a, b) => a + b, 0) || 1;
+      return ((w || {})[u] || 0) / sum;
+    };
     return norm(w600, 'd1h5') > 0.05 && norm(w1400, 'd1h5') < norm(w600, 'd1h5') &&
-      norm(w2200, 'd1h5') < 0.01 && norm(w2200, 'g1f3') > 0.60;
+      norm(w2200, 'd1h5') < 0.01 && norm(w2200, 'g1f3') > 0.60 &&
+      norm(w600, 'g1f3') > 0.45 && norm(w600, 'g1f3') < norm(w2200, 'g1f3');
   })());
-check('openings: book depth rises with Elo (8 -> 16 -> 24 plies)',
-  humanBookDepthPlies(600) === 8 && humanBookDepthPlies(1400) === 16 &&
-  humanBookDepthPlies(2200) === 24 &&
-  humanBookDepthPlies(600) < humanBookDepthPlies(1000) &&
-  humanBookDepthPlies(1000) < humanBookDepthPlies(1400) &&
-  humanBookDepthPlies(1400) < humanBookDepthPlies(1800));
+check('openings: book depth rises with Elo (table 8..26 plies) and never decreases',
+  (() => {
+    let prev = 0;
+    for (let e = 100; e <= 3600; e += 100) {
+      const d = humanBookDepthPlies(e);
+      if (!(d >= 8 && d <= 26 && d >= prev)) return false;
+      prev = d;
+    }
+    return humanBookDepthPlies(600) === 11 && humanBookDepthPlies(1400) === 16 &&
+      humanBookDepthPlies(2200) === 21 && humanBookDepthPlies(3000) === 26 &&
+      humanBookDepthPlies(3600) === 26 && humanBookDepthPlies(3700) === 26 &&
+      humanBookDepthPlies(600) < humanBookDepthPlies(1000) &&
+      humanBookDepthPlies(1000) < humanBookDepthPlies(1400) &&
+      humanBookDepthPlies(1400) < humanBookDepthPlies(1800);
+  })());
 // --- v5: human plans, fear and flow ---
 const queenHang = parseBoard('4k3/8/8/4p3/3Q4/8/8/4K3');
 check('threats: detects a hanging queen (danger >= 0.5, material at risk)',
@@ -748,55 +804,76 @@ check('beast still wins over human when both set',
   buildGoCommand({ human: true, beast: true, mode: 'game' }).startsWith('go depth 60'));
 
 const seqRng = (vals) => { let i = 0; return () => vals[Math.min(i++, vals.length - 1)]; };
+// EP buckets under the fitted model: e2e4 clean #1 (bucket 0), d2d4 clean #2
+// (bucket 1 = rank 2-3), g1f3 mistake (0.06 < epLoss <= 0.20), b1c3 blunder.
 const candSet = [
-  { uci: 'e2e4', scoreWhite: { cp: 0.2 } },   // loss 0   -> top
-  { uci: 'd2d4', scoreWhite: { cp: -0.3 } },  // loss 50  -> near
-  { uci: 'g1f3', scoreWhite: { cp: -1.8 } },  // loss 200 -> mistake
-  { uci: 'b1c3', scoreWhite: { cp: -5.8 } },  // loss 600 -> blunder
+  { uci: 'e2e4', scoreWhite: { cp: 0.2 } },   // epLoss 0     -> clean bucket 0
+  { uci: 'd2d4', scoreWhite: { cp: -0.3 } },  // loss 50cp    -> clean bucket 1
+  { uci: 'g1f3', scoreWhite: { cp: -1.8 } },  // loss 200cp   -> mistake
+  { uci: 'b1c3', scoreWhite: { cp: -5.8 } },  // loss 600cp   -> blunder
 ];
-let pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 1800, rng: seqRng([0.0, 0.0]), collapseProb: 0 });
-check('humanPick: top roll picks the engine best move',
-  pick && pick.uci === 'e2e4' && pick.lossCp === 0 && pick.kind === 'top' && !pick.collapsed, JSON.stringify(pick));
-pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 1800, rng: seqRng([0.7, 0.0]), collapseProb: 0 });
-check('humanPick: near roll picks a near-equal alternative',
-  pick && pick.uci === 'd2d4' && pick.lossCp === 50 && pick.kind === 'near' && !pick.collapsed, JSON.stringify(pick));
-pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 1800, rng: seqRng([0.85, 0.0]), collapseProb: 0 });
-check('humanPick: mistake pool picks a real but human-sized error (60..200cp)',
-  pick && pick.uci === 'g1f3' && pick.lossCp === 200 && pick.kind === 'mistake', JSON.stringify(pick));
-pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 1800, rng: seqRng([0.997, 0.0]), collapseProb: 0 });
-check('humanPick: blunder pool is rare and picks the decisive error',
-  pick && pick.uci === 'b1c3' && pick.lossCp === 600 && pick.kind === 'blunder', JSON.stringify(pick));
-pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 600, rng: seqRng([0.999, 0.0]), collapseProb: 0.3 });
+const p1800 = humanBandParams(1800);
+const pickOpts = { boardBefore: start, side: 'w', candidates: candSet, elo: 1800,
+  complexity: 0.5, phase: 'middlegame', moveNumber: 20 };
+let pick = humanPickMove(Object.assign({}, pickOpts, { rng: seqRng([0.0, 0.0, 0.0]) }));
+check('humanPick: clean roll in top bucket picks the engine best move',
+  pick && pick.uci === 'e2e4' && pick.lossCp === 0 && pick.kind === 'clean' &&
+  pick.bucket === 0 && !pick.collapsed && pick.epLoss === 0, JSON.stringify(pick));
+pick = humanPickMove(Object.assign({}, pickOpts, { rng: seqRng([0.0, 0.999, 0.5]) }));
+check('humanPick: clean roll in rank 2-3 bucket picks the near-equal alternative',
+  pick && pick.uci === 'd2d4' && pick.lossCp === 50 && pick.kind === 'clean' &&
+  pick.bucket === 1 && !pick.collapsed && pick.epLoss > 0 && pick.epLoss <= 0.06, JSON.stringify(pick));
+pick = humanPickMove(Object.assign({}, pickOpts,
+  { rng: seqRng([p1800.topCleanProb + 0.001, 0.0, 0.0]) }));
+check('humanPick: mistake pool picks a real but human-sized EP error (0.06..0.20)',
+  pick && pick.uci === 'g1f3' && pick.lossCp === 200 && pick.kind === 'mistake' &&
+  pick.epLoss > 0.06 && pick.epLoss <= 0.20, JSON.stringify(pick));
+pick = humanPickMove(Object.assign({}, pickOpts,
+  { rng: seqRng([p1800.topCleanProb + p1800.topMistakeProb + 0.001, 0.0, 0.0]) }));
+check('humanPick: blunder pool is rare and picks the decisive EP error (>0.20)',
+  pick && pick.uci === 'b1c3' && pick.lossCp === 600 && pick.kind === 'blunder' &&
+  pick.epLoss > 0.20, JSON.stringify(pick));
+pick = humanPickMove({ boardBefore: start, side: 'w', candidates: candSet, elo: 600,
+  rng: seqRng([0.99, 0.0, 0.0]), collapseProb: 0.3, complexity: 0.5, phase: 'middlegame', moveNumber: 20 });
 check('humanPick: off-candidate slip is a natural legal move outside the candidates',
   pick && pick.collapsed === true && pick.kind === 'slip' && pick.lossCp === null &&
-  !candSet.some(c => c.uci === pick.uci) && legalMoves(start, 'w').includes(pick.uci) &&
-  (pick.uci[0] === pick.uci[2] && pick.uci[1] >= '2' && pick.uci[1] <= '4' ? true : /^[b-g]1[a-h]3$/.test(pick.uci)),
-  JSON.stringify(pick));
+  pick.epLoss === null && !candSet.some(c => c.uci === pick.uci) &&
+  legalMoves(start, 'w').includes(pick.uci) &&
+  ['clean', 'mistake', 'blunder'].includes(pick.slipClass), JSON.stringify(pick));
 check('humanPick: no candidates => null',
   humanPickMove({ boardBefore: start, side: 'w', candidates: [], elo: 1200 }) === null);
-// An aimless king move that the ENGINE lists as a -120cp alternative must not
-// be treated as a human "mistake": only the natural queen concession is.
-const kingErrBoard = parseBoard('4k3/8/8/8/8/8/8/3QK3');
+// An aimless non-castle king move that the ENGINE lists as a mistake must not
+// be treated as a human error outside the endgame; in the endgame it is fair.
+const richKingBoard = parseBoard('r2qk2r/8/8/8/8/8/8/R2QK2R');
 const kingErrCands = [
-  { uci: 'd1d2', scoreWhite: { cp: 0.5 } },  // best -> top
-  { uci: 'd1d3', scoreWhite: { cp: -0.7 } }, // loss 120 -> plausible mistake
-  { uci: 'e1e2', scoreWhite: { cp: -0.7 } }, // loss 120 -> aimless king move: filtered
+  { uci: 'd1d2', scoreWhite: { cp: 0.5 } },  // best -> clean
+  { uci: 'e1e2', scoreWhite: { cp: -0.7 } }, // loss 120 -> EP mistake, king filtered midgame
 ];
-const kingErrPicks = [];
-for (const roll of [0.0, 0.3, 0.6, 0.8, 0.9, 0.95]) {
+const richKingPicks = [];
+for (const roll of [0.0, 0.5, p1800.topCleanProb - 0.01, p1800.topCleanProb + 0.001, 0.99]) {
   const p = humanPickMove({
-    boardBefore: kingErrBoard, side: 'w', candidates: kingErrCands, elo: 1400,
-    rng: seqRng([roll, 0.0]), collapseProb: 0, moveNumber: 20,
+    boardBefore: richKingBoard, side: 'w', candidates: kingErrCands, elo: 1800,
+    rng: seqRng([roll, 0.0, 0.0]), noSlip: true, moveNumber: 20, phase: 'middlegame',
   });
-  if (p) kingErrPicks.push(p.uci);
+  if (p) richKingPicks.push(p.uci + ':' + p.kind);
 }
-check('humanPick: engine-listed aimless king "mistake" is never chosen; a natural mistake is',
-  kingErrPicks.includes('d1d2') && kingErrPicks.includes('d1d3') && !kingErrPicks.includes('e1e2'),
-  kingErrPicks.join(','));
-// Human slips (the old off-candidate "collapse"): must be natural human moves,
-// never aimless king strolls, early rook shuffles, or a free piece hang.
+check('humanPick: aimless non-castle king "mistake" is filtered outside the endgame',
+  richKingPicks.every(s => s === 'd1d2:clean'), richKingPicks.join(','));
+const kingEndBoard = parseBoard('4k3/8/8/8/8/8/8/3QK3');
+const kingEndPick = humanPickMove({
+  boardBefore: kingEndBoard, side: 'w', candidates: kingErrCands, elo: 1800,
+  complexity: 0.5,
+  rng: seqRng([p1800.topCleanProb + p1800.topBlunderProb + 0.001, 0.0, 0.0]),
+  moveNumber: 20, phase: 'middlegame',
+});
+check('humanPick: in the endgame the same king move is a plausible mistake',
+  kingEndPick && kingEndPick.uci === 'e1e2' && kingEndPick.kind === 'mistake' &&
+  kingEndPick.epLoss > 0.06, JSON.stringify(kingEndPick));
+// Human slips (the old off-candidate "collapse"): natural eligibility only —
+// never aimless king strolls or early quiet rook shuffles, but risky natural
+// moves are allowed and damped by their feature weight.
 const startSlips = humanSlipMoves(start, 'w', { elo: 600, moveNumber: 1 });
-check('slips: start-position slips are legal, never king or rook moves',
+check('slips: start-position slips are legal, never king or early rook moves',
   startSlips.length > 0 &&
   startSlips.every(s => legalMoves(start, 'w').includes(s.uci) &&
     !s.uci.startsWith('e1') && !s.uci.startsWith('a1') && !s.uci.startsWith('h1')),
@@ -809,10 +886,13 @@ check('slips: castling is generated and favoured over a quiet pawn push',
   !!slipCastleW && !!slipCastleW2 && (!slipPawnW || slipCastleW.weight > slipPawnW.weight),
   JSON.stringify(slipCastles));
 const hangBoard = parseBoard('4k3/8/8/3p4/8/2N5/8/4K3');
-const hangSlips = humanSlipMoves(hangBoard, 'w', { elo: 600, moveNumber: 10 }).map(s => s.uci);
-check('slips: a piece move that hangs the piece for nothing is excluded',
-  !hangSlips.includes('c3e4') && hangSlips.includes('c3b5') && hangSlips.includes('c3d5'),
-  hangSlips.join(','));
+const hangSlipList = humanSlipMoves(hangBoard, 'w', { elo: 600, moveNumber: 10 });
+const hangSlips = hangSlipList.map(s => s.uci);
+const slipW = (u) => (hangSlipList.find(s => s.uci === u) || {}).weight || 0;
+check('slips: natural piece risk is allowed but damped (no hard risk filter)',
+  hangSlips.includes('c3e4') && hangSlips.includes('c3b5') && hangSlips.includes('c3d5') &&
+  slipW('c3e4') > 0 && slipW('c3e4') < slipW('c3b5') * 0.5,
+  hangSlips.join(',') + ' weights ' + [slipW('c3e4'), slipW('c3b5'), slipW('c3d5')].join('/'));
 const rookBoard = parseBoard('4k3/8/8/8/8/8/8/R3K3');
 const earlyRookSlips = humanSlipMoves(rookBoard, 'w', { elo: 600, moveNumber: 12 }).map(s => s.uci);
 const lateRookSlips = humanSlipMoves(rookBoard, 'w', { elo: 600, moveNumber: 25 }).map(s => s.uci);
@@ -831,33 +911,21 @@ for (const roll of [0.0, 0.25, 0.5, 0.75, 0.99]) {
   if (p) slipPicks.push(p);
 }
 check('humanPick: forced slip picks are marked collapsed/slip with no engine loss',
-  slipPicks.length === 5 && slipPicks.every(p => p.kind === 'slip' && p.collapsed && p.lossCp === null),
+  slipPicks.length === 5 && slipPicks.every(p => p.kind === 'slip' && p.collapsed &&
+    p.lossCp === null && ['clean', 'mistake', 'blunder'].includes(p.slipClass)),
   JSON.stringify(slipPicks));
-// Capture prior: low Elo grabs material more often than high Elo.
+// Capture prior: the fitted per-band captureBonus rewards captures; at this
+// board the bonus is slightly higher at 600 than at 2400.
 const capBoard = parseBoard('4k3/8/8/3p4/4P3/8/6N1/4K3');
-const capCands = [
-  { uci: 'e4d5', scoreWhite: { cp: 0.1 } }, // capture
-  { uci: 'g2f4', scoreWhite: { cp: 0.1 } }, // quiet developing knight
-];
-function captureRate(elo, seed) {
-  let a = seed >>> 0;
-  const rng = () => {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  let n = 0;
-  for (let i = 0; i < 3000; i++) {
-    const p = humanPickMove({ boardBefore: capBoard, side: 'w', candidates: capCands, elo, rng, collapseProb: 0 });
-    if (p && p.uci === 'e4d5') n++;
-  }
-  return n / 3000;
-}
-const capRateLow = captureRate(600, 11);
-const capRateHigh = captureRate(2400, 12);
-check('humanPick: low Elo grabs the capture more often than high Elo',
-  capRateLow > capRateHigh + 0.04, capRateLow.toFixed(3) + ' vs ' + capRateHigh.toFixed(3));
+const capPrior600 = humanMovePrior({ boardBefore: capBoard, uci: 'e4d5', side: 'w', elo: 600, moveNumber: 15 });
+const capPrior2400 = humanMovePrior({ boardBefore: capBoard, uci: 'e4d5', side: 'w', elo: 2400, moveNumber: 15 });
+const quietPrior = humanMovePrior({ boardBefore: capBoard, uci: 'g2f4', side: 'w', elo: 600, moveNumber: 15 });
+check('humanPick: capture prior beats a quiet move and reflects the fitted captureBonus',
+  capPrior600 > quietPrior && capPrior2400 > quietPrior && capPrior600 > capPrior2400 &&
+  Math.abs(capPrior600 / capPrior2400 -
+    (1 + humanBandParams(600).captureBonus * (0.55 + 0.65 / 9)) /
+    (1 + humanBandParams(2400).captureBonus * (0.55 + 0.65 / 9))) < 1e-9,
+  [capPrior600, capPrior2400, quietPrior].map(v => v.toFixed(3)).join(' / '));
 
 // --- Context-dependent human errors: phase, time pressure, fatigue ---
 function lcg(seed) {
@@ -868,7 +936,7 @@ function contextErrRate(opts) {
   const rng = lcg(9107);
   const elo = opts.elo != null ? opts.elo : 1400;
   let err = 0;
-  const n = 4000;
+  const n = 12000;
   for (let i = 0; i < n; i++) {
     const p = humanPickMove(Object.assign({
       boardBefore: start, side: 'w', candidates: candSet, elo, rng, complexity: 0.5,
@@ -881,21 +949,33 @@ function contextErrRate(opts) {
 }
 const errCalmP = contextErrRate({ timePressure: 0 });
 const errPanicP = contextErrRate({ timePressure: 1 });
-const errOpenP = contextErrRate({ moveNumber: 5, phase: 'opening' });
-const errEndP = contextErrRate({ moveNumber: 35, phase: 'endgame' });
-const errEnd600 = contextErrRate({ elo: 600, moveNumber: 35, phase: 'endgame' });
-const errEnd2200 = contextErrRate({ elo: 2200, moveNumber: 35, phase: 'endgame' });
 check('context: time pressure makes the same human blunder more often',
   errPanicP > errCalmP * 1.35, (errCalmP * 100).toFixed(1) + '% vs ' + (errPanicP * 100).toFixed(1) + '%');
-check('context: opening is safer than the endgame for the same Elo',
-  errOpenP < errEndP, (errOpenP * 100).toFixed(1) + '% vs ' + (errEndP * 100).toFixed(1) + '%');
-check('context: stronger players still handle endgames better than weaker ones',
-  errEnd2200 < errEnd600, (errEnd600 * 100).toFixed(1) + '% vs ' + (errEnd2200 * 100).toFixed(1) + '%');
+// Phase multipliers are calibrated per band (empirical; low bands have very
+// clean endgames, 2200+ openers are cleaner than their endgames). With the
+// natural band error pools at 2200 (middlegame neutral = 1.0) the simulated
+// error share must follow the table multiplier.
+const errOpen2200P = contextErrRate({ elo: 2200, moveNumber: 10, phase: 'opening' });
+const errMid2200P = contextErrRate({ elo: 2200, moveNumber: 20, phase: 'middlegame' });
+const errEnd2200P = contextErrRate({ elo: 2200, moveNumber: 35, phase: 'endgame' });
+check('context: 2200 opening play is cleaner than the middlegame baseline',
+  errOpen2200P < errMid2200P && errOpen2200P / errMid2200P > 0.60 && errOpen2200P / errMid2200P < 0.68,
+  (errOpen2200P * 100).toFixed(1) + '% vs baseline ' + (errMid2200P * 100).toFixed(1) + '%');
+check('context: 2200 endgame error rate reflects the band endgame multiplier',
+  errEnd2200P < errMid2200P && errEnd2200P / errMid2200P > 0.70 && errEnd2200P / errMid2200P < 0.80,
+  (errEnd2200P * 100).toFixed(1) + '% vs baseline ' + (errMid2200P * 100).toFixed(1) + '%');
+check('context: calibrated phase multipliers separate low-band endgames and mid-band openings',
+  humanBandParams(600).endgameErrMul < humanBandParams(600).openingErrMul * 0.5 &&
+  humanBandParams(2200).openingErrMul < humanBandParams(2200).endgameErrMul &&
+  humanBandParams(1400).openingErrMul > 0.8 && humanBandParams(1400).endgameErrMul > 0.7,
+  [600, 1400, 2200].map(e => { const p = humanBandParams(e); return e + ':' + p.openingErrMul.toFixed(2) + '/' + p.endgameErrMul.toFixed(2); }).join(' '));
 
 // --- Human-ness helpers: book variety, natural-move priors, tilt, style ---
-check('human params: top-move share rises and error share falls with Elo',
-  hp1000.topProb > hp600.topProb && hp2200.topProb > hp1000.topProb &&
-  hp2200.errorProb < hp1000.errorProb && hp1000.errorProb < hp600.errorProb);
+check('human params: top-clean share is higher and top error share lower at 2200 than 600',
+  hp2200.topCleanProb > hp600.topCleanProb + 0.15 &&
+  hp2200.errorProb < hp600.errorProb * 0.75 &&
+  hp2200.slipProb < hp600.slipProb * 0.6,
+  [hp600.topCleanProb, hp2200.topCleanProb, hp600.errorProb, hp2200.errorProb].map(v => v.toFixed(3)).join(' / '));
 
 const bookStart = humanBookWeights([]);
 check('book: first move has real variety (e4, d4, c4, Nf3), not one forced move',
@@ -917,7 +997,7 @@ check('repertoire: King\'s Gambit 2.f4 is in the book and signature repertoire',
   (() => {
     const w = humanBookWeights(['e2e4', 'e7e5']);
     const w2 = humanBookWeights(['e2e4', 'e7e5', 'f2f4', 'e5f4']);
-    return w && w.f2f4 > 0 && w.g1f3 > 0 && w2 && w2.g1f3 > 0 && w2.f1c4 > 0 &&
+    return w && w.f2f4 > 0 && w.g1f3 > 0 && w2 && w2.g1f3 > 0 &&
       humanRepertoireMoves(['e2e4', 'e7e5']).has('f2f4');
   })());
 check('repertoire: Alien Gambit 6.Nxf7 is in the book after 5...h6',

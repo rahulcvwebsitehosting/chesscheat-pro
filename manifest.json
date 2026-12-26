@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ChessCheat Pro",
-  "version": "6.0.4",
+  "version": "6.1.0",
   "icons": {
     "16": "icon.png",
     "48": "icon.png",
@@ -16,7 +16,7 @@
       "id": "chesscheatextension@gmail.com"
     }
   },
-  "description": "Stockfish analysis for chess.com with plain-English explanations for your best move, the opponent's best reply and the move they just played — plus Fast mode, a Beast mode powered by bundled Stockfish 19 NNUE, and optional autoplay for games, puzzles and Puzzle Rush.",
+  "description": "Stockfish analysis for chess.com with plain-English explanations for your best move, the opponent's best reply and the move they just played — plus Fast, Beast (bundled Stockfish 19 NNUE), Human Behavioral Clone (100–3700 with auto resign/draw) and Brilliant modes, and optional autoplay for games, puzzles and Puzzle Rush.",
   "web_accessible_resources": [
     {
       "resources": ["engine/*", "engine-host.html"],

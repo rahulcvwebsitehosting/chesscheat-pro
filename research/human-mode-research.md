@@ -1139,3 +1139,138 @@ hide must open only if extension is pressed"*.
 Chrome E2E: `promotion-e2e.js` PROMOTED (`a7b8q`, no manual click,
 `wqB8: true`), `panel-ui-e2e.js` 12/12, `castle-e2e.js` 10/10,
 `brilliant-e2e.js` 9/9, `game-review-e2e.js` 10/10, `human-e2e.js` PASS.
+
+### 10.13 v6.1.0 - Human Behavioral Clone (36 Elo bands from real Chess.com games) + auto resign/draw
+
+Requested: deep-analyze `chess_720_games_by_elo.docx` (720 real games, 20 per
+Elo band) and replicate its behavior in Human mode — occasional mistakes,
+brilliants/good moves, human-only choices, openings and per-move think time,
+with a separate clone per 100-Elo band covering **100–3700** (36 bands; 3700
+uses the capped 3600 band). The clone reproduces each band statistically in
+any position (no old-game replay / position lookup). Also add an optional
+auto resign/draw toggle that behaves like the band's players, while keeping
+Fast/Beast/Human/Brilliant exclusivity, max engine strength, autoplay,
+badges, eval bar, Rank Push and the v6.0.x promotion/panel/Game Review fixes.
+
+#### Corpus and engine grading
+- Parsed the 720-game docx into **36 bands × 20 games**, yielding 59,469
+  played moves. Every move was graded with native Stockfish 19
+  (`go depth 12`, `MultiPV 10`, 12 workers): 59,469 graded results, 11
+  stalemate/terminal positions, 0 unresolved. The previously built 38,435-move
+  sample was kept and merged.
+- Each move is attributed to the *mover's* band
+  (`moverBandOf(m.playerRating) === m.band`, so a low-rated player's moves in a
+  game tagged with another band do not pollute that band): 59,469 → **57,861**
+  doc rows (1,608 dropped). Combined corpus: **96,296 rows**, of which 4,322
+  are opening-book moves and **91,974** are non-book gradeable decisions.
+- No game or exact position is stored or replayed. Only fitted statistics
+  (34 per-band parameters) and per-band opening tries enter the extension.
+
+#### Fitted per-band profile (34 columns)
+`[elo, rank1, rank2_3, rank4_5, rank6_10, offCleanProb, offMistakeProb,
+offBlunderProb, topMistakeProb, topBlunderProb, mistakeTempCp,
+blunderTempCp, captureBonus, checkBonus, sacAffinity, openingErrMul,
+endgameErrMul, bookDepth, bookTrust, quickRate, thinkSigma, thinkBaseMs,
+rapidMul, blitzMul, bulletMul, lagRho, tiltBlunder, tiltMistake, tiltDecay,
+resignEval, resignHazard, drawEval, drawMoveMin, drawHazard]`
+
+- **Move-quality buckets** come from the grader's expected-points curve:
+  dedupe by UCI keeping the best `expectedPoints`, sort descending,
+  `epLoss = max(0, bestEp - ep)`. Clean moves are ranked into buckets
+  `[0]`, `[1..2]`, `[3..4]`, `[5..9]` and chosen by the fitted rank shares
+  (unavailable buckets are folded/omitted). Mistakes (`0.06 < epLoss <= 0.20`)
+  and blunders (`epLoss > 0.20`) are sampled from the real observed error pool
+  for the band, weighted by prior × `exp(-max(0, lossCp - floor) / temp)`
+  (floors 60/200 cp). Implausible engine-only errors are filtered out:
+  aimless non-castle king moves when not in check and not in the endgame, and
+  quiet non-capture rook moves during the opening (`moveNumber <= 16`).
+- **Natural slips** (`humanSlipMoves`) cover human-only moves outside the
+  engine candidates: legal captures, checks, recaptures, castling and
+  development — never a non-castle king stroll or a quiet rook shuffle before
+  move 25 (`moveNumber` null counts as early), and with no risk filter (a
+  natural move that happens to lose to a tactic is exactly the human error).
+  Slip severity is clean/mistake/blunder by the fitted slip shares.
+- **Context multipliers:** opening/endgame phase multipliers, position
+  complexity (`0.85 + 0.30 * complexity`), tilt (`1 + 2.2 * tilt`),
+  time-pressure on mistake/blunder/slip pools (`1 + 1.25p`,
+  `(1 + 1.25p)(1 + 0.35p)`, `1 + 2p`), and per-game `style.errorBias`, capped
+  at 0.92 total; unavailable pools fold into clean. `collapseProb`/`slipProb`
+  act as a slip-rate override when supplied.
+- **Picker contract:** returns `{uci, collapsed, kind, lossCp, epLoss,
+  slipClass, book, plan, bucket?}` with `kind ∈ clean|mistake|blunder|slip|
+  book`; `collapsed` is true only for off-candidate slips. RNG order is
+  deterministic for tests: optional book roll + choice → class roll → for
+  clean, bucket roll whenever mass > 0 then item roll if needed → slip item
+  then slip-class roll. `noSlip` folds slip mass into clean; `noBook` skips
+  the book roll entirely (a clean single-candidate pick consumes 2 RNG calls,
+  a book miss 3).
+- **Opening tries:** one trie per band built only from that band's observed
+  games (`HUMAN_BAND_OPENINGS`), encoded embed **220,112 bytes**, max depth
+  ≤ 12, 36 bands. Book pick uses the trie first; legacy
+  `HUMAN_FIRST_MOVE_TABLE` / `HUMAN_REPLY_TABLE` / `OPENING_BOOK_LINES` only
+  remain as a fallback for bands ≤ 2600 when the trie lacks the prefix. The
+  root first move gets a ×2.6 seed boost; an unknown mid-game prefix returns
+  no book move and falls back to the human policy. Book path probability is
+  `clamp((0.56 + 0.40 * bookTrust) * (inDepth ? 1 : 0.55), 0, 0.94)` over
+  legal book choices.
+- **3600 band (estimate):** the docx has no games above 3600, so the top band
+  is a documented skill-corrected estimate rather than an observed fit: raw
+  bucket rates are scaled by `{offC: 0.578, offM: 0.416, offB: 0.179,
+  inM: 0.843, inB: 0.453}`; rank shares target 60% of the 3500 raw shares +
+  40% of the 3600 raw shares; `openingErrMul` 0.9, `endgameErrMul` 0.75; tilt
+  gains blend 0.6 × 3500 + 0.4 × 3600. The 3700 slider value maps to this
+  3600 band.
+- **Calibration trends** (from the fitted table and the acceptance suite,
+  averaged over low bands 100–600 → mid bands 1400–2200 → high bands
+  3000–3600): error share falls 0.268 → 0.221 → 0.101 and slip share
+  0.162 → 0.094 → 0.036; book trust rises 0.48 → 0.67 → 0.84 and book depth
+  9.5 → 18.6 → 26 plies. Timing base and reflex rates follow each band's
+  observed clock mix: high bands use more quick moves (`quickRate` up to
+  0.55 at 3000–3600, versus 0.05–0.12 in low bands).
+
+#### Timing, form and auto resign/draw
+- **`humanThinkDelayMs`:** log-normal think time with per-band `thinkBaseMs`,
+  `thinkSigma`, `quickRate` (reflex branch), AR(1) `lagRho` persistence via
+  `prevThinkMs`, inverted-U phase multipliers (fast openings, slow
+  middlegames, quicker endgames), critical-position tanks, instant
+  recaptures/book moves, faster blunders, time-control multipliers
+  (rapid/blitz/bullet plus clock ratio and absolute clock factors), panic
+  under 20–30s, opponent-pace blending and banked-clock additions. Floors:
+  160 ms normally, 80 ms under 15s; caps: 9000 ms (12s banked), 4800 ms
+  fast-clock, 960 ms fast under 15s, 400 ms minimum cap, 6000 ms puzzles,
+  2600 ms Puzzle Rush. The UI feeds `timePressure` from real clocks
+  (`<20s → 1`, `<60s → 0.6`, `<180s → 0.3`).
+- **Tilt/form state machine (`humanFormUpdate`):** clean moves and book moves
+  decay tilt (−0.015) and reset the streak; mistakes add `tiltMistake`, blunders
+  add `tiltBlunder`; opponent moves decay × `tiltDecay`; values are clamped to
+  0..1. The tilt feeds error multipliers, think time and the picker.
+- **Auto resign / draw (`humanResignDrawDecision`):** uses each band's
+  `resignEval`, `resignHazard` (0.1 all bands), `drawEval`, `drawMoveMin` and
+  `drawHazard` (0.05 all bands). Resign only from the band's minimum move
+  (8, unless `moveNumber` is unknown) when the eval from the player's point of
+  view is at or below `resignEval` and the hazard roll hits. A draw is offered
+  after `drawMoveMin` when `|eval| <= drawEval` or the clock is under 30s. If
+  the opponent declines (by moving on), the next own-turn decision chooses
+  between playing on and resigning: only a lost position (`resignHazard * 2.5`,
+  capped 0.9) or a very low clock with a clearly bad position
+  (`eval <= resignEval * 0.6`) resigns; otherwise it plays on.
+- **UI/DOM integration:** the panel adds a 100–3700 Elo slider (step 100) and
+  an auto resign/draw toggle persisted in `localStorage`
+  (`cc-settings.autoResignDraw` / `humanElo`), active only in Human mode in
+  games. It locates visible Chess.com Draw/Resign controls (excluding the
+  extension panel, nav/header/footer, hidden/aria-hidden, off-screen and
+  game-over elements), clicks them with the same synthetic pointer pipeline as
+  autoplay, confirms the site's dialog ("Resign" / "Offer Draw" / "Yes" …)
+  when one appears, and avoids racing autoplay: a pending resign holds the
+  scheduled move, a draw/confirm modal pauses autoplay only while present, a
+  double-ply board change marks a pending draw as declined, and mode/rating
+  changes reset the cached decision. Auto-resign runs once per game; after a
+  decline the state is reset on a new game/position.
+
+**Verification:** `npm run test:human` — 123 passed, 0 failed across the
+36-band table, picker/bucket/pool semantics, opening-trie/book weights,
+timing distributions and caps, tilt form, match simulations, slip rules and
+resign/draw branches; `npm test` (explain/regression suite) — ALL TESTS PASSED;
+`npm run check` — syntax OK. A mocked-DOM smoke test exercised the new
+auto resign/draw helpers (visibility filters, action selection, confirm
+handling, modal/autoplay interplay) 30/30.

@@ -1,11 +1,11 @@
 {
   "name": "chesscheat-pro",
-  "version": "6.0.4",
-  "description": "Stockfish analysis for Chess.com with plain-English explanations, move-quality badges, an eval bar, Fast/Beast modes, and autoplay for games, puzzles, and Puzzle Rush.",
+  "version": "6.1.0",
+  "description": "Stockfish analysis for Chess.com with plain-English explanations, move-quality badges, an eval bar, Fast/Beast/Human/Brilliant modes, auto resign/draw, and autoplay for games, puzzles, and Puzzle Rush.",
   "scripts": {
     "test": "node tests/explain.test.js",
     "test:human": "node tests/human-stats.test.js",
-    "check": "node --check scripts/main.js && node --check engine-host.js"
+    "check": "node --check scripts/chess-pure.js && node --check scripts/main.js && node --check engine-host.js"
   },
   "repository": {
     "type": "git",

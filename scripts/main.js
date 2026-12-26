@@ -19,8 +19,9 @@ var getPlays = null;
 var autoplayEnabled = false;
 var fastModeEnabled = true; // time-limited full-strength search (see buildGoCommand)
 var beastModeEnabled = false; // Chess.com 3200-beater: SF19 NNUE + deep search
-var humanModeEnabled = false; // play like a human at humanElo (sampled from engine candidates)
-var humanElo = 1200;          // target rating for Human mode (400–2400)
+var humanModeEnabled = false; // play like a human at humanElo (Behavioral Clone from real games)
+var humanElo = 1200;          // target rating for Human mode (100–3700; 3700 uses the 3600 band)
+var autoResignDrawEnabled = false; // Human mode: resign lost games / offer draws like the band does
 var brilliantModeEnabled = false; // attacking sacrifice / Brilliant (!!) hunting mode
 var rankPushEnabled = true;   // auto-start the next game (same mode) after game over
 var moveBadgesEnabled = true; // on-board move-quality symbols (brilliant/best/blunder…)
@@ -34,7 +35,8 @@ try {
   if (saved.fast != null) fastModeEnabled = !!saved.fast;
   beastModeEnabled = !!saved.beast;
   humanModeEnabled = !!saved.human;
-  if (saved.humanElo) humanElo = Math.max(400, Math.min(2400, Math.round(saved.humanElo / 100) * 100 || 1200));
+  if (saved.humanElo) humanElo = Math.max(100, Math.min(3700, Math.round(saved.humanElo / 100) * 100 || 1200));
+  autoResignDrawEnabled = !!saved.autoResignDraw;
   brilliantModeEnabled = !!saved.brilliant;
   if (saved.rankPush != null) rankPushEnabled = !!saved.rankPush;
   if (saved.badges != null) moveBadgesEnabled = !!saved.badges;
@@ -49,7 +51,8 @@ function saveSettings() {
   try {
     localStorage.setItem('cc-settings', JSON.stringify({
       depth: globalDepth, autoplay: autoplayEnabled, fast: fastModeEnabled,
-      beast: beastModeEnabled, human: humanModeEnabled, humanElo, brilliant: brilliantModeEnabled,
+      beast: beastModeEnabled, human: humanModeEnabled, humanElo,
+      autoResignDraw: autoResignDrawEnabled, brilliant: brilliantModeEnabled,
       rankPush: rankPushEnabled, badges: moveBadgesEnabled, evalBar: evalBarEnabled,
     }));
   } catch (e) {}
@@ -107,6 +110,14 @@ const S = {
   humanStyle: null,       // per-game Human Mode personality (humanNewStyle)
   humanPlan: null,        // active short human plan (humanPlanUpdate: develop/attack/defend/convert/…)
   humanPrevThinkMs: 0,    // previous own think time (AR(1) autocorrelation in humanThinkDelayMs)
+  humanDrawPending: false, // our auto draw offer is awaiting the opponent's answer
+  humanDeclinedDraw: false, // opponent declined our auto draw offer (resign vs play on)
+  humanResignDrawAt: 0,   // cooldown for auto resign / draw clicks
+  humanAutoEnded: false,  // auto resign already clicked for this game
+  humanEndKey: '',        // own-turn key so a resign/draw roll happens once per turn
+  humanEndAction: null,   // cached decision for this turn if the DOM click needs a retry
+  humanConfirmKind: null, // pending Chess.com confirm dialog ('resign' | 'draw')
+  humanConfirmAt: 0,      // when the primary game-action button was clicked
   rankPushKey: '',        // identity of the game-over modal last acted on (click once per game)
   rankPushClickedAt: 0,   // last Rank Push click time (cooldown between retries)
   evalScore: null,        // latest {cp}|{mate} in White's POV (board eval rail)
@@ -258,6 +269,7 @@ const STYLES = `
   .cc-autoplay {
     display: flex; align-items: center; gap: 10px; margin-bottom: 10px;
   }
+  .cc-autoplay.cc-disabled { opacity: .5; }
   .cc-ap-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
   .cc-autoplay .cc-ap-label { font-size: 13px; font-weight: 600; color: var(--cc-text); }
   .cc-autoplay .cc-ap-status { font-size: 12px; color: var(--cc-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -795,9 +807,9 @@ function createPanelHTML() {
       <div class="cc-autoplay">
         <span class="cc-ap-text">
           <span class="cc-ap-label">Human mode</span>
-          <span class="cc-ap-status" id="cc-human-status">${humanModeEnabled ? 'On — plays like ~' + humanElo : 'Off'}</span>
+          <span class="cc-ap-status" id="cc-human-status">${humanModeEnabled ? 'On — Behavioral Clone ~' + humanElo : 'Off'}</span>
         </span>
-        <label class="cc-switch" title="Pick moves the way a player at the chosen Elo would — sampled from the engine's candidate moves, mistakes included">
+        <label class="cc-switch" title="Behavioral Clone from real Chess.com games: plays like a player at the chosen Elo — same moves, openings, mistakes, good moves, timing, and resign/draw habits">
           <input type="checkbox" id="cc-human-toggle" ${humanModeEnabled ? 'checked' : ''}>
           <span class="track"></span>
         </label>
@@ -808,7 +820,18 @@ function createPanelHTML() {
           <span class="cc-ap-label">Human Elo</span>
           <span class="cc-ap-status" id="cc-human-elo-status">~${humanElo}</span>
         </span>
-        <input type="range" id="cc-human-elo" min="400" max="2400" step="100" value="${humanElo}" title="Target playing strength for Human mode" style="width:132px;accent-color:#81b64c">
+        <input type="range" id="cc-human-elo" min="100" max="3700" step="100" value="${humanElo}" title="Target playing strength for Human mode (100–3700; 3700 = top calibrated 3600 band)" style="width:132px;accent-color:#81b64c">
+      </div>
+
+      <div class="cc-autoplay" id="cc-autoresign-row">
+        <span class="cc-ap-text">
+          <span class="cc-ap-label">Auto resign / draw</span>
+          <span class="cc-ap-status" id="cc-autoresign-status">${autoResignDrawEnabled ? 'On — resigns lost games, offers draws when equal or low on time' : 'Off'}</span>
+        </span>
+        <label class="cc-switch" title="Human mode only: resign hopeless games and offer draws (equal position or low clock) the way real players of this Elo do">
+          <input type="checkbox" id="cc-autoresign-toggle" ${autoResignDrawEnabled ? 'checked' : ''}>
+          <span class="track"></span>
+        </label>
       </div>
 
       <div class="cc-autoplay">
@@ -1818,7 +1841,8 @@ function maybeAutoplay() {
     const isCritical = complexity > 0.55 && (materialDiff == null || Math.abs(materialDiff) < 2.5);
     const isFirstMove = !!(S.historyFromStart && S.uciHistory && !S.uciHistory.length);
     const hp = S.analysis && S.analysis.humanPick;
-    const isBlunder = !!(hp && (hp.collapsed || hp.kind === 'blunder' ||
+    const isBlunder = !!(hp && (hp.kind === 'blunder' ||
+      (hp.kind === 'slip' && hp.slipClass === 'blunder') ||
       (hp.lossCp != null && hp.lossCp >= 200)));
     const clocksNow = readClocks();
     delay = humanThinkDelayMs({
@@ -1839,6 +1863,11 @@ function maybeAutoplay() {
   }
   setTimeout(() => {
     S.playScheduledFor = null;
+    // An auto resign/draw click or its confirm dialog started while we were
+    // "thinking": never also play a move behind the site modal.
+    if (humanModeEnabled && autoResignDrawEnabled &&
+        (S.humanConfirmKind || S.humanAutoEnded ||
+         humanConfirmDialogOpen('resign') || humanConfirmDialogOpen('draw'))) return;
     if (autoplayEnabled && hackRunning && isYourTurn() &&
         (S.mode === 'game' || S.turnConfirmed) && S.fenPart && S.analysis &&
         S.analysis.fenPart === S.fenPart && !S.playing) {
@@ -2642,15 +2671,14 @@ function finishAnalysis(bestMove) {
         ? Math.min(1, Math.max(0, (cps.filter(cp => Math.abs(bestCpHere - cp) <= 50).length - 1) / 5))
         : 0.5;
       // Time trouble makes humans sloppier: feed the picker's pressure term
-      // from the actual clocks when they can be read.
+      // from the actual clocks when they can be read (same thresholds as the
+      // calibrated fit: <20s -> 1, <60s -> 0.6, <180s -> 0.3, else 0).
       const clocksPick = readClocks();
       let timePressure = 0;
       if (clocksPick.mineMs != null) {
         if (clocksPick.mineMs < 20000) timePressure = 1;
         else if (clocksPick.mineMs < 60000) timePressure = 0.6;
         else if (clocksPick.mineMs < 180000) timePressure = 0.3;
-        if (clocksPick.oppMs && clocksPick.mineMs < clocksPick.oppMs * 0.5)
-          timePressure = Math.max(timePressure, 0.7);
       }
       // Opening variety, natural-move priors and momentum all need the
       // observed move history and material balance (only trusted from move 1).
@@ -2686,6 +2714,7 @@ function finishAnalysis(bestMove) {
         lastOwnFrom: previousOwn ? previousOwn.slice(0, 2) : null,
         lastOwnTo: previousOwn ? previousOwn.slice(2, 4) : null,
         castleLost: S.castleLost || '',
+        epSquare: S.epSquare || '-',
       });
       if (humanPick && humanPick.uci) {
         bestMove = humanPick.uci;
@@ -2721,7 +2750,7 @@ function finishAnalysis(bestMove) {
   }
   S.analysis = {
     fenPart: S.fenPart, sideToMove: S.sideToMove, bestMove,
-    engineBestMove, humanPick: humanPick ? { collapsed: !!humanPick.collapsed, kind: humanPick.kind, lossCp: humanPick.lossCp, plan: humanPick.plan ? humanPick.plan.kind : null } : null,
+    engineBestMove, humanPick: humanPick ? { collapsed: !!humanPick.collapsed, kind: humanPick.kind, lossCp: humanPick.lossCp, epLoss: humanPick.epLoss, slipClass: humanPick.slipClass || null, plan: humanPick.plan ? humanPick.plan.kind : null } : null,
     pv: (S.livePv && S.livePv.length ? S.livePv : [bestMove]),
     scoreWhite, depth: S.liveDepth || effectiveDepth(),
     candidates: candLinesAll.map(c => ({ uci: c.uci, scoreWhite: c.scoreWhite, pv: c.pv })),
@@ -2833,6 +2862,183 @@ function renderOppLast() {
   } catch (e) {}
 }
 
+/* ==================== HUMAN AUTO RESIGN / DRAW OFFER ==================== */
+// Behavioral Clone endgame habits (see humanResignDrawDecision): real players
+// of each band resign lost games and offer draws when the position is equal or
+// their clock is low. These helpers locate and click Chess.com's own Draw /
+// Resign controls (never our panel, nav, or game-over modals) and follow up
+// on the site's confirmation dialog when one appears.
+function humanActionButtonVisible(el) {
+  if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+  if (el.closest && (el.closest('#cc-panel') || el.closest('nav, header, footer') ||
+      el.closest('[hidden], [aria-hidden="true"]'))) return false;
+  const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  if (!r || !r.width || !r.height) return false;
+  // Off-canvas sidebars/menus still have a size — require overlap with the viewport.
+  const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+  if (vw && vh && (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh)) return false;
+  try {
+    const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' ||
+        cs.pointerEvents === 'none' || parseFloat(cs.opacity) === 0)) return false;
+  } catch (e) {}
+  return true;
+}
+function resetHumanAutoEndState() {
+  S.humanDrawPending = false; S.humanDeclinedDraw = false; S.humanResignDrawAt = 0; S.humanAutoEnded = false;
+  S.humanEndKey = ''; S.humanEndAction = null; S.humanConfirmKind = null; S.humanConfirmAt = 0;
+}
+function clickDomElement(el) {
+  const r = el.getBoundingClientRect();
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  firePointer('pointerdown', cx, cy, el);
+  firePointer('mousedown', cx, cy, el);
+  firePointer('pointerup', cx, cy, el);
+  firePointer('mouseup', cx, cy, el);
+  el.dispatchEvent(new MouseEvent('click', {
+    bubbles: true, composed: true, cancelable: true, view: window,
+    clientX: cx, clientY: cy, button: 0,
+  }));
+}
+function clickHumanGameAction(kind) {
+  const want = kind === 'resign' ? 'resign' : 'draw';
+  const els = Array.from(document.querySelectorAll(
+    'button, [role="button"], [data-cy="draw-button"], [data-cy="resign-button"], ' +
+    '[class*="draw-button"], [class*="resign-button"]'));
+  let best = null, bestScore = 0;
+  for (const el of els) {
+    if (!humanActionButtonVisible(el)) continue;
+    if (el.closest && el.closest('[class*="game-over"], [class*="modal"], [role="dialog"]')) continue;
+    const cy = String(el.getAttribute('data-cy') || '');
+    const cls = String(el.className || '');
+    const aria = String(el.getAttribute('aria-label') || '');
+    const title = String(el.getAttribute('title') || '');
+    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (txt.length > 32) continue;
+    const label = [aria, title, txt].join(' ');
+    const isResign = /resign/i.test(label) || /resign/i.test(cy) || /resign-button/i.test(cls);
+    const isDraw = /draw/i.test(label) || /draw/i.test(cy) || /draw-button/i.test(cls);
+    if (want === 'resign') {
+      if (!isResign) continue;
+    } else {
+      if (!isDraw || isResign) continue;
+      if (/(takeback|undo|rematch|new game|resign)/i.test(label)) continue;
+    }
+    let score = 1;
+    if (new RegExp('^' + want + '(-button)?$', 'i').test(cy)) score = 6;
+    if (new RegExp(want + '-button', 'i').test(cls)) score = 5.5;
+    if (new RegExp('^\\s*' + want + '\\s*$', 'i').test(aria)) score = 5;
+    if (new RegExp('^\\s*' + want + '\\s*$', 'i').test(txt)) score = 4.5;
+    if (el.tagName === 'BUTTON') score += 0.5;
+    if (score > bestScore) { best = el; bestScore = score; }
+  }
+  if (!best) return false;
+  clickDomElement(best);
+  return true;
+}
+const HUMAN_CONFIRM_SEL = '[role="dialog"], [class*="modal"], [class*="dialog"], [class*="popover"], [class*="popup"], [class*="confirmation"]';
+function humanConfirmBoxVisible(box) {
+  if (!box || (box.closest && box.closest('#cc-panel'))) return false;
+  const br = box.getBoundingClientRect ? box.getBoundingClientRect() : null;
+  return !!(br && br.width && br.height);
+}
+function humanConfirmDialogOpen(kind) {
+  const want = kind === 'resign' ? 'resign' : 'draw';
+  for (const box of document.querySelectorAll(HUMAN_CONFIRM_SEL)) {
+    if (!humanConfirmBoxVisible(box)) continue;
+    if ((box.textContent || '').replace(/\s+/g, ' ').toLowerCase().includes(want)) return true;
+  }
+  return false;
+}
+// Follow-up click for Chess.com's "Resign game?" / draw confirmation modal.
+function clickHumanConfirm(kind) {
+  const want = kind === 'resign' ? 'resign' : 'draw';
+  for (const box of document.querySelectorAll(HUMAN_CONFIRM_SEL)) {
+    if (!humanConfirmBoxVisible(box)) continue;
+    const boxTxt = (box.textContent || '').replace(/\s+/g, ' ').toLowerCase();
+    if (!boxTxt.includes(want)) continue;
+    for (const el of box.querySelectorAll('button, [role="button"], a, [data-cy]')) {
+      if (!humanActionButtonVisible(el)) continue;
+      const label = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+      if (/(cancel|^no$|close|dismiss|back)/i.test(label)) continue;
+      const cy = String(el.getAttribute('data-cy') || '');
+      const ok = want === 'resign'
+        ? (/^(resign|yes|confirm|ok|sure)\b/i.test(label) || /resign/i.test(cy))
+        : (/^(offer( draw)?|draw|send|yes|confirm|ok)\b/i.test(label) || /draw/i.test(cy));
+      if (!ok) continue;
+      clickDomElement(el);
+      return true;
+    }
+  }
+  return false;
+}
+function maybeHumanAutoEnd(now) {
+  // Returns true while an auto resign/draw click or its confirmation dialog
+  // owns this tick, so autoplay waits instead of racing the Chess.com modal.
+  if (!humanModeEnabled || !autoResignDrawEnabled || !hackRunning || S.mode !== 'game') return false;
+  // A pending confirmation dialog from a click we already made.
+  if (S.humanConfirmKind) {
+    const kind = S.humanConfirmKind;
+    if (now - S.humanConfirmAt > 4000) { S.humanConfirmKind = null; return kind === 'resign'; }
+    if (now - S.humanConfirmAt < 350) return true;
+    if (clickHumanConfirm(kind)) {
+      console.log('[ChessCheat] Human auto-' + kind + ': confirmed');
+      S.humanConfirmKind = null;
+      return true;
+    }
+    // Resign is committed once clicked — never also play a move while the site
+    // processes it. For a draw, hold autoplay only while a confirm dialog is
+    // still up (some clicks send the offer with no dialog at all).
+    return kind === 'resign' || humanConfirmDialogOpen(kind);
+  }
+  if (S.playing || S.humanAutoEnded) return false;
+  if (now - S.humanResignDrawAt < 2500) return false;
+  if (!isYourTurn()) return false;
+  if (now - S.lastChangeAt < 700) return false; // let the opponent's move settle
+  const an = (S.analysis && S.analysis.fenPart === S.fenPart && S.analysis.sideToMove === S.sideToMove)
+    ? S.analysis
+    : (S.lastAnalysis && S.lastAnalysis.fenPart === S.fenPart &&
+       S.lastAnalysis.sideToMove === S.sideToMove ? S.lastAnalysis : null);
+  if (!an || !an.scoreWhite) return false;
+  const evalPov = scoreForColor(an.scoreWhite, S.yourColor);
+  if (evalPov == null) return false;
+  const turnKey = S.fenPart + '|' + ((S.uciHistory || []).length) + '|' + (S.humanDeclinedDraw ? 'd' : 'n');
+  if (S.humanEndKey !== turnKey) {
+    S.humanEndKey = turnKey;
+    const clocks = readClocks();
+    const moveNumber = S.historyFromStart ? Math.floor((S.uciHistory || []).length / 2) + 1 : null;
+    const decision = humanResignDrawDecision({
+      elo: humanElo, evalPov, moveNumber, myTimeMs: clocks.mineMs,
+      declinedDraw: !!S.humanDeclinedDraw,
+    });
+    S.humanEndAction = decision ? { action: decision.action, reason: decision.reason } : null;
+    if (decision) {
+      console.log('[ChessCheat] Human auto-' + decision.action + ' decision (' + decision.reason +
+        ', eval ' + evalPov.toFixed(2) + ' @ ~' + humanElo + ')');
+    }
+  }
+  const act = S.humanEndAction;
+  if (!act) return false;
+  if (act.action === 'draw' && S.humanDrawPending) return humanConfirmDialogOpen('draw');
+  if (act.action === 'resign') {
+    if (!clickHumanGameAction('resign')) return false;
+    S.humanResignDrawAt = now;
+    S.humanAutoEnded = true;
+    S.humanConfirmKind = 'resign'; S.humanConfirmAt = now;
+    S.humanEndAction = null;
+    console.log('[ChessCheat] Human auto-resign: clicked Resign (' + act.reason + ')');
+    return true;
+  }
+  if (!clickHumanGameAction('draw')) return false;
+  S.humanResignDrawAt = now;
+  S.humanDrawPending = true;
+  S.humanDeclinedDraw = false;
+  S.humanConfirmKind = 'draw'; S.humanConfirmAt = now;
+  S.humanEndAction = null;
+  console.log('[ChessCheat] Human auto-draw: clicked Draw (' + act.reason + ')');
+  return true;
+}
+
 /* ============================ POLLING LOOP ============================ */
 function tick() {
   const boardEl = document.querySelector('wc-chess-board');
@@ -2888,6 +3094,9 @@ function tick() {
       S.lastPlayed = null; setMoveBadge(null); // two plies: cannot grade one move
       S.uciHistory = []; S.historyFromStart = false; S.lastMoveHighlight = null; // missed a ply: no book claims
       S.epSquare = '-'; // two unobserved plies: en-passant square unknown
+      // Two plies include an opponent move: any pending draw offer was not
+      // accepted, so the next decision sees it as declined instead of hanging.
+      if (S.humanDrawPending) { S.humanDrawPending = false; S.humanDeclinedDraw = true; }
       // A king/rook that left its home square in the skipped plies is gone for
       // good: record the revocation from placement so it cannot come back.
       S.castleLost = mergeCastleLost(S.castleLost, castleRightsMissing(newBoard));
@@ -2925,13 +3134,22 @@ function tick() {
       // re-analysis of the same position, which would inflate tilt).
       if (humanModeEnabled) {
         const humanPickPrev = prevAnalysis && prevAnalysis.humanPick ? prevAnalysis.humanPick : null;
+        const isUs = diff.mover === S.yourColor;
         const form = humanFormUpdate({ tilt: S.humanTilt || 0, streak: S.humanStreak || 0 },
-          diff.mover === S.yourColor
-            ? { played: true, collapsed: !!(humanPickPrev && (humanPickPrev.collapsed || humanPickPrev.kind === 'blunder')),
-                lossCp: humanPickPrev && humanPickPrev.lossCp != null ? humanPickPrev.lossCp
-                  : (humanPickPrev && (humanPickPrev.collapsed || humanPickPrev.kind === 'blunder') ? 250 : 0) }
-            : { played: false });
+          isUs
+            ? { played: true,
+                kind: humanPickPrev ? humanPickPrev.kind : null,
+                slipClass: humanPickPrev ? humanPickPrev.slipClass : null,
+                lossCp: humanPickPrev && humanPickPrev.lossCp != null ? humanPickPrev.lossCp : null }
+            : { played: false },
+          humanBandParams(humanElo));
         S.humanTilt = form.tilt; S.humanStreak = form.streak;
+        // Opponent played on instead of accepting our auto draw offer →
+        // mark it declined so the next own-turn decision picks play-on vs resign.
+        if (!isUs && S.humanDrawPending) {
+          S.humanDrawPending = false;
+          S.humanDeclinedDraw = true;
+        }
       }
       // The old badge described the position before this move — hide it while
       // the new position is analysed; the fresh badge replaces it once graded.
@@ -2970,6 +3188,7 @@ function tick() {
       S.preAmbiguousBoard = null;
       S.oppPaceMs = null; S.oppTurnStartedAt = 0; // new game/puzzle: pace re-learns
       S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
+      resetHumanAutoEndState();
       S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
       S.lastMoveHighlight = null;
       S.castleLost = ''; S.epSquare = '-'; // brand-new position: fresh rights
@@ -3149,7 +3368,12 @@ function tick() {
       updateBadges();
     }
   }
-  maybeAutoplay();
+  // may also pause autoplay for the rest of the game once Resign was clicked.
+  let humanEndBusy = false;
+  if (humanModeEnabled && autoResignDrawEnabled) {
+    humanEndBusy = maybeHumanAutoEnd(now) || S.humanAutoEnded;
+  }
+  if (!humanEndBusy) maybeAutoplay();
   checkRankPush();
   renderHighlightBoxes(); // keep the suggestion boxes glued to the board
   renderEvalRail();       // …and the eval rail sized to the board
@@ -3187,6 +3411,7 @@ async function startAnalysis() {
   S.preAmbiguousBoard = null;
   S.oppPaceMs = null;
   S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
+  resetHumanAutoEndState();
   S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
   S.lastMoveHighlight = null;
   S.castleLost = ''; S.epSquare = '-';
@@ -3334,6 +3559,9 @@ function initialize() {
   const humanEloInput = document.getElementById('cc-human-elo');
   const humanEloStatus = document.getElementById('cc-human-elo-status');
   const humanEloRow = document.getElementById('cc-human-elo-row');
+  const autoResignToggle = document.getElementById('cc-autoresign-toggle');
+  const autoResignStatus = document.getElementById('cc-autoresign-status');
+  const autoResignRow = document.getElementById('cc-autoresign-row');
   const rankPushToggle = document.getElementById('cc-rankpush-toggle');
   const rankPushStatus = document.getElementById('cc-rankpush-status');
   const badgesToggle = document.getElementById('cc-move-badges-toggle');
@@ -3360,11 +3588,18 @@ function initialize() {
       : 'Off';
     if (humanToggle) humanToggle.checked = humanModeEnabled;
     if (humanStatus) humanStatus.textContent = humanModeEnabled
-      ? 'On — plays like ~' + humanElo + ', mistakes included'
+      ? 'On — Behavioral Clone ~' + humanElo
       : 'Off';
     if (humanEloInput) humanEloInput.value = humanElo;
     if (humanEloStatus) humanEloStatus.textContent = '~' + humanElo;
     if (humanEloRow) humanEloRow.classList.toggle('cc-disabled', !humanModeEnabled);
+    if (autoResignToggle) autoResignToggle.checked = autoResignDrawEnabled;
+    if (autoResignStatus) autoResignStatus.textContent = autoResignDrawEnabled
+      ? (humanModeEnabled
+        ? 'On — resigns lost games / offers draws like ~' + humanElo
+        : 'On — active when Human mode is on')
+      : 'Off';
+    if (autoResignRow) autoResignRow.classList.toggle('cc-disabled', !humanModeEnabled);
     if (rankPushToggle) rankPushToggle.checked = rankPushEnabled;
     if (rankPushStatus) rankPushStatus.textContent = rankPushEnabled
       ? 'On — new game in the same mode after each game'
@@ -3380,7 +3615,7 @@ function initialize() {
     if (engineLabel) engineLabel.textContent = brilliantModeEnabled
       ? 'Stockfish 19 NNUE · Brilliant mode (sound sacrifices, attacking lines)'
       : humanModeEnabled
-        ? 'Stockfish · Human mode (~' + humanElo + ', sampled from top lines)'
+        ? 'Stockfish · Human Behavioral Clone (~' + humanElo + ', real-game habits)'
         : beastModeEnabled
           ? 'Stockfish 19 NNUE · Beast mode (max Elo)'
           : fastModeEnabled
@@ -3404,7 +3639,7 @@ function initialize() {
 
   if (fastToggle) fastToggle.addEventListener('change', (e) => {
     fastModeEnabled = e.target.checked;
-    if (fastModeEnabled) { beastModeEnabled = false; humanModeEnabled = false; brilliantModeEnabled = false; } // modes are exclusive
+    if (fastModeEnabled) { beastModeEnabled = false; humanModeEnabled = false; brilliantModeEnabled = false; resetHumanAutoEndState(); } // modes are exclusive
     saveSettings();
     syncFastUI();
     if (hackRunning && S.fenPart) requestAnalysis(); // re-analyse with new budget
@@ -3412,6 +3647,7 @@ function initialize() {
 
   if (humanToggle) humanToggle.addEventListener('change', (e) => {
     humanModeEnabled = e.target.checked;
+    resetHumanAutoEndState(); // fresh auto-end state per Human session
     if (humanModeEnabled) {
       fastModeEnabled = false; beastModeEnabled = false; brilliantModeEnabled = false; // Human supersedes both
       if (!S.humanStyle) S.humanStyle = humanNewStyle();
@@ -3422,15 +3658,25 @@ function initialize() {
   });
 
   if (humanEloInput) humanEloInput.addEventListener('input', (e) => {
-    humanElo = Math.max(400, Math.min(2400, parseInt(e.target.value, 10) || 1200));
+    humanElo = Math.max(100, Math.min(3700, Math.round((parseInt(e.target.value, 10) || 1200) / 100) * 100));
     if (humanEloStatus) humanEloStatus.textContent = '~' + humanElo;
-    if (humanStatus && humanModeEnabled) humanStatus.textContent = 'On — plays like ~' + humanElo + ', mistakes included';
+    if (humanStatus && humanModeEnabled) humanStatus.textContent = 'On — Behavioral Clone ~' + humanElo;
+    // Re-evaluate the next auto resign/draw with the new band's thresholds.
+    S.humanEndKey = ''; S.humanEndAction = null;
+    syncFastUI();
     saveSettings();
+  });
+
+  if (autoResignToggle) autoResignToggle.addEventListener('change', (e) => {
+    autoResignDrawEnabled = e.target.checked;
+    if (!autoResignDrawEnabled) resetHumanAutoEndState();
+    saveSettings();
+    syncFastUI();
   });
 
   if (beastToggle) beastToggle.addEventListener('change', async (e) => {
     beastModeEnabled = e.target.checked;
-    if (beastModeEnabled) { fastModeEnabled = false; humanModeEnabled = false; brilliantModeEnabled = false; } // Beast supersedes Fast/Human
+    if (beastModeEnabled) { fastModeEnabled = false; humanModeEnabled = false; brilliantModeEnabled = false; resetHumanAutoEndState(); } // Beast supersedes Fast/Human
     saveSettings();
     syncFastUI();
     if (!hackRunning || !S.fenPart) return;
@@ -3450,6 +3696,7 @@ function initialize() {
     brilliantModeEnabled = e.target.checked;
     if (brilliantModeEnabled) {
       fastModeEnabled = false; beastModeEnabled = false; humanModeEnabled = false; // Brilliant supersedes all
+      resetHumanAutoEndState();
     }
     saveSettings();
     syncFastUI();
@@ -3470,7 +3717,7 @@ function initialize() {
     // the toggles in syncFastUI reflect it). Elo stays at max either way.
     if (fastModeEnabled) fastModeEnabled = false;
     if (beastModeEnabled) beastModeEnabled = false;
-    if (humanModeEnabled) humanModeEnabled = false;
+    if (humanModeEnabled) { humanModeEnabled = false; resetHumanAutoEndState(); }
     if (brilliantModeEnabled) brilliantModeEnabled = false;
     globalDepth = parseInt(e.target.value, 10);
     depthDisplay.textContent = globalDepth;
