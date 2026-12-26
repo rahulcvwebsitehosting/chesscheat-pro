@@ -1217,7 +1217,10 @@ resignEval, resignHazard, drawEval, drawMoveMin, drawHazard]`
   is a documented skill-corrected estimate rather than an observed fit: raw
   bucket rates are scaled by `{offC: 0.578, offM: 0.416, offB: 0.179,
   inM: 0.843, inB: 0.453}`; rank shares target 60% of the 3500 raw shares +
-  40% of the 3600 raw shares; `openingErrMul` 0.9, `endgameErrMul` 0.75; tilt
+  40% of the 3600 raw shares; `openingErrMul` 0.9, `endgameErrMul` 0.75 in
+  v6.1 (v6.2 recalibrated every band’s picker rates and phase multipliers to
+  smooth rapid-trend curves — the 3600 row now uses openingErrMul 0.43,
+  endgameErrMul 0.80 and the extrapolated rapid error/blunder rates); tilt
   gains blend 0.6 × 3500 + 0.4 × 3600. The 3700 slider value maps to this
   3600 band.
 - **Calibration trends** (from the fitted table and the acceptance suite,
@@ -1464,3 +1467,124 @@ pace pull, caps/clock-share limits, realistic 10+0 opening speed across all
 36 bands and the first-move settling beat 0.65–1.5s at every band); `npm test`
 — ALL TESTS PASSED; `npm run check` — syntax OK; mocked-DOM auto
 resign/draw/helpers smoke test 30/30.
+
+*(v6.2.0 recalibrated the picker skill parameters and phase multipliers
+against monotone Elo curves and added clock-budget time management — see
+§10.16.)*
+
+### 10.16 v6.2.0 - Elo-calibrated skill curve + clock-budget time management
+
+Reported: *"The level of thinking per given elo is not good man its either
+too dumb or too good not like a human fix that also improve time management"*.
+
+#### What was wrong
+
+- **Noisy, non-monotone per-band fits.** v6.1 fitted each band's picker
+  parameters from a small mixed-time-control corpus (720 doc games at 20 per
+  band + the sample pool). Rapid-only data exists only up to ~2800; the
+  2500–3000 bands mix rapid with blitz/bullet and 3100–3600 are entirely
+  blitz/bullet (the 3600 raw blunder rate was 11% because it is bullet-only),
+  and 20-game bands are noisy. Rapid-only error rates bounced: 18.5% (600) ->
+  22.5% (700) -> 17.6% (1500) -> 15.5% (2100) -> 6.5% (2700).
+- **The strength ladder was broken.** On a common set of 1,063 rapid
+  positions the v6.1.2 clone's ladder was non-monotone and compressed: higher
+  bands lost to lower bands next door (adjacent-band win rate 0.41–0.71
+  instead of ~0.64; e.g. 1300 lost to 1200, 1500 lost to 1400, 1900–2100 lost
+  to 1800, 3000 lost to 2900, 3200–3400 lost to 3100, 3600 lost to 3500), and
+  600–1500 all sat within ~±100 Elo of each other.
+- **Noisy phase multipliers.** Per-band `openingErrMul`/`endgameErrMul` were
+  also noisy (opening 0.60 at 1200 vs 1.07 at 1300; endgame 1.23 at 2700 vs
+  0.44 at 3000), so even bands with similar base rates behaved very
+  differently in openings/endgames.
+- **Bimodal move quality.** Clean moves were always engine top-10 moves,
+  errors came from engine error pools or random natural slips, and slip risk
+  weighting did not depend on Elo — so the bot looked like an engine between
+  random collapses.
+- **No clock-budget time management.** Think time depended on clock-size
+  tiers and relative clock, not on how much time was left per remaining move.
+
+#### Skill calibration (v6.2)
+
+- **Target curves** — rapid-only moves per band were reduced to: error share
+  (`epLoss > 0.06`), blunder share (`> 0.20`), off-top-10 slip share and its
+  clean/mistake/blunder split, clean rank shares, and mean mistake/blunder
+  severity. These were smoothed into strictly monotone Elo curves. For bands
+  2900–3600 (no rapid games in the corpus) the rapid trend is extrapolated.
+
+  | Elo | error >0.06 | blunder >0.20 | slip share | rank1 (realised) |
+  |---:|---:|---:|---:|---:|
+  | 100 | 25.5% | 10.6% | 22.5% | 44% |
+  | 600 | 20.8% | 7.4% | 17.5% | 46% |
+  | 1200 | 16.6% | 5.4% | 13.4% | 48% |
+  | 1800 | 13.0% | 3.5% | 9.8% | 50% |
+  | 2400 | 9.4% | 2.08% | 6.8% | 53% |
+  | 3000 | 4.3% | 0.6% | 3.3% | 55% |
+  | 3600 | 1.55% | 0.23% | 1.3% | 57% |
+
+  Slip blunder share falls 30% -> 7% over the ladder; clean rank shares move
+  from 44/30/12/14% to 57/29/8/6%; mistake temperature eases 170 -> 130 cp and
+  blunder temperature 520 -> 380 cp.
+- **Base picker probabilities** were solved against **global context
+  averages** over all 91,974 gradeable corpus records (`cM 0.497, cB 0.332,
+  cS 1.166`), so the stored base rates are smooth and monotone across Elo;
+  the per-band phase multipliers modulate openings/endgames on top.
+- **Smooth phase error multipliers** replace the noisy fitted values:
+  opening `0.389 + 1.342·exp(-0.10·(elo-100)/100)` (1.73 at 100 -> 0.75 at
+  1400 -> 0.43 at 3600 — stronger players are relatively cleaner in
+  openings), endgame `0.44 + 0.42·(1 - exp(-(elo-100)/1800))` (0.44 -> 0.66
+  at 1400 -> 0.80 at 3600). The documented 3600 estimate row now uses 0.43 /
+  0.80 instead of the old 0.9 / 0.75.
+- **Slip risk weighting scales with Elo** in `humanSlipMoves`: risky
+  (piece-hanging) slips are ×0.42 at 100 vs ×0.066 at 3600; mid-risk ×0.61 vs
+  ×0.27; safe slips stay 1.3. High-band off-list moves are mostly quiet
+  inaccuracies; low-band slips can still hang pieces.
+
+#### Measured skill ladder (same 1,063 rapid positions, 20k picks/band)
+
+| Band | v6.1.2 meanEP | v6.2 meanEP | v6.2 error% / blunder% | v6.1.2 win vs 1500 (implied Elo) | v6.2 win vs 1500 (implied Elo) |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 0.0779 | 0.0714 | 24.6 / 9.7 | 0.172 (-273) | 0.100 (-383) |
+| 300 | 0.0564 | 0.0628 | 22.2 / 8.2 | 0.337 (-118) | 0.148 (-304) |
+| 600 | 0.0496 | 0.0510 | 18.4 / 6.4 | 0.391 (-77) | 0.241 (-199) |
+| 900 | 0.0404 | 0.0416 | 15.7 / 5.3 | 0.563 (+44) | 0.362 (-98) |
+| 1200 | 0.0400 | 0.0378 | 13.7 / 4.5 | 0.578 (+54) | 0.440 (-42) |
+| 1500 | 0.0444 | 0.0341 | 12.3 / 3.6 | 0.500 (0) | 0.500 (0) |
+| 1800 | 0.0284 | 0.0292 | 10.4 / 2.8 | 0.771 (+211) | 0.591 (+64) |
+| 2100 | 0.0297 | 0.0250 | 8.8 / 2.1 | 0.749 (+190) | 0.671 (+124) |
+| 2400 | 0.0248 | 0.0220 | 7.5 / 1.6 | 0.828 (+272) | 0.746 (+187) |
+| 2700 | 0.0177 | 0.0180 | 5.5 / 1.0 | 0.927 (+441) | 0.845 (+295) |
+| 3000 | 0.0208 | 0.0141 | 3.3 / 0.5 | 0.890 (+363) | 0.908 (+398) |
+| 3300 | 0.0191 | 0.0122 | 2.0 / 0.3 | 0.923 (+431) | 0.947 (+500) |
+| 3600 | 0.0184 | 0.0108 | 1.2 / 0.2 | 0.914 (+411) | 0.954 (+525) |
+
+*(The decision-quality game model counts a 30-move bout by accumulated EP
+loss, so its Elo scale is compressed; the key fixes are that it is now
+strictly monotone, smooth, and free of the old inversions.)*
+
+#### Clock-budget time management (v6.2)
+
+`humanThinkDelayMs` gained a budget layer after the time-control and clock
+factors:
+
+- `movesLeft` = 25 (opening) / 18 (middlegame) / 12 (endgame); `budget =
+  myMs / movesLeft` (the affordable time per remaining own move).
+- `share` = 0.10 book/early, 0.07 recapture, 0.70 hard (critical or
+  complexity ≥ 0.7), `0.28 + 0.15·complexity` routine.
+- `budgetFactor = clamp(sqrt(max(250, budget·share) / max(350, median)),
+  0.5, cap)`; `cap` = 1.0 in openings/book moves/fast controls (≤75s), 1.30
+  for hard middlegame/endgame positions and 1.08 for routine ones.
+- Effect: with a large clock, hard/complex positions spend up to +30% of the
+  affordable budget and routine moves up to +8%; a scarce clock compresses
+  thinking (down to 0.5×); openings, book moves and bullet/blitz fast
+  controls are never slowed by the budget. Deterministic example at 1400,
+  10+0, middlegame: routine (complexity .5) 1748ms, hard (complexity .9)
+  2556ms, critical (complexity .1) 2396ms; 60s bullet stays at the fast
+  formula (416ms) and a 10+0 opening book move stays at its plain
+  phase/book/time-control value (670ms).
+
+**Verification:** `npm run test:human` — **129 passed, 0 failed** (new checks:
+effective error/blunder share monotone across all 36 bands, smooth monotone
+phase multipliers, fixture decision quality improving at every 300-Elo step
+from 100 to 3600, clock-budget timing behaviour; updated 3600/phase/timing
+expectations); `npm test` — ALL TESTS PASSED; `npm run check` — syntax OK;
+mocked-DOM auto resign/draw/helpers smoke test 30/30.

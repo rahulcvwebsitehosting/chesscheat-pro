@@ -630,7 +630,7 @@ check('human params: Elo clamps to 100..3600, with slider top 3700 on the 3600 b
   hp100.elo === 100 && humanBandParams(50).elo === 100 &&
   humanBandParams(9999).elo === 3600 && humanBandParams(3700).elo === 3600 &&
   humanBandParams(3700).topCleanProb === hp3600.topCleanProb &&
-  humanBandParams(1250).topCleanProb === (humanBandParams(1200).topCleanProb + humanBandParams(1300).topCleanProb) / 2);
+  Math.abs(humanBandParams(1250).topCleanProb - (humanBandParams(1200).topCleanProb + humanBandParams(1300).topCleanProb) / 2) < 1e-12);
 check('human params: calibrated timing/opening profile fields interpolate and stay sane',
   (() => {
     const p600 = humanBandParams(600), p1400 = humanBandParams(1400), p2200 = humanBandParams(2200);
@@ -646,7 +646,7 @@ check('human params: calibrated timing/opening profile fields interpolate and st
       p1400.lagRho >= 0.15 && p1400.lagRho <= 0.65 &&
       p1400.thinkBaseMs >= 260 && p1400.thinkBaseMs <= 1800 &&
       p1400.resignHazard === 0.1 && p1400.drawHazard === 0.05 &&
-      hp3600.openingErrMul === 0.9 && hp3600.endgameErrMul === 0.75;
+      hp3600.openingErrMul === 0.43 && hp3600.endgameErrMul === 0.8;
   })());
 // --- Behavioral Clone: observed opening tries per band (HUMAN_BAND_OPENINGS) ---
 check('profile: first moves follow the observed band tries (e4+d4 dominate, c4/Nf3 grow)',
@@ -959,7 +959,7 @@ const errOpen2200P = contextErrRate({ elo: 2200, moveNumber: 10, phase: 'opening
 const errMid2200P = contextErrRate({ elo: 2200, moveNumber: 20, phase: 'middlegame' });
 const errEnd2200P = contextErrRate({ elo: 2200, moveNumber: 35, phase: 'endgame' });
 check('context: 2200 opening play is cleaner than the middlegame baseline',
-  errOpen2200P < errMid2200P && errOpen2200P / errMid2200P > 0.60 && errOpen2200P / errMid2200P < 0.68,
+  errOpen2200P < errMid2200P && errOpen2200P / errMid2200P > 0.50 && errOpen2200P / errMid2200P < 0.64,
   (errOpen2200P * 100).toFixed(1) + '% vs baseline ' + (errMid2200P * 100).toFixed(1) + '%');
 check('context: 2200 endgame error rate reflects the band endgame multiplier',
   errEnd2200P < errMid2200P && errEnd2200P / errMid2200P > 0.70 && errEnd2200P / errMid2200P < 0.80,
@@ -967,7 +967,7 @@ check('context: 2200 endgame error rate reflects the band endgame multiplier',
 check('context: calibrated phase multipliers separate low-band endgames and mid-band openings',
   humanBandParams(600).endgameErrMul < humanBandParams(600).openingErrMul * 0.5 &&
   humanBandParams(2200).openingErrMul < humanBandParams(2200).endgameErrMul &&
-  humanBandParams(1400).openingErrMul > 0.8 && humanBandParams(1400).endgameErrMul > 0.7,
+  humanBandParams(1400).openingErrMul > 0.65 && humanBandParams(1400).endgameErrMul > 0.6,
   [600, 1400, 2200].map(e => { const p = humanBandParams(e); return e + ':' + p.openingErrMul.toFixed(2) + '/' + p.endgameErrMul.toFixed(2); }).join(' '));
 
 // --- Human-ness helpers: book variety, natural-move priors, tilt, style ---

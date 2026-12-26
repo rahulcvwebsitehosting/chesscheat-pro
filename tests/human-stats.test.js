@@ -153,13 +153,13 @@ check('params: book trust and book depth rise with Elo',
   loT < midT && midT < hiT && loD < midD && midD < hiD,
   'trust ' + [loT, midT, hiT].map(v => v.toFixed(2)).join(' -> ') + ' | depth ' + [loD, midD, hiD].map(v => v.toFixed(1)).join(' -> '));
 const p600 = humanBandParams(600), p1400 = humanBandParams(1400), p2200 = humanBandParams(2200), p3000 = humanBandParams(3000), p3600 = humanBandParams(3600);
-check('params: calibrated phase multipliers (low-band clean endgames, 2200+ cleaner openings, 3600 estimate)',
+check('params: calibrated phase multipliers (low-band clean endgames, high-band cleaner openings, smooth curve)',
   p600.endgameErrMul < p600.openingErrMul * 0.5 &&
-  p1400.openingErrMul > 0.8 && p1400.openingErrMul < 0.95 &&
-  p1400.endgameErrMul > 0.75 && p1400.endgameErrMul < 0.9 &&
+  p1400.openingErrMul > 0.65 && p1400.openingErrMul < 0.85 &&
+  p1400.endgameErrMul > 0.60 && p1400.endgameErrMul < 0.75 &&
   p2200.openingErrMul < p2200.endgameErrMul &&
-  p3000.openingErrMul < 0.4 && p3000.endgameErrMul < 0.55 &&
-  near(p3600.openingErrMul, 0.9, 1e-9) && near(p3600.endgameErrMul, 0.75, 1e-9),
+  p3000.openingErrMul < 0.55 && p3000.endgameErrMul < 0.85 &&
+  near(p3600.openingErrMul, 0.43, 1e-9) && near(p3600.endgameErrMul, 0.8, 1e-9),
   [600, 1400, 2200, 3000, 3600].map(e => { const p = humanBandParams(e); return e + ':' + p.openingErrMul.toFixed(2) + '/' + p.endgameErrMul.toFixed(2); }).join(' '));
 check('params: 3600 band is the documented skill-corrected estimate row',
   p3600.elo === 3600 && p3600.bookDepth === 26 && near(p3600.bookTrust, 0.85, 1e-9) &&
@@ -573,6 +573,40 @@ check('sim: mean EP loss on graded picks falls with Elo (600 > 1400 > 2200 > 300
   bandSim[600].meanEp > bandSim[1400].meanEp && bandSim[1400].meanEp > bandSim[2200].meanEp &&
   bandSim[2200].meanEp > bandSim[3000].meanEp && bandSim[3600].meanEp < bandSim[2200].meanEp,
   [100, 600, 1400, 2200, 3000, 3600].map(e => e + ':' + bandSim[e].meanEp.toFixed(4)).join(' '));
+check('skill ladder: effective error and blunder shares fall monotonically across all 36 bands',
+  (() => {
+    let prevErr = Infinity, prevBl = Infinity;
+    for (const e of BANDS36) {
+      const p = humanBandParams(e);
+      const err = p.topMistakeProb + p.topBlunderProb + p.slipProb * (p.slipShares[1] + p.slipShares[2]);
+      const bl = p.topBlunderProb + p.slipProb * p.slipShares[2];
+      if (err > prevErr + 1e-9 || bl > prevBl + 1e-9) return false;
+      prevErr = err; prevBl = bl;
+    }
+    return true;
+  })());
+check('skill ladder: phase multipliers move smoothly (openings cleaner with Elo, endgames relatively less clean)',
+  BANDS36.every((e, i) => i === 0 ||
+    (humanBandParams(e).openingErrMul <= humanBandParams(BANDS36[i - 1]).openingErrMul + 1e-9 &&
+     humanBandParams(e).endgameErrMul >= humanBandParams(BANDS36[i - 1]).endgameErrMul - 1e-9)) &&
+  humanBandParams(3600).openingErrMul < humanBandParams(100).openingErrMul * 0.3 &&
+  humanBandParams(3600).endgameErrMul > humanBandParams(100).endgameErrMul * 1.7);
+check('skill ladder: fixture decision quality improves every 300 Elo (100 > 400 > ... > 3400 > 3600)',
+  (() => {
+    const seq = [100, 400, 700, 1000, 1300, 1600, 1900, 2200, 2500, 2800, 3100, 3400, 3600];
+    let prev = Infinity;
+    for (const e of seq) {
+      const rng = mulberry32(e * 31 + 7); let s = 0; const n = 4000;
+      for (let i = 0; i < n; i++) {
+        const x = humanPickMove({ boardBefore: start, side: 'w', candidates: fixtureCands, elo: e, complexity: 0.5, rng });
+        s += x.kind === 'slip' ? 0.1 : (x.epLoss != null ? x.epLoss : 0.05);
+      }
+      const m = s / n;
+      if (m >= prev) return false;
+      prev = m;
+    }
+    return true;
+  })());
 // --- Pool availability folding, implausible-error filter and weighting ----
 console.log('\nPool folding, implausible-error filter and pool weighting:');
 check('pools: unavailable mistake/blunder pools fold into clean',
@@ -600,7 +634,7 @@ check('pools: unavailable blunder pool folds into clean (start->endgame board)',
   })());
 check('pools: noSlip disables the slip pool and folds its mass into clean',
   (() => {
-    const roll = 0.909;
+    const roll = 1 - eS18 * 0.7;
     const withSlip = neutralPick(1800, { rng: seqRng([roll, 0, 0]) });
     const noSlip = neutralPick(1800, { noSlip: true, rng: seqRng([roll]) });
     const atClean = neutralPick(1800, { noSlip: true, rng: seqRng([1 - eM18 - eB18 - 0.002, 0]) });
@@ -896,7 +930,7 @@ check('context: 600 endgames are much cleaner than neutral, openings dirtier',
   pCleanOf(600, { phase: 'endgame' }) > pCleanNeutral(600) &&
   pCleanNeutral(600) > pCleanOf(600, { phase: 'opening' }) &&
   expectedErrors(600, { phase: 'endgame' }).eM + expectedErrors(600, { phase: 'endgame' }).eB <
-    (expectedErrors(600, { phase: 'opening' }).eM + expectedErrors(600, { phase: 'opening' }).eB) * 0.4,
+    (expectedErrors(600, { phase: 'opening' }).eM + expectedErrors(600, { phase: 'opening' }).eB) * 0.5,
   [pCleanOf(600, { phase: 'opening' }), pCleanNeutral(600), pCleanOf(600, { phase: 'endgame' })].map(v => v.toFixed(3)).join(' < '));
 check('context: pressure, tilt, complexity and errorBias each raise error mass; cap at 0.92',
   pCleanNeutral(1400) > pCleanOf(1400, { timePressure: 1 }) &&
@@ -1120,31 +1154,69 @@ check('timing: quick reflex branch (220-560ms snaps) and quickChance boosts/clam
 const p14 = p1400;
 const base14 = p14.thinkBaseMs * 1.025 * Math.exp(-0.5 * p14.thinkSigma * p14.thinkSigma);
 const tcFactorAt = (ms) => Math.max(1, Math.min(1.75, 1 + (ms - 75000) / 300000 * 0.45));
-check('timing: clock factors, time-control scaling, relative time and fast-clock caps',
+check('timing: clock factors, clock-budget time management, time-control scaling and fast-clock caps',
   (() => {
-    const approx = (a, b) => Math.abs(a - b) <= 1;
+    const approx = (a, b) => Math.abs(a - b) <= 2;
     const md = (extra) => humanThinkDelayMs(Object.assign({ elo: 1400, mode: 'game', complexity: 0.5,
       rng: seqRng(TANK_SEQ) }, extra));
+    // clock-budget factor (complexity .5, no phase => movesLeft 18, share .355)
+    const budgetAt = (raw, myMs) => {
+      const fast = myMs <= 75000;
+      const desired = Math.max(250, (myMs / 18) * 0.355);
+      return Math.max(0.5, Math.min(fast ? 1.0 : 1.08, Math.sqrt(desired / Math.max(350, raw))));
+    };
+    const raw5 = base14 * tcFactorAt(300000);
     const even5 = md({ myTimeMs: 300000, oppTimeMs: 300000 });
-    const exp5 = base14 * tcFactorAt(300000) * 1.01;
+    const exp5 = raw5 * budgetAt(raw5, 300000) * 1.01;
+    const raw10 = base14 * tcFactorAt(600000);
     const even10 = md({ myTimeMs: 600000, oppTimeMs: 600000 });
-    const exp10 = base14 * tcFactorAt(600000) * 1.01;
+    const exp10 = raw10 * budgetAt(raw10, 600000) * 1.01;
+    const raw1 = base14 * 0.45;
     const oneMin = md({ myTimeMs: 60000, oppTimeMs: 60000 });
-    const exp1 = base14 * 0.45 * 1.01;
+    const exp1 = raw1 * budgetAt(raw1, 60000) * 1.01;
+    const rawA = base14 * tcFactorAt(600000) * 1.12;
     const ahead = md({ myTimeMs: 600000, oppTimeMs: 60000 });
-    const expAhead = base14 * tcFactorAt(600000) * 1.12 * 1.01;
+    const expAhead = rawA * budgetAt(rawA, 600000) * 1.01;
+    const rawShort = base14 * 0.30 * 0.65;
     const short = md({ myTimeMs: 12000, oppTimeMs: 300000 });
     // Under 15s the tank roll is short-circuited, so the jitter draw lands on .99.
-    const expShort = base14 * 0.30 * 0.65 * (0.88 + 0.99 * 0.26);
+    const expShort = rawShort * budgetAt(rawShort, 12000) * (0.88 + 0.99 * 0.26);
+    const raw30 = base14 * 0.45 * 0.65;
     const near30 = md({ myTimeMs: 20000, oppTimeMs: 300000 });
-    const expNear30 = base14 * 0.45 * 0.65 * 1.01;
+    const expNear30 = raw30 * budgetAt(raw30, 20000) * 1.01;
     return approx(even5, exp5) && approx(even10, exp10) && approx(oneMin, exp1) &&
       approx(ahead, expAhead) && approx(short, expShort) && approx(near30, expNear30) &&
       tcFactorAt(600000) <= 1.75 && tcFactorAt(300000) < 1.4 &&
+      budgetAt(raw10, 600000) > 1.05 && budgetAt(raw1, 60000) === 1 &&
+      budgetAt(rawShort, 12000) < 0.9 &&
       inBounds(even5, 180, 7500) && inBounds(oneMin, 180, 2100) && inBounds(short, 80, 420);
     function inBounds(v, lo, hi) { return v >= lo && v <= hi; }
   })(), '5min=' + tdelay(1400, { myTimeMs: 300000, oppTimeMs: 300000 }) +
   ' 1min=' + tdelay(1400, { myTimeMs: 60000, oppTimeMs: 60000 }));
+check('timing: clock-budget time management (hard positions use more of a big clock; openings/bullet are never slowed)',
+  (() => {
+    const run = (opts) => humanThinkDelayMs(Object.assign({ elo: 1400, mode: 'game', rng: seqRng(TANK_SEQ) }, opts));
+    const sig = Math.exp(-0.5 * p14.thinkSigma * p14.thinkSigma);
+    const routineBig = run({ complexity: 0.5, phase: 'middlegame', myTimeMs: 600000, oppTimeMs: 600000 });
+    const hardBig = run({ complexity: 0.9, phase: 'middlegame', myTimeMs: 600000, oppTimeMs: 600000 });
+    const criticalBig = run({ complexity: 0.1, isCritical: true, phase: 'middlegame', myTimeMs: 600000, oppTimeMs: 600000 });
+    const routineNoClock = run({ complexity: 0.5, phase: 'middlegame' });
+    // Opening book move at 10+0 gets no budget increase: equals the plain
+    // phase/book/time-control formula (budget factor clamped at 1.0; the tank
+    // roll is skipped for book moves so the jitter lands on .99).
+    const bookExp = Math.round(p14.thinkBaseMs * (0.75 + 0.55 * 0.8) * (0.68 - 0.28 * ((1400 - 100) / 3500)) *
+      0.55 * tcFactorAt(600000) * sig * (0.88 + 0.99 * 0.26));
+    const bookBig = run({ complexity: 0.8, isBook: true, phase: 'opening', moveNumber: 4, myTimeMs: 600000, oppTimeMs: 600000 });
+    // Bullet (60s): the budget never slows fast controls down.
+    const bulletBig = run({ complexity: 0.5, phase: 'middlegame', myTimeMs: 60000, oppTimeMs: 60000 });
+    const bulletExp = Math.round(base14 * 0.45 * 1.01);
+    return hardBig > routineBig * 1.2 && criticalBig > routineBig &&
+      routineBig > routineNoClock && bookBig === bookExp && bulletBig === bulletExp;
+  })(), 'routine/mid/critical=' + [
+    humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, phase: 'middlegame', myTimeMs: 600000, oppTimeMs: 600000, rng: seqRng(TANK_SEQ) }),
+    humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.9, phase: 'middlegame', myTimeMs: 600000, oppTimeMs: 600000, rng: seqRng(TANK_SEQ) }),
+    humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.1, isCritical: true, phase: 'middlegame', myTimeMs: 600000, oppTimeMs: 600000, rng: seqRng(TANK_SEQ) }),
+  ].join('/'));
 check('timing: AR(1) lag interpolation toward previous think time and clamping at 8s',
   (() => {
     let ok = true;
@@ -1166,23 +1238,30 @@ check('timing: pace matching blends opponent pace with a tight bounded pull; ban
   (() => {
     const md = (extra) => humanThinkDelayMs(Object.assign({ elo: 1400, mode: 'game', complexity: 0.5,
       rng: seqRng(TANK_SEQ) }, extra));
+    const budgetAt = (raw, myMs) => {
+      const fast = myMs <= 75000;
+      const desired = Math.max(250, (myMs / 18) * 0.355);
+      return Math.max(0.5, Math.min(fast ? 1.0 : 1.08, Math.sqrt(desired / Math.max(350, raw))));
+    };
     const pace = (raw, oppPace) => Math.min(raw * 0.85 + Math.min(oppPace, 8000) * 0.15, raw * 1.35 + 300);
-    const raw5 = base14 * tcFactorAt(300000);
+    const raw5 = base14 * tcFactorAt(300000) * budgetAt(base14 * tcFactorAt(300000), 300000);
     const slow = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 4000 });
     const fast = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 700 });
     const expSlow = Math.round(pace(raw5, 4000) * 1.01);
     const expFast = Math.round(pace(raw5, 700) * 1.01);
-    const rawAhead = base14 * tcFactorAt(400000);
+    const raw400 = base14 * tcFactorAt(400000);
+    const rawAhead = raw400 * budgetAt(raw400, 400000);
     const aheadPace = md({ myTimeMs: 400000, oppTimeMs: 360000, oppPaceMs: 2000 });
     const expAheadPace = Math.round((pace(rawAhead, 2000) + 160) * 1.01);
     // A huge opponent pace must not pin every move to the cap: bounded pull.
     const afkPace = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 120000 });
     const bulletSlow = md({ myTimeMs: 55000, oppTimeMs: 55000, oppPaceMs: 4000 });
-    return Math.abs(slow - expSlow) <= 1 && Math.abs(fast - expFast) <= 1 &&
+    const rawB = base14 * 0.45 * budgetAt(base14 * 0.45, 55000);
+    return Math.abs(slow - expSlow) <= 2 && Math.abs(fast - expFast) <= 2 &&
       Math.abs(aheadPace - expAheadPace) <= 2 && slow > fast * 1.3 &&
       aheadPace > md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 2000 }) &&
       afkPace > slow && afkPace <= Math.ceil((raw5 * 1.35 + 300) * 1.01) &&
-      bulletSlow <= Math.ceil((base14 * 0.45 * 1.15 + 80) * 1.01);
+      bulletSlow <= Math.ceil((rawB * 1.15 + 80) * 1.01);
   })());
 check('timing: caps by mode/clock, hard opening/book/recapture caps, clock-share limit and floors (normal 180ms, scramble 80ms)',
   (() => {
