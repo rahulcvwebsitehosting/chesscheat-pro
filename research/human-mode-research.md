@@ -1779,3 +1779,87 @@ castling both sides, en passant, promotion, promotion-capture); `npm test` —
 ALL TESTS PASSED; `npm run check` — syntax OK; randomized two-ply probe
 7,200/7,200; cooperative repertoire sweep 0 illegal; `followedByOpponentReply`
 probe quiet/capture/castle/promo accepted, two opponent moves rejected.
+
+### 10.18 v6.3.1 — Human Mode premove visual-echo fix (autoplay stall)
+
+Reported: *"human mode isnt moving by itself why dosent autoplay work well."*
+
+**Root cause.** Chess.com draws a queued premove immediately: while the
+opponent is still to move, our piece is rendered on the premove destination
+(origin emptied / target highlighted). The extension reads the board from the
+DOM, so `tick()` saw a board that looked like one of OUR moves on the
+opponent's turn. Consequences:
+
+- The visual echo was diffed as a real move (`diffBoards` attributed it to us),
+  clearing analysis, changing `fenPart`/history and logging a phantom move.
+- If the opponent then played a move that cancelled the premove (illegal
+  after their reply), the DOM jumped from the visual board to
+  "their move + our piece back home". Diffing visual → cancelled-final with
+  `diffBoards` picked our long reverted move (larger Manhattan distance) —
+  e.g. `d5e4` by White — setting `sideToMove = oppColor(White) = Black` with
+  `turnConfirmed = true, turnSource = 'diff'`. The clock/move-list resync is
+  deliberately disabled for `diffConfirmed` turns, so the bot believed it was
+  permanently the opponent's turn: Human Mode stopped moving by itself for the
+  rest of the game. Because the echo happens on the first premove of a game,
+  this hit Human Mode (premoves are on by default in v6.3) much more than
+  other modes.
+- Related premove hazards hardened at the same time: a 5-char promotion
+  premove could open the promotion picker during the opponent's turn and hold
+  the autoplay lock; a premove drag could finish after the opponent moved; the
+  settings helper could auto-open a settings tab during a running game and
+  only closed it on success; settled-transient double-ply recovery didn't
+  reset the autoplay schedule/last key.
+
+**Fix.**
+
+- `isPremoveVisualBoard(baseBoard, newBoard, uci, side)` in
+  `scripts/chess-pure.js`: recognises the visual echo when every changed
+  square is within the premove's `{from, to}` with `from` emptied and `to`
+  holding one of our pieces (covers quiet moves, captures, and recapture
+  premoves onto a square currently holding our own piece — `diffBoards` sees
+  that shape as `ambiguous` because the destination keeps our colour), or the
+  exact castled board for a castling premove.
+- `playPremove` stores `S.premoveSent = {uci, baseFen, at}` after a successful
+  drag and aborts the drag (releasing on the source square) if position, turn,
+  mode or autoplay state changes mid-drag. It also rejects 5-char promotion
+  premoves; `humanPickPremove` never returns them (and
+  `maybeHumanPremove` double-checks).
+- `tick()` treats the premove visual (and, while a premove is pending, any
+  ambiguous animation frame) as a non-event: clean `fenPart`/`board`/
+  `sideToMove`/analysis/`lastChangeAt` and `S.premove` stay untouched. On the
+  next real change it clears the sent marker and diffs from the clean
+  pre-premove base:
+  - **executed premove** → `findDoublePly(cleanBase, final, opponent)` matches
+    [opponent move, our premove], logs "Human premove executed", keeps the
+    turn on the opponent (`double-ply`) and records both plies;
+  - **cancelled premove** → `diffBoards(cleanBase, final)` is just the
+    opponent's move, `sideToMove = oppColor(opponent) = us`, logs "Human
+    premove not executed", and autoplay resumes immediately.
+- `maybeHumanPremove` skips when `S.premoveSent` is pending or when the
+  Chess.com premove setting was recently verified off (`still-off` result from
+  the settings helper; expires after 12 h). Settings helper: auto setup no
+  longer opens a tab while `hackRunning`, the helper tab closes on every
+  outcome, `initialize()` exits early on `/settings/` pages (no panel, no
+  session auto-resume there), and a clicked-but-still-off switch is reported
+  as `still-off`.
+- `dragMove` accepts an `shouldAbort` callback (premove drag safety);
+  `maybeHumanPremove`/`maybeAutoplay` calls in `tick()` are individually
+  try/caught; the settled-transient double-ply/diff recovery branches reset
+  `lastAutoplayedKey`, `lastAutoplayFailAt`, `clearPlaySchedule()` and
+  `lastChangeAt` so autoplay re-evaluates cleanly.
+- `startAnalysis`/`stopAnalysis` clear `premoveSent`/`premoveVisualFen`.
+
+**Verification.**
+
+- Headless sim (`sim-echo.js`, 45 s runs with forced premove chance 1 and a
+  scripted cancel): premove visual echo logged/ignored for every premove;
+  executed premoves detected as clean double-ply (turn stays on opponent);
+  cancelled premoves detected as opponent single move (turn becomes ours) and
+  autoplay keeps playing (23–26 moves in 45 s, no stalls). Reproduced the
+  pre-fix cancellation mis-diff in the pure unit test (`diffBoards(visual,
+  cancelled).mover === 'w'` vs clean base giving `d5d4` by `b`).
+- `npm run test:human` — **146 passed, 0 failed** (4 new checks: visual echo
+  shapes incl. recapture ambiguity/castling, cancelled premove clean-base
+  diff, executed premove double-ply, promotion premove rejection).
+- `npm test` — ALL TESTS PASSED; `npm run check` — syntax OK.
+- Release ZIP: 18 entries, `ChessCheat-Pro-v6.3.1.zip`.

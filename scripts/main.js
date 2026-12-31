@@ -113,6 +113,8 @@ const S = {
   oppTurnStartedAt: 0,    // when the opponent's current turn began (pace measurement)
   premove: null,          // queued Human Mode premove {uci, reason, reply, key, dueAt, fired}
   premoveCheckedKey: '',  // opponent-turn key already rolled/chosen for a premove
+  premoveSent: null,      // last premove drag sent {uci, baseFen, at} — visual-echo guard
+  premoveVisualFen: '',   // DOM FEN currently showing that premove's visual relocation
   humanTilt: 0,           // 0..1 Human Mode "form": rises after a blunder (see humanFormUpdate)
   humanStreak: 0,         // consecutive Human Mode bad moves (feeds humanFormUpdate)
   humanStyle: null,       // per-game Human Mode personality (humanNewStyle)
@@ -1429,7 +1431,7 @@ const INPUT_KINDS = {
 // `kind` selects the event family (see INPUT_KINDS). Every element is resolved
 // FRESH at the moment it is used (see targetAt) because the board re-renders
 // piece nodes as soon as a drag/selection starts.
-async function dragMove(uci, kind) {
+async function dragMove(uci, kind, shouldAbort) {
   const from = uci.slice(0, 2), to = uci.slice(2, 4);
   const castle = castleRookMove(S.board, uci);
   const dropSq = castle ? castle.rookFrom : to;
@@ -1438,9 +1440,19 @@ async function dragMove(uci, kind) {
   const prePieces = uci[4] ? existingBoardPieces() : null;
   const boardEl = document.querySelector('wc-chess-board');
   const k = INPUT_KINDS[kind] || INPUT_KINDS.both;
+  const abortRequested = () => { try { return !!(shouldAbort && shouldAbort()); } catch (e) { return false; } };
+  // Abort mid-drag (used by premoves when the opponent moves while our drag is
+  // in flight): release on the SOURCE square (a no-op drop) and clear the
+  // selection, so the stale drop can never become a real move / wrong premove.
+  const abortDrag = () => {
+    try { fireTypes(targetAt(from) || boardEl, k.up, a.x, a.y, 0); } catch (e) {}
+    try { cancelSelection(); } catch (e) {}
+    return false;
+  };
 
   const src = targetAt(from);
   if (!src) return false;
+  if (abortRequested()) return false;
   const humanLike = humanModeEnabled && S.mode === 'game';
   if (humanLike) {
     // Human Mode: curved, jittered drag with variable micro-pauses. Platform
@@ -1449,10 +1461,13 @@ async function dragMove(uci, kind) {
     const jx = (Math.random() - 0.5) * 4, jy = (Math.random() - 0.5) * 4;
     fireTypes(src, ['pointerover', 'mouseover'], a.x + jx, a.y + jy, 0);
     await sleep(35 + Math.random() * 90);
+    if (abortRequested()) return false;
     fireTypes(src, k.down, a.x + jx, a.y + jy, 1);
     await sleep(45 + Math.random() * 80);
+    if (abortRequested()) return abortDrag();
     fireTypes(boardEl, k.move, a.x + 3 + Math.random() * 3, a.y + (Math.random() - 0.5) * 3, 1);
     await sleep(18 + Math.random() * 30);
+    if (abortRequested()) return abortDrag();
     const dx = b.x - a.x, dy = b.y - a.y;
     const len = Math.hypot(dx, dy) || 1;
     const nx = -dy / len, ny = dx / len;
@@ -1468,27 +1483,34 @@ async function dragMove(uci, kind) {
       py = a.y + dy * e + ny * arc * belly + (Math.random() - 0.5) * decay;
       fireTypes(boardEl, k.move, px, py, 1);
       await sleep(7 + Math.random() * 20);
+      if (abortRequested()) return abortDrag();
     }
     await sleep(20 + Math.random() * 55); // brief hover before release
+    if (abortRequested()) return abortDrag();
   } else {
     const turbo = brilliantModeEnabled && S.mode === 'game';
     fireTypes(src, ['pointerover', 'mouseover'], a.x, a.y, 0);
     fireTypes(src, k.down, a.x, a.y, 1);
     await sleep(turbo ? 32 : 60); // let the drag "grab" register before moving
+    if (abortRequested()) return abortDrag();
     // A tiny move inside the source square crosses Chess.com's drag threshold.
     fireTypes(boardEl, k.move, a.x + 3, a.y, 1);
     await sleep(turbo ? 12 : 25);
+    if (abortRequested()) return abortDrag();
     for (const t of [0.3, 0.55, 0.8, 1]) {
       const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
       fireTypes(boardEl, k.move, x, y, 1);
       await sleep(turbo ? 14 : 35);
+      if (abortRequested()) return abortDrag();
     }
   }
+  if (abortRequested()) return abortDrag();
   const drop = targetAt(dropSq); // re-resolve: the source press re-rendered pieces
   if (humanLike) {
     const rx = b.x + (Math.random() - 0.5) * 3, ry = b.y + (Math.random() - 0.5) * 3;
     fireTypes(drop, k.move, rx, ry, 1);
     await sleep(8 + Math.random() * 18);
+    if (abortRequested()) return abortDrag();
     fireTypes(drop, k.up, rx, ry, 0);
   } else {
     fireTypes(drop, k.up, b.x, b.y, 0);
@@ -2007,21 +2029,41 @@ function maybeAutoplay() {
 // second gesture could cancel the queued premove) and let tick()'s board-change
 // handler consume the result (single ply or combined double ply).
 async function playPremove(uci, meta) {
-  if (S.playing || !uci || !S.board || !S.fenPart) return;
+  if (S.playing || !uci || uci.length !== 4 || !S.board || !S.fenPart) return;
   if (isYourTurn()) return;
   S.playing = true; S.playingSince = Date.now();
   const ap = document.getElementById('cc-autoplay-status');
+  const startFen = S.fenPart, startSide = S.sideToMove;
+  let sent = false;
   try {
     cancelSelection();
-    await dragMove(uci, 'both');
-    if (ap) ap.textContent = 'On — premove queued ' + uci.slice(0, 2) + '→' + uci.slice(2, 4);
-    console.log('[ChessCheat] Human premove sent:', uci,
-      meta && meta.reason ? '(' + meta.reason + (meta.reply ? ' after ' + meta.reply : '') + ')' : '');
+    // Abort the drag if the position/turn changes mid-drag (the opponent moved
+    // while we were dragging): a stale drop must never land as a real move or
+    // overwrite their move with a premove queued for the wrong turn.
+    const dragged = await dragMove(uci, 'both', () =>
+      S.fenPart !== startFen || S.sideToMove !== startSide ||
+      !S.board || !hackRunning || !humanModeEnabled || !autoplayEnabled);
+    if (dragged === false) {
+      console.log('[ChessCheat] Human premove drag aborted — position changed first:', uci);
+      return;
+    }
+    // Still the opponent's turn on the same clean position → remember what we
+    // sent so tick() can recognise Chess.com's immediate premove relocation as
+    // a visual echo (and never as a real move).
+    if (S.fenPart === startFen && S.sideToMove !== S.yourColor) {
+      S.premoveSent = { uci, baseFen: startFen, at: Date.now() };
+      S.premoveVisualFen = '';
+      sent = true;
+      if (ap) ap.textContent = 'On — premove queued ' + uci.slice(0, 2) + '→' + uci.slice(2, 4);
+      console.log('[ChessCheat] Human premove sent:', uci,
+        meta && meta.reason ? '(' + meta.reason + (meta.reply ? ' after ' + meta.reply : '') + ')' : '');
+    }
   } catch (e) {
     console.warn('[ChessCheat] premove input failed', e);
   } finally {
     S.playing = false;
     S.playingSince = 0;
+    if (!sent) S.premoveSent = null;
   }
 }
 
@@ -2042,12 +2084,19 @@ function maybeHumanPremove() {
   // guessed side could make us drag our own piece on our own turn.
   if (!S.turnConfirmed || isYourTurn()) return;
   if (S.humanAutoEnded || S.humanConfirmKind) return;
+  // A premove is already queued/sent for this turn (its visual echo is on the
+  // board): never plan a second one over it.
+  if (S.premoveSent) return;
+  // Chess.com's own "Enable Premoves" switch was checked and is off: premove
+  // drags would do nothing on the board, so skip them until it is turned on.
+  if (chessComPremovesKnownOff()) return;
   const now = Date.now();
   const key = S.fenPart + '|' + S.yourColor;
   if (S.premove && S.premove.key === key) {
     if (!S.premove.fired && now >= S.premove.dueAt && now - S.lastChangeAt >= 220) {
       S.premove.fired = true; S.premove.firedAt = now;
-      playPremove(S.premove.uci, S.premove);
+      Promise.resolve(playPremove(S.premove.uci, S.premove)).catch(e =>
+        console.warn('[ChessCheat] premove execution failed', e));
     }
     return;
   }
@@ -2070,6 +2119,13 @@ function maybeHumanPremove() {
   if (!cand && !freshAnalysis && now - S.lastChangeAt < 2600) return;
   S.premoveCheckedKey = key; // one roll per opponent turn, final
   if (!cand) return;
+  // Only 4-char premoves (castling / en passant included). A 5-char promotion
+  // premove would open the promotion picker during the opponent's turn and can
+  // hold the autoplay lock; promotions still play normally on our own turn.
+  if (cand.uci.length !== 4) {
+    console.log('[ChessCheat] Human premove skipped (promotion premoves not attempted):', cand.uci);
+    return;
+  }
   if (Math.random() >= humanPremoveChance(humanElo, opening)) return;
   S.premove = {
     uci: cand.uci, reason: cand.reason, reply: cand.reply || null, key,
@@ -2096,6 +2152,15 @@ function readPremoveSetupReq() {
 function writePremoveSetupRes(res) {
   try { localStorage.setItem('cc-premove-setup-res', JSON.stringify(res)); } catch (e) {}
 }
+function chessComPremovesKnownOff() {
+  try {
+    const res = JSON.parse(localStorage.getItem('cc-premove-setup-res') || 'null');
+    if (!res || !res.at) return false;
+    // Only trust a recent check: the user may enable the switch by hand later.
+    if (Date.now() - res.at > 12 * 3600 * 1000) return false;
+    return res.status === 'still-off';
+  } catch (e) { return false; }
+}
 function requestChessComPremoveSetup(force) {
   let previous = null;
   try { previous = JSON.parse(localStorage.getItem('cc-premove-setup-res') || 'null'); } catch (e) {}
@@ -2103,6 +2168,14 @@ function requestChessComPremoveSetup(force) {
   let auto = null;
   try { auto = JSON.parse(localStorage.getItem('cc-premove-setup-auto') || 'null'); } catch (e) {}
   if (!force && auto && auto.at && Date.now() - auto.at < 7 * 86400000) return false;
+  // Automatic setup (toggling Human mode / premoves / autoplay) must never
+  // yank focus away mid-game: opening a settings tab while a game is being
+  // watched freezes this tab's timers/input and can leave the game hanging.
+  // Manual "Turn on Chess.com premoves" presses (force) always open it.
+  if (!force && hackRunning) {
+    console.log('[ChessCheat] Premove setup helper skipped while a game is running — use the "Turn on Chess.com premoves" button if needed');
+    return false;
+  }
   try {
     localStorage.setItem('cc-premove-setup-req', JSON.stringify({ at: Date.now(), force: !!force }));
     localStorage.setItem('cc-premove-setup-auto', JSON.stringify({ at: Date.now() }));
@@ -2192,7 +2265,9 @@ async function tryEnableChessComPremovesOnPage() {
           if (stateOf(c)) return { status: 'enabled', label: norm(tx.textContent) };
         }
         // Clicked but the UI never reflects the state: do NOT click again
-        // (that could toggle it back off). Report and let the user verify.
+        // (that could toggle it back off). If the control still reads off,
+        // report it as known-off so premove scheduling skips impossible drags.
+        if (!stateOf(c)) return { status: 'still-off', label: norm(tx.textContent) };
         return { status: 'clicked-unverified', label: norm(tx.textContent) };
       }
     }
@@ -2215,9 +2290,9 @@ async function runPremoveSetupHelper() {
   try {
     localStorage.setItem('cc-premove-setup-req', JSON.stringify(Object.assign({}, req, { doneAt: Date.now() })));
   } catch (e) {}
-  if (res.status === 'enabled' || res.status === 'already') {
-    try { window.close(); } catch (e) {}
-  }
+  // The helper tab was opened only to flip the switch: close it on every
+  // outcome (even a miss), so it can never linger and steal focus.
+  try { window.close(); } catch (e) {}
 }
 function syncPremoveSetupUI() {
   const btn = document.getElementById('cc-premove-setup-btn');
@@ -2233,6 +2308,8 @@ function syncPremoveSetupUI() {
     btn.disabled = true;
   } else if (res.status === 'clicked-unverified') {
     btn.textContent = 'Chess.com premoves switch clicked — please check it is on';
+  } else if (res.status === 'still-off') {
+    btn.textContent = 'Chess.com premoves are off — turn on Enable Premoves in Gameplay settings';
   } else {
     btn.textContent = 'Turn on Chess.com premoves (not found — enable it in Gameplay settings)';
   }
@@ -3510,8 +3587,39 @@ function tick() {
     return;
   }
 
-  if (fenPart !== S.fenPart) {
+  // A premove visual echo was showing and the board came back to the clean
+  // base on its own (the premove was removed/cancelled before any move):
+  // stop expecting the echo so the next real change is processed normally.
+  if (S.premoveVisualFen && S.premoveSent && fenPart === S.fenPart) {
+    S.premoveVisualFen = '';
+    S.premoveSent = null;
+  }
+  positionChanged: if (fenPart !== S.fenPart) {
     const newBoard = parseBoard(fenPart);
+    // Premove visual echo: Chess.com draws a queued premove IMMEDIATELY —
+    // while the opponent is still to move our piece is shown on the premove
+    // destination. That DOM change looks like one of OUR moves, but it is
+    // not a move. Treating it as real flips side/analysis onto a phantom
+    // position, and when the premove is later cancelled the revert + the
+    // opponent's move mis-diff (diffBoards picks the long reverted move),
+    // which could leave the bot believing it is the opponent's turn forever
+    // — autoplay then silently stopped ("Human mode isn't moving by itself").
+    // Ignore the echo and keep the clean pre-premove state (board, side,
+    // analysis, lastChangeAt) so the real result is diffed against it: a
+    // single opponent move if the premove was cancelled, a clean double ply
+    // (their move + our premove) if it executed.
+    const pendingPremove = S.premoveSent && !S.preAmbiguousBoard &&
+      S.sideToMove !== S.yourColor &&
+      S.premoveSent.baseFen === S.fenPart && S.board ? S.premoveSent : null;
+    if (pendingPremove && S.board &&
+        isPremoveVisualBoard(S.board, newBoard, pendingPremove.uci, S.yourColor)) {
+      if (S.premoveVisualFen !== fenPart) {
+        S.premoveVisualFen = fenPart;
+        console.log('[ChessCheat] Premove visual echo ignored:', pendingPremove.uci,
+          '— waiting for the real move');
+      }
+      break positionChanged;
+    }
     // The previous snapshot may have been an animation transient (a piece
     // mid-flight is absent from the DOM). Always diff against the last CLEAN
     // board when one is remembered, so a move — or an opponent's premove reply
@@ -3520,6 +3628,14 @@ function tick() {
     const baseBoard = S.preAmbiguousBoard || S.board;
     const baseFen = baseBoard ? boardToFenPart(baseBoard) : '';
     const trans = baseBoard ? classifyBoardTransition(baseBoard, newBoard) : { type: 'new-position', changed: 64 };
+    // While our premove is queued the site may briefly render an in-between
+    // frame (piece lifted / animating). Don't anchor the state on it: keep
+    // waiting for a real single or double move against the clean base.
+    if (pendingPremove && trans.type === 'ambiguous') break positionChanged;
+    // Any other change is real (opponent move, opponent + our premove, new
+    // game): the queued premove is resolved either way.
+    S.premoveSent = null;
+    S.premoveVisualFen = '';
     // Premove / very fast opponent: two plies can arrive between two polls of
     // the board. The snapshot then contains moves by BOTH colours, so a
     // single-move diff would report only the furthest move (usually ours) and
@@ -3542,6 +3658,7 @@ function tick() {
         ? (doublePly.first.uci === pm.uci || doublePly.second.uci === pm.uci)
         : (trans.type === 'move' && trans.diff.uci === pm.uci);
       if (fired) console.log('[ChessCheat] Human premove executed:', pm.uci, '(' + pm.reason + ')');
+      else console.log('[ChessCheat] Human premove not executed (cancelled or never queued):', pm.uci);
       S.premove = null;
     }
     S.premoveCheckedKey = '';
@@ -3755,6 +3872,10 @@ function tick() {
       { castleLost: S.castleLost, epSquare: S.epSquare });
     if (settledDouble) {
       applyDoublePlyState(settledDouble, now, cleanFen);
+      S.lastAutoplayedKey = null; S.lastAutoplayFailAt = 0;
+      clearPlaySchedule();
+      S.lastChangeAt = now;
+      S.premoveSent = null; S.premoveVisualFen = '';
       S.analysis = null;
       S.needsAnalysis = true;
       updateBadges();
@@ -3764,6 +3885,10 @@ function tick() {
     if (settledDiff) {
       S.sideToMove = oppColor(settledDiff.mover);
       S.turnConfirmed = true; S.turnSource = 'diff';
+      S.lastAutoplayedKey = null; S.lastAutoplayFailAt = 0;
+      clearPlaySchedule();
+      S.lastChangeAt = now;
+      S.premoveSent = null; S.premoveVisualFen = '';
       console.log('[ChessCheat] Settled move recovered:', settledDiff.uci, 'by', settledDiff.mover,
         '→ side to move', S.sideToMove);
       noteOpponentPace(settledDiff.mover, now);
@@ -3831,8 +3956,12 @@ function tick() {
     humanEndBusy = maybeHumanAutoEnd(now) || S.humanAutoEnded;
   }
   if (!humanEndBusy) {
-    maybeHumanPremove(); // Human Mode: premove obvious replies while the opponent thinks
-    maybeAutoplay();
+    // Never let a premove/autoplay scheduling error break the rest of tick()
+    // (or starve the other scheduler): fail soft and retry next tick.
+    try { maybeHumanPremove(); } // Human Mode: premove obvious replies while the opponent thinks
+    catch (e) { console.warn('[ChessCheat] premove scheduler error', e); }
+    try { maybeAutoplay(); }
+    catch (e) { console.warn('[ChessCheat] autoplay scheduler error', e); }
   }
   checkRankPush();
   renderHighlightBoxes(); // keep the suggestion boxes glued to the board
@@ -3869,6 +3998,7 @@ async function startAnalysis() {
   S.lastPlayed = null; setMoveBadge(null);
   S.lastAutoplayedKey = null; clearPlaySchedule(); S.playing = false; S.playingSince = 0; S.lastAutoplayFailAt = 0;
   S.premove = null; S.premoveCheckedKey = '';
+  S.premoveSent = null; S.premoveVisualFen = '';
   S.preAmbiguousBoard = null;
   S.oppPaceMs = null;
   S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
@@ -3916,6 +4046,7 @@ function stopAnalysis() {
   clearTimeout(S.searchWatchdog);
   clearPlaySchedule();
   S.premove = null; S.premoveCheckedKey = '';
+  S.premoveSent = null; S.premoveVisualFen = '';
   if (engine) { try { engine.terminate(); } catch (e) {} engine = null; }
   S.evalScore = null;
   renderEvalRail();
@@ -3966,10 +4097,15 @@ function setupPanelDrag(panel) {
 }
 
 function initialize() {
-  injectStyles();
   // Running inside a Chess.com settings tab opened by the premove helper?
-  // Flip the site's "Enable Premoves" switch if requested, then close.
-  if (isChessComSettingsPage()) runPremoveSetupHelper();
+  // Flip the site's "Enable Premoves" switch if requested, then close. This
+  // is a helper tab, not a game: never inject the panel or auto-resume a
+  // remembered session here.
+  if (isChessComSettingsPage()) {
+    if (readPremoveSetupReq()) runPremoveSetupHelper();
+    return;
+  }
+  injectStyles();
   const existing = document.getElementById('cc-panel');
   if (existing) existing.remove();
   const panel = document.createElement('div');

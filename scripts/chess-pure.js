@@ -451,6 +451,52 @@ function findDoublePly(prevBoard, nextBoard, sideToMove, opts) {
   return null;
 }
 
+// Chess.com draws a queued premove on the board IMMEDIATELY: while the
+// opponent is still to move, our piece visually relocates to the premove
+// destination (its origin square is left empty / marked as the target). The
+// extension reads the board from the DOM, so tick() sees a board that looks
+// like one of OUR moves happened on the opponent's turn. Treating that visual
+// echo as a real move corrupts the side to move, move history, castling
+// rights and last-move state; worse, if the opponent then plays something
+// that cancels the premove, the board jumps from "our premove visual" to
+// "their move + our piece back home", and diffBoards() can attribute that
+// whole change to our reverted piece — leaving the bot believing it is still
+// the opponent's turn forever ("Human mode stopped moving by itself").
+// Recognise the visual echo so tick() can ignore it and diff future real
+// moves against the clean pre-premove board instead.
+// Recognised shapes:
+//  1. every changed square is within the premove's {from, to}; `from` is now
+//     empty and `to` holds one of our pieces. Covers a normal premove to an
+//     empty square, a premove capture of an enemy piece, and a recapture
+//     premove whose destination currently holds one of our own pieces.
+//  2. the board equals the completed castling position of `uci` (king + rook
+//     relocated), for premove castling.
+// Pure and unit-tested.
+function isPremoveVisualBoard(baseBoard, newBoard, uci, side) {
+  if (!baseBoard || !newBoard || !uci || uci.length < 4) return false;
+  if (side !== 'w' && side !== 'b') return false;
+  const F = sqToRC(uci.slice(0, 2)), T = sqToRC(uci.slice(2, 4));
+  const piece = baseBoard[F.r] && baseBoard[F.r][F.f];
+  if (!piece || pieceColor(piece) !== side) return false;
+  // 2) Castling premove: the site may render the king and rook already on
+  // their castled squares (exact position after the move).
+  if (piece.toLowerCase() === 'k' && Math.abs(T.f - F.f) === 2) {
+    try {
+      if (boardToFenPart(applyUci(baseBoard, uci)) === boardToFenPart(newBoard)) return true;
+    } catch (e) {}
+  }
+  // 1) Source must be empty and the destination must show one of our pieces.
+  if (newBoard[F.r][F.f] != null) return false;
+  const dest = newBoard[T.r][T.f];
+  if (!dest || pieceColor(dest) !== side) return false;
+  for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
+    if (r === F.r && f === F.f) continue;
+    if (r === T.r && f === T.f) continue;
+    if (baseBoard[r][f] !== newBoard[r][f]) return false;
+  }
+  return true;
+}
+
 // In any legal position at most ONE king can be in check, and it must be the
 // king of the side to move (you cannot end your move leaving the enemy king
 // in check, and you cannot leave your own king in check at move start).
@@ -1293,6 +1339,10 @@ function humanPickPremove(opts) {
   const o = opts || {};
   const board = o.board, side = o.side;
   if (!board || (side !== 'w' && side !== 'b')) return null;
+  // (promotion premoves are rejected in consider(): a 5-char premove needs the
+  // promotion picker while the opponent is still to move, which does not work
+  // reliably and can hold the autoplay lock; ordinary promotions still play
+  // normally on our own turn.)
   const opp = oppColor(side);
   const e = Math.max(100, Math.min(3600, Math.round(o.elo) || 1400));
   // Book support is only meaningful when the move history is known from the
@@ -1354,6 +1404,10 @@ function humanPickPremove(opts) {
   let best = null;
   const consider = (cand) => {
     if (!cand || !cand.uci) return;
+    // Only 4-char premoves: castling (e1g1) and en passant (e5f6) are 4 chars;
+    // 5-char promotions are skipped — premoving a promotion would open the
+    // promotion picker during the opponent's turn and can stall autoplay.
+    if (cand.uci.length !== 4) return;
     if (!best || cand.score > best.score || (cand.score === best.score && cand.uci < best.uci)) best = cand;
   };
 

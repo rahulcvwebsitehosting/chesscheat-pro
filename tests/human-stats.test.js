@@ -39,6 +39,7 @@ const api = new Function(m[1] + '\nreturn {' + [
   'humanRepertoireMoves', 'humanRepertoireChance', 'humanPremoveChance',
   'humanPickPremove', 'findDoublePly', 'detectDoublePly', 'HUMAN_REPERTOIRE_LINES',
   'boardToFenPart', 'diffBoards', 'countChanged', 'OPENING_BOOK_LINES',
+  'isPremoveVisualBoard', 'classifyBoardTransition',
 ].join(',') + '};')();
 const {
   parseBoard, applyUci, legalMoves, expectedPoints, scoreForColor,
@@ -51,7 +52,7 @@ const {
   humanRepertoirePlan, humanRepertoirePriority, humanRepertoireMoves,
   humanRepertoireChance, humanPremoveChance, humanPickPremove, findDoublePly,
   detectDoublePly, HUMAN_REPERTOIRE_LINES, boardToFenPart, diffBoards,
-  countChanged, OPENING_BOOK_LINES,
+  countChanged, OPENING_BOOK_LINES, isPremoveVisualBoard, classifyBoardTransition,
 } = api;
 
 let passes = 0, failures = 0;
@@ -1753,6 +1754,78 @@ check('double-ply: exact legal two-ply matcher for quiet moves, capture+recaptur
       ep && ['f7f6', 'f7f5'].includes(ep.first.uci) && ep.second.uci === 'e5f6' &&
       ep.epSquare === '-' && boardToFenPart(ep.boardAfterSecond) === boardToFenPart(epEnd) &&
       boardToFenPart(cap.boardAfterSecond) === boardToFenPart(bq);
+  })());
+
+// --- v6.3.1: premove visual echo / cancelled premove autoplay recovery ---
+console.log('\nPremove visual echo and cancelled-premove recovery (v6.3.1):');
+
+check('premove visual echo: recognises the site rendering our premoved piece on its target (quiet, capture, recapture, castle)',
+  (() => {
+    // Quiet premove d2d4 while black is to move after 1.e4.
+    const base = parseBoard('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR');
+    const visual = parseBoard('rnbqkbnr/pppppppp/8/8/3PP3/8/PPP2PPP/RNBQKBNR');
+    const quiet = isPremoveVisualBoard(base, visual, 'd2d4', 'w');
+    // Premove capture e4d5 visual (black pawn on d5 replaced by our pawn).
+    const capBase = parseBoard('4k3/p7/8/3p4/4P3/8/8/4K3');
+    const capVisual = parseBoard('4k3/p7/8/3P4/8/8/8/4K3');
+    const cap = isPremoveVisualBoard(capBase, capVisual, 'e4d5', 'w');
+    // Recapture premove e2f3 onto our OWN piece on f3: diffBoards cannot read
+    // this (dest stays our colour), so it is classified ambiguous — yet it is
+    // still the premove visual and must be ignored.
+    const recBase = parseBoard('4k3/8/8/8/6p1/5N2/4P3/4K3');
+    const recVisual = parseBoard('4k3/8/8/8/6p1/5P2/8/4K3');
+    const rec = isPremoveVisualBoard(recBase, recVisual, 'e2f3', 'w');
+    // Castling premove e1g1: king AND rook shown on castled squares.
+    const casBase = parseBoard('4k3/8/8/8/8/8/8/4K2R');
+    const casVisual = parseBoard('4k3/8/8/8/8/8/8/5RK1');
+    const cas = isPremoveVisualBoard(casBase, casVisual, 'e1g1', 'w');
+    // Wrong side / opponent move / unrelocated source must NOT match.
+    const wrongSide = isPremoveVisualBoard(base, visual, 'd2d4', 'b');
+    const oppMove = parseBoard('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR');
+    const notVisual = isPremoveVisualBoard(base, capVisual, 'd2d4', 'w');
+    const partial = isPremoveVisualBoard(capBase, capVisual, 'e4d5', 'b');
+    return quiet && cap && rec && cas && !wrongSide && !notVisual && !partial &&
+      diffBoards(recBase, recVisual) === null &&
+      classifyBoardTransition(recBase, recVisual).type === 'ambiguous';
+  })());
+
+check('cancelled premove: diffing from the clean base gives the opponent move + our turn (not the stale visual board)',
+  (() => {
+    // Black to move; white premoved e4d5 while black pawn sits on d5.
+    const base = parseBoard('4k3/p7/8/3p4/4P3/8/8/4K3');
+    const visual = parseBoard('4k3/p7/8/3P4/8/8/8/4K3');
+    // ...d5d4 escapes the capture → premove cancelled. Final board.
+    const cancelled = parseBoard('4k3/p7/8/8/3pP3/8/8/4K3');
+    const cleanDiff = diffBoards(base, cancelled);
+    // The old bug diffed visual → cancelled and attributed it to our white
+    // pawn (d5e4) leaving side-to-move = black (stall); document that shape.
+    const staleDiff = diffBoards(visual, cancelled);
+    return isPremoveVisualBoard(base, visual, 'e4d5', 'w') &&
+      cleanDiff && cleanDiff.uci === 'd5d4' && cleanDiff.mover === 'b' &&
+      findDoublePly(base, cancelled, 'b', {}) === null &&
+      staleDiff && staleDiff.mover === 'w';
+  })());
+
+check('executed premove: opponent move + our premove is a clean double-ply from the clean base (side stays opponent)',
+  (() => {
+    const base = parseBoard('4k3/p7/8/3p4/4P3/8/8/4K3');
+    // ...a7a6 then exd5 executes.
+    const executed = parseBoard('4k3/8/p7/3P4/8/8/8/4K3');
+    const dp = findDoublePly(base, executed, 'b', {});
+    return dp && dp.first.uci === 'a7a6' && dp.second.uci === 'e4d5' &&
+      boardToFenPart(dp.boardAfterSecond) === boardToFenPart(executed);
+  })());
+
+check('premove pick: promotion premoves (5-char) are never returned (no picker while opponent moves)',
+  (() => {
+    const promoBoard = parseBoard('4k3/1P6/8/8/8/8/8/4K3');
+    const promoPick = humanPickPremove({
+      board: promoBoard, side: 'w', elo: 1600, pv: ['e8d8', 'b7b8q'],
+    });
+    const bookPromo = humanPickPremove({
+      board: promoBoard, side: 'w', elo: 1600, history: [], pv: ['e8d8', 'b7b8q'],
+    });
+    return promoPick === null && bookPromo === null;
   })());
 
 console.log('\n=== ' + passes + ' passed, ' + failures + ' failed ===');
