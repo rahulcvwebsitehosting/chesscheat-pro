@@ -1588,3 +1588,194 @@ phase multipliers, fixture decision quality improving at every 300-Elo step
 from 100 to 3600, clock-budget timing behaviour; updated 3600/phase/timing
 expectations); `npm test` — ALL TESTS PASSED; `npm run check` — syntax OK;
 mocked-DOM auto resign/draw/helpers smoke test 30/30.
+
+### 10.17 v6.3.0 - Viral/classic repertoire, Human premoves, fast think time, opponent-pace replication and all-mode fast-reply detection
+
+Reported: *"Add more viral Variations/classics to Human Mode (Alien's gambit,
+e4/d4 classics, 'carol karn' = Caro-Kann); re-analyze ALL provided games and
+train the human model harder; add human-like premoving of obvious moves and
+have the bot go to Chess.com settings to turn on premoves if possible; bot
+think time is far too long, first moves should be fast like humans and thinking
+more human-like; try replicating the opponent's time taken; in any mode if the
+opponent premoves really fast the bot isn't detecting it — fix that."*
+
+#### Full-corpus re-analysis (all 106,978 games)
+
+`pool.jsonl` (the complete Chess.com archive: **106,978 games, 0 skipped,
+213,956 player-games**, every band and every time class) was re-processed end
+to end into per-band 36-value tables (`v63-targets.json`, `corpus-v63.log`).
+The 91,974 graded decision rows remain the v6.2 skill-calibration base, and the
+full archive now also drives the v6.3 behaviour:
+
+- **Repertoire family rates** — White overall 8.95% / Black 19.47% of
+  repertoire-capable games enter a signature family. Top conditional families —
+  White: French 25.1%, Queen's Gambit 16.8%, Ruy Lopez 10.7%, Open Sicilian
+  9.8%, Italian 9.3%, Caro-Kann main 6.3%, Vienna 6.1%, Caro-Kann Advance 4.7%,
+  Scotch 3.9%, Danish 2.6%, Bishop's Opening 1.9%, Smith-Morra 1.0%, King's
+  Gambit 0.67%, Fried Liver 0.65%, Evans 0.33%, Alien Gambit 0.23%. Black:
+  Sicilian 29.9%, Open Game 13.5%, Caro-Kann 11.9%, French Defence 11.6%,
+  Nimzo-Indian 7.3%, Ruy def 4.9%, Italian def 4.6%, QGD 4.5%, King's Indian
+  3.3%, Englund 2.0%, London def 1.9%, Slav 1.5%, QGA 1.1%, Petrov 0.9%, Dutch
+  0.7%, King's Gambit def 0.3%, Budapest 0.18%, Evans def 0.15%, Albin 0.08%.
+  These per-Elo, per-side rates become `HUMAN_REP_RATE` and
+  `humanRepertoireChance(elo, side)` = family rate ÷ 0.34 (Black) or ÷ 0.12
+  (White), clamped 0.25–0.85 (100w 0.85, 1200w 0.25, 1200b 0.85, 3000w 0.437,
+  3000b 0.546, 3600w 0.25).
+- **Premove / instant-move rates** (think ≤ 450 ms) per band, overall and in
+  the opening (first 13 plies) become `HUMAN_PREMOVE_RATE`. Overall rises from
+  3.1% at 100 to 13.1% at 1000, 8.0% at 2200, 26.1% at 2700, 39.4% at 3200 and
+  45% at 3600; opening rates are higher throughout (5.7% at 100, 25.6% at
+  1000, 46.4% at 3000, 64% at 3600).
+- **Pace correlation** between the two players' think times averages 0.43
+  (0.28–0.53 per band) — the basis for the opponent-pace blend.
+- **Think-time medians** per band: first move 1800 ms at 100, 400 ms at 1000,
+  300 ms at 1400, 100 ms at 3000; opening moves 3500 ms at 100, 1200 ms at
+  1400, 500 ms at 3000; all moves 3500 ms at 100, 2700 ms at 1400, 1100 ms at
+  2500, 800 ms at 2900+.
+- **Replay audit** (91,974 rows): model error 10.7% vs actual 16.2% on the
+  folded pools; the audit does not model the folded pools/context, so it is a
+  directional check rather than a table error.
+
+#### Viral and classic named repertoire (69 lines)
+
+`HUMAN_REPERTOIRE_LINES` grew to 69 legality-tested lines (every line is a
+legal move sequence from the start position and a prefix of the 145-line
+opening book, so it still grades as Book):
+
+- **White:** Alien Gambit (both `1.e4 c6 2.d4 d5 3.Nc3 dxe4 4.Nxe4 Nf6 5.Ng5`
+  and the `3.Nd2` move order), King's Gambit, Queen's Gambit, QGD Orthodox,
+  QGA, Slav, Albin, English, Danish, Halloween, Fried Liver, Traxler, Stafford,
+  Englund, Budapest, Benko, Smith-Morra, Latvian, Elephant, Evans, Vienna,
+  Blackmar-Diemer, Dunst, King's Indian Attack, Italian (Giuoco/Two Knights),
+  Ruy Lopez, Scotch, Kieseritzky, Najdorf, Caro-Kann Advance and Classical,
+  Petrov, Philidor, Four Knights, London, Catalan, King's Indian.
+- **Black defences:** Sicilian Dragon and Sveshnikov, French Classical and
+  Winawer, e5 Ruy, Nimzo-Indian, Scandinavian, Pirc, Modern, Alekhine.
+
+Mechanics (`humanRepertoirePlan`, `humanRepertoirePriority`,
+`humanRepertoireMoves`, `humanBookWeights`, `humanNewStyle`):
+
+- `humanNewStyle()` now also draws `repertoireSeed`, `repertoireWill` and
+  `openingSeed`. A seeded plan only activates when `repertoireWill` falls under
+  `humanRepertoireChance(elo, side)` — the corpus gate above — so the bot plays
+  a named line in the observed share of games instead of every game. Legacy
+  callers that pass only `{repertoireSeed}` stay always-active.
+- The plan picks the highest-priority matching line (deterministic hash per
+  line index + seed), keeps following it while the opponent stays in the line,
+  and returns `null` on a deviation (falling back to the band trie / legacy
+  book). As White the first move is constrained to the seed's primary
+  `openingSeed` opening; as Black the defence is selected on move 1.
+- `humanBookWeights` boosts the plan's next move (≈ ×2.6–3.2 over the band
+  trie, and injects it with a high weight when the band trie has never seen
+  that move at this Elo). This is what puts moves like the Alien Gambit's
+  `Ng5`/`Nxf7` on the board: the legacy unseeded table scores them zero at
+  3000.
+- Cooperative sweep over Elo 600–3000 × 30–40 seeds: **0 illegal plan moves**,
+  900+ planned steps, every primary first move aligned with `openingSeed`.
+- Example probe: after `e4 c6 d4 d5 Nc3 dxe4 Nxe4 Nf6 Ng5 h6`, the seeded plan
+  (seed 0, Elo 3000) returns `g5f7` (White, 3 plies left), `humanBookWeights`
+  gives it the top weight while the unseeded weights have it at 0, the next
+  plan after `g5f7` is `e8f7`, and a deviation (`g5f3`) returns `null`.
+  As Black, a Caro-Kann seed gives `c7c6` after `e2e4` and boosts its weight
+  from 13 to 41.6 at Elo 2000; a high `repertoireWill` (0.95) disables the
+  gate and restores the base weights.
+
+#### Human premoves (obvious replies while the opponent thinks)
+
+- `humanPremoveChance(elo, opening)` = `clamp(0.06 + 1.35 × HUMAN_PREMOVE_RATE,
+  0.06, 0.92)`: 1400 non-opening 0.119 / opening 0.203, 100 non-opening 0.102,
+  3600 non-opening 0.668 / opening 0.92. It rises with Elo and is always higher
+  in the opening/early phase.
+- `humanPickPremove(opts)` suggests an obvious, safe premove: (1) recapture of
+  an attacked piece on the opponent's likely capture square when a defender
+  exists (scored by value of attacked piece ×2 + attacker − defender ×0.55,
+  −1.5 if the recapturer is still attacked), (2) forced replies, (3) our
+  book/repertoire move (legal after **every** plausible opponent reply: the
+  engine PV's first move, the top-3 opponent book weights, and every opponent
+  capture on our pieces), (4) the engine PV continuation, (5) cautious
+  castling only when supported. Returns `{uci, reason, reply}` or `null`;
+  deterministic; book support is only used when the history is known from the
+  start position.
+- `main.js`: an opponent-turn scheduler (`maybeHumanPremove`) rolls once per
+  opponent position, plans a candidate with a 180–800 ms human beat, and
+  fires a single clean drag via `playPremove` (never a double click that could
+  cancel a queued premove). Any board change consumes the queued premove
+  (single or double ply). Panel toggle `cc-premove-row`
+  (`humanPremoveEnabled`, default on, persisted) plus a setup row/button.
+- **Chess.com setting helper:** `requestChessComPremoveSetup(force)` opens
+  `https://www.chess.com/settings/gameplay` (Settings → All Settings →
+  Gameplay) in a tab with a short-lived localStorage request; the content
+  script on that page runs `runPremoveSetupHelper`, searches light + shadow
+  DOM for the **Enable Premoves** control, clicks it only when off (pointer +
+  mouse + click, never twice), waits for the state to flip, writes the result
+  back and closes the tab; the panel button shows “turned on / already on /
+  not found”. Auto-triggered when Human Mode/premoves/autoplay are enabled,
+  rate-limited to once per 7 days. Fully fail-open — a DOM change on Chess.com
+  only updates the button label.
+
+#### Fast, human think time (first moves and openings)
+
+`humanThinkDelayMs` was reshaped around the full-corpus medians:
+
+- Removed the old ×1.5 first-move settling penalty and the 650 ms floor.
+- Opening phase ×(0.62 − 0.26·Elo-norm); book and early (move ≤ 2) ×0.42.
+  Spot-and-play quick branch chance rises by +0.10 on the first move and +0.08
+  when the opponent's pace ≤ 800 ms (clamped 0.62) — the old first-move
+  suppression is gone.
+- **Opponent-pace blend:** non-opening blends 42% toward
+  `min(oppPaceMs, 8000)` bounded by `delay×1.40 + 300` (bullet `×1.20 + 100`);
+  opening blends 20% toward `min(oppPaceMs, 6000)` bounded by
+  `delay×1.25 + 220` (bullet `×1.10 + 60`). A 1.4s clock-surplus adds at most
+  500 ms (100 ms bullet); being behind multiplies by 0.88.
+- **Hard caps:** opening/early ≤ 1800 ms, book/early ≤ 1000 ms, first move
+  ≤ 1200 ms, recapture ≤ 2400 ms, normal 6000 ms (7500 ms with > 3 min left).
+- **Measured bands:** first-move average 232–407 ms, book average 364–689 ms,
+  non-book average 428–1470 ms across all 36 bands.
+- **Engine time:** Human opening searches (history known, ≤ 16 plies) use a
+  short verification search — `go depth 24 movetime 400` (300 ms under 15 s
+  clock, 400 ms on ≤ 75 s clocks, 1000 ms otherwise). The engine already
+  starts searching when the position appears, so the think timeout now waits
+  only the remaining beat: `wait = max(0, humanModelDelay − elapsedSinceBoardChange)`
+  (total latency ≈ `max(engine search, human delay)` instead of their sum).
+- **Opponent pace EMA** (`noteOpponentPace`): accepts samples ≥ 0; sub-250 ms
+  replies (including two plies in one poll → sample 0) count as a 120 ms
+  premove snap; otherwise clamp 300–12000 ms after subtracting 350 ms of
+  animation; EMA = 0.55 old + 0.45 new — locks onto a fast or slow opponent
+  within a few moves.
+
+#### Fast opponent premoves detected in every mode
+
+- `findDoublePly(prevBoard, nextBoard, sideToMove, {castleLost, epSquare})`:
+  exact legal two-ply matcher. Enumerates the side-to-move's legal moves,
+  keeps those within one legal reply of `nextBoard`, and enumerates the
+  opponent's replies until the FEN matches. Returns both moves (uci, mover,
+  captured, piece, isCastle), `boardAfterFirst`, `boardAfterSecond`, the
+  merged `castleLost` and `epSquare`. Handles capture+recapture (only one
+  colour appears to gain a square), castling (both sides), en passant,
+  promotion and promotion-capture. Cheap filter: 2–14 changed squares, 1–4
+  changed after the first ply. Randomized validation: **7,200 random legal
+  two-ply sequences, 7,200 matched, 0 wrong moves/rights, 0 false positives
+  on single moves**, including 114 capture+recaptures, 14 castles and 11
+  promotions.
+- `tick()` runs it on every board change in **games, puzzles and Puzzle
+  Rush** before any single-move diff. On a match: both moves are recorded in
+  order (pace EMA, opening history, castle/ep state, tilt graded only for our
+  first ply, provisional opponent card), the turn stays on the same side
+  (`turnSource: 'double-ply'`) and the pending Human premove is consumed.
+- **Animation transients:** when the previous snapshot was a mid-flight
+  transient (`S.preAmbiguousBoard`), the handler now diffs against the last
+  clean board instead of the transient snapshot, so our move + an instant
+  opponent premove reply is still recognised as two plies. The settled-board
+  recovery path also tries `findDoublePly` before a single-move diff. Shared
+  state update lives in `applyDoublePlyState`.
+- `waitBoardOutcome` accepts our expected position plus one legal opponent
+  reply (`followedByOpponentReply`) as a successful play, so an opponent who
+  answers instantly no longer looks like a failed drag and triggers retries.
+
+**Verification:** `npm run test:human` — **142 passed, 0 failed** (new v6.3
+checks: 69-line repertoire coverage/legality/book membership, 10 `humanBookWeights`/plan/gate checks; `humanPremoveChance` and `humanPickPremove`
+recapture/book/PV/safety; `findDoublePly` quiet, single, capture+recapture,
+castling both sides, en passant, promotion, promotion-capture); `npm test` —
+ALL TESTS PASSED; `npm run check` — syntax OK; randomized two-ply probe
+7,200/7,200; cooperative repertoire sweep 0 illegal; `followedByOpponentReply`
+probe quiet/capture/castle/promo accepted, two opponent moves rejected.

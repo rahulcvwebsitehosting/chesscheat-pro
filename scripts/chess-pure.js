@@ -396,6 +396,61 @@ function detectDoublePly(prev, next) {
   return gained.size >= 2;
 }
 
+// Exact legal two-ply matcher: returns the pair of moves that turns
+// `prevBoard` into `nextBoard` when `sideToMove` moves first, or null.
+// Unlike detectDoublePly (a cheap colour heuristic) this works for EVERY fast
+// premove transition — including capture + recapture where only ONE colour
+// ends up gaining a square, double castling, en passant, promotions and
+// puzzles. It enumerates the side-to-move's legal moves and keeps only those
+// that leave the board within one legal reply of `nextBoard`, so it is cheap
+// enough to run on every observed board change.
+// opts: { castleLost, epSquare } (state BEFORE the first ply).
+// Returns { first:{uci,mover,captured,piece,isCastle}, second:{...},
+//           sideToMove, boardAfterFirst, boardAfterSecond, castleLost, epSquare }.
+function findDoublePly(prevBoard, nextBoard, sideToMove, opts) {
+  if (!prevBoard || !nextBoard || !sideToMove) return null;
+  const changedAll = countChanged(prevBoard, nextBoard);
+  if (changedAll < 2 || changedAll > 14) return null;
+  const targetFen = boardToFenPart(nextBoard);
+  const o = opts || {};
+  const castle0 = o.castleLost || '';
+  const ep0 = o.epSquare || '-';
+  const firstMoves = legalMoves(prevBoard, sideToMove, { castleLost: castle0, epSquare: ep0 });
+  const opp = oppColor(sideToMove);
+  for (const m1 of firstMoves) {
+    const b1 = applyUci(prevBoard, m1);
+    const ch1 = countChanged(b1, nextBoard);
+    // After the first ply, ONLY the second ply may still differ from `next`.
+    if (ch1 < 1 || ch1 > 4) continue;
+    const castle1 = mergeCastleLost(castle0, castleRightsLostByMove(prevBoard, m1));
+    const ep1 = epSquareAfter(prevBoard, m1);
+    const secondMoves = legalMoves(b1, opp, { castleLost: castle1, epSquare: ep1 });
+    for (const m2 of secondMoves) {
+      const b2 = applyUci(b1, m2);
+      if (boardToFenPart(b2) !== targetFen) continue;
+      const d1 = diffBoards(prevBoard, b1), d2 = diffBoards(b1, b2);
+      return {
+        first: {
+          uci: m1, mover: sideToMove,
+          captured: d1 ? d1.captured : null, piece: d1 ? d1.piece : null,
+          isCastle: d1 ? (d1.isCastle || null) : null,
+        },
+        second: {
+          uci: m2, mover: opp,
+          captured: d2 ? d2.captured : null, piece: d2 ? d2.piece : null,
+          isCastle: d2 ? (d2.isCastle || null) : null,
+        },
+        sideToMove,
+        boardAfterFirst: b1,
+        boardAfterSecond: b2,
+        castleLost: mergeCastleLost(castle1, castleRightsLostByMove(b1, m2)),
+        epSquare: epSquareAfter(b1, m2),
+      };
+    }
+  }
+  return null;
+}
+
 // In any legal position at most ONE king can be in check, and it must be the
 // king of the side to move (you cannot end your move leaving the enemy king
 // in check, and you cannot leave your own king in check at move start).
@@ -488,13 +543,18 @@ function beastMovetimeMs(mode) {
 // candidate grades, but in a 1-minute (bullet) game a full second of engine
 // time on every move burns the whole clock. Fast clock readings (<= 75s) get
 // a shorter budget; the last 15 seconds get shorter still.
-function humanMovetimeMs(mode, myTimeMs) {
+function humanMovetimeMs(mode, myTimeMs, opening) {
   if (mode === 'puzzle-rush') return 700;
   if (mode !== 'game') return 1000;
   if (myTimeMs != null) {
-    if (myTimeMs < 15000) return 350;
-    if (myTimeMs <= 75000) return 600;
+    if (myTimeMs < 15000) return opening ? 300 : 350;
+    if (myTimeMs <= 75000) return opening ? 400 : 600;
   }
+  // Opening moves are played from memory: real players snap them out in a
+  // fraction of a second. A short verification search is plenty there (the
+  // human picker is dominated by the observed opening book), so the bot's
+  // first moves are not stuck behind a full second of engine time.
+  if (opening) return 400;
   return 1000;
 }
 // Brilliant mode needs deep MultiPV to spot sound sacrifices and their
@@ -516,7 +576,7 @@ function brilliantMovetimeMs(mode, myTimeMs) {
 function buildGoCommand(opts) {
   if (opts && opts.brilliant) return 'go depth 60 movetime ' + brilliantMovetimeMs(opts.mode, opts.myTimeMs);
   if (opts && opts.beast) return 'go depth 60 movetime ' + beastMovetimeMs(opts.mode);
-  if (opts && opts.human) return 'go depth 24 movetime ' + humanMovetimeMs(opts.mode, opts.myTimeMs);
+  if (opts && opts.human) return 'go depth 24 movetime ' + humanMovetimeMs(opts.mode, opts.myTimeMs, !!opts.opening);
   if (opts && opts.fast) return 'go depth 30 movetime ' + fastMovetimeMs(opts.mode);
   return 'go depth ' + ((opts && opts.depth) || 11);
 }
@@ -785,6 +845,8 @@ function humanNewStyle(rng) {
     planStickiness: 0.75 + r() * 0.55, // 0.75 .. 1.30
     gambitTendency: 0.50 + r() * 1.10, // 0.50 .. 1.60
     openingSeed: r(),              // 0..1, picks this game's primary first move
+    repertoireSeed: r(),           // 0..1, picks this game's named opening line
+    repertoireWill: r(),           // 0..1, whether this game enters a named line (corpus rate gate)
   };
 }
 
@@ -1046,6 +1108,24 @@ function humanBookWeights(history, elo, style) {
       }
     }
   }
+  // Per-game repertoire enforcement: with a per-game style (repertoireSeed),
+  // follow one named signature line from HUMAN_REPERTOIRE_LINES for as long as
+  // the game stays in it (and add its move when the observed band trie is
+  // sparse, e.g. 2800+). Without `repertoireSeed` (legacy calls/tests) the
+  // weights below stay exactly the empirical trie/legacy mix.
+  if (style && style.repertoireSeed != null && h.length <= 16) {
+    const plan = humanRepertoirePlan(h, e, style);
+    if (plan && plan.next) {
+      if (!out) out = {};
+      const cur = out[plan.next] > 0 ? out[plan.next] : 0;
+      if (cur > 0) out[plan.next] = cur * 3.2;
+      else {
+        let mx = 0;
+        for (const k of Object.keys(out)) if (out[k] > mx) mx = out[k];
+        out[plan.next] = mx > 0 ? mx * 2.4 : 1;
+      }
+    }
+  }
   const keys = Object.keys(out || {});
   if (!keys.length) return null;
   // Per-game repertoire consistency: this game's primary first move gets a
@@ -1083,6 +1163,307 @@ function humanRepertoireMoves(history) {
     if (next) out.add(next);
   }
   return out;
+}
+
+// Fixed per-game priority for a named repertoire line, in [0, 1): the
+// repertoireSeed hashes every line into a stable order, so the same game
+// keeps following the same highest-priority matching line until the opponent
+// leaves it (a divergent line's prefix drops out of the candidate set and the
+// next priority takes over — fallback to the band trie).
+function humanRepertoirePriority(index, seed) {
+  const x = Math.sin((index + 1) * 12.9898 + seed * 78.233) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+// Full-corpus (all 106,978 games in pool.jsonl) share of games in which the
+// player entered any signature/viral repertoire family, per 100-Elo band
+// 100..3600. 3600 repeats the 3500 value (only 3 games in the top band).
+const HUMAN_REP_RATE = {
+  white: [0.1341, 0.0877, 0.0577, 0.1179, 0.1091, 0.1385, 0.1517, 0.17, 0.1058, 0.134,
+    0.1222, 0.0253, 0.1495, 0.0832, 0.1088, 0.1465, 0.075, 0.0328, 0.1003, 0.1353,
+    0.0762, 0.1488, 0.1037, 0.0691, 0.0555, 0.0623, 0.0631, 0.0569, 0.0444, 0.0524,
+    0.058, 0.0567, 0.0533, 0.0396, 0.02, 0.02],
+  black: [0.2927, 0.2982, 0.234, 0.3607, 0.3576, 0.3019, 0.3265, 0.34, 0.2067, 0.3272,
+    0.3455, 0.3838, 0.4393, 0.4059, 0.3368, 0.341, 0.2632, 0.2522, 0.3158, 0.3465,
+    0.2904, 0.2901, 0.2323, 0.1865, 0.1499, 0.1968, 0.2053, 0.1896, 0.1789, 0.1858,
+    0.1967, 0.1916, 0.1657, 0.1343, 0.14, 0.14],
+};
+function humanRepertoireChance(elo, side) {
+  const key = side === 'b' ? 'black' : 'white';
+  const arr = HUMAN_REP_RATE[key];
+  const e = Math.max(100, Math.min(3600, Math.round(elo) || 1400));
+  const pos = (e - 100) / 100, i0 = Math.floor(pos), i1 = Math.min(arr.length - 1, i0 + 1), t = pos - i0;
+  const rate = arr[i0] + (arr[i1] - arr[i0]) * t;
+  // Gate = family rate scaled up for natural follow-through (a planned line
+  // only materialises when the opponent also stays in it): ~0.25..0.85.
+  const raw = key === 'black' ? rate / 0.34 : rate / 0.12;
+  return Math.max(0.25, Math.min(0.85, raw));
+}
+
+// Full-corpus premove (think <= 450ms) rates per band, overall and in the
+// opening (first 13 plies), used by Human Mode's premove scheduler.
+const HUMAN_PREMOVE_RATE = {
+  all: [0.0313, 0.031, 0.037, 0.0467, 0.0479, 0.0259, 0.0232, 0.0321, 0.0494, 0.1314,
+    0.0851, 0.0357, 0.0469, 0.0434, 0.0482, 0.0372, 0.0349, 0.0184, 0.0454, 0.0658,
+    0.0547, 0.0804, 0.1181, 0.1492, 0.1996, 0.215, 0.2605, 0.3097, 0.3334, 0.3264,
+    0.3488, 0.3939, 0.4384, 0.413, 0.4363, 0.45],
+  opening: [0.0568, 0.0542, 0.0565, 0.0867, 0.0968, 0.07, 0.0507, 0.0569, 0.1116, 0.2561,
+    0.1816, 0.0785, 0.1028, 0.1059, 0.0983, 0.0895, 0.0876, 0.0394, 0.1005, 0.131,
+    0.1086, 0.146, 0.1835, 0.2258, 0.3366, 0.3316, 0.3998, 0.4582, 0.4718, 0.4635,
+    0.4867, 0.5412, 0.6272, 0.6329, 0.6367, 0.64],
+};
+// Probability that an opponent-to-move turn with a safe premove candidate is
+// actually premoved. The table is the corpus "instant move" rate, lifted
+// gently (x1.35 + 0.06) because a premove is only attempted when a safe
+// candidate exists, and kept monotone in Elo: beginners almost never premove,
+// 2400+ does it on most obvious moves.
+function humanPremoveChance(elo, opening) {
+  const arr = opening ? HUMAN_PREMOVE_RATE.opening : HUMAN_PREMOVE_RATE.all;
+  const e = Math.max(100, Math.min(3600, Math.round(elo) || 1400));
+  const pos = (e - 100) / 100, i0 = Math.floor(pos), i1 = Math.min(arr.length - 1, i0 + 1), t = pos - i0;
+  const r = arr[i0] + (arr[i1] - arr[i0]) * t;
+  return Math.max(0.06, Math.min(0.92, 0.06 + 1.35 * r));
+}
+
+// Per-game named-line plan derived from `style.repertoireSeed` (+ the
+// `style.openingSeed` primary first move when White). Returns
+// {line, next, moves, side, pliesLeft} for the highest-priority repertoire
+// line matching the observed history, or null when no line matches / no
+// seeded style was supplied (legacy behaviour). Pure and deterministic.
+function humanRepertoirePlan(history, elo, style) {
+  if (!style || style.repertoireSeed == null) return null;
+  const h = (history || []).filter(Boolean);
+  if (h.length > 16) return null;
+  const seed = Math.max(0, Math.min(0.999999, Number(style.repertoireSeed) || 0));
+  const e = Math.max(100, Math.min(3600, Math.round(elo) || 1400));
+  const sideNext = h.length % 2 === 0 ? 'w' : 'b';
+  // Corpus-calibrated trigger gate: a game only deliberately follows a named
+  // signature line when its `repertoireWill` draw falls under the chance for
+  // this Elo (full-corpus family rates, scaled for natural follow-through).
+  // Legacy callers that pass only {repertoireSeed} are always active.
+  if (style.repertoireWill != null &&
+      Number(style.repertoireWill) >= humanRepertoireChance(e, sideNext)) return null;
+  const prefix = h.join(' ');
+  // White's first move (empty history) sticks to this game's primary first
+  // move derived from openingSeed, so the named line agrees with the
+  // first-move repertoire choice instead of fighting it.
+  let firstFilter = null;
+  if (!h.length) firstFilter = humanPrimaryFirstFromSeed(e, style.openingSeed);
+  let best = null, bestPrio = -1;
+  for (let i = 0; i < HUMAN_REPERTOIRE_LINES.length; i++) {
+    const line = HUMAN_REPERTOIRE_LINES[i];
+    let next;
+    if (!h.length) {
+      const first = line.split(' ')[0];
+      if (firstFilter && first !== firstFilter) continue;
+      next = first;
+    } else {
+      if (!line.startsWith(prefix + ' ')) continue;
+      next = line.slice(prefix.length + 1).split(' ')[0];
+    }
+    if (!next) continue;
+    const prio = humanRepertoirePriority(i, seed);
+    if (prio > bestPrio) {
+      bestPrio = prio;
+      best = { line, next, moves: line.split(' '), side: h.length % 2 === 0 ? 'w' : 'b', pliesLeft: line.split(' ').length - h.length };
+    }
+  }
+  return best;
+}
+
+// --- Human premoves -----------------------------------------------------------
+// Pick a safe, obvious premove while the OPPONENT is to move (so it becomes
+// our move next). A premove is only returned when it is clearly right:
+//   1. recapture — our piece on X is an attractive target and one defender Y
+//      can safely capture on X after EVERY legal opponent capture onto X. If
+//      the opponent does not capture, Y->X is illegal on our own piece, so the
+//      site cancels the premove by itself;
+//   2. forced reply — an opponent check that leaves us exactly one legal move
+//      (also legal after every plausible reply);
+//   3. book / PV — our book or engine choice after the opponent's likely
+//      reply, and legal after ALL plausible replies (a surprise check or
+//      capture cancels it instead of triggering it);
+//   4. cautious castling — castling is legal after every plausible reply
+//      (never in check / through check) and is book or PV supported.
+// opts: { board, side (OUR colour), history, elo, style, bookWeights (for the
+//         opponent's next move), pv (analysis of this opponent-to-move
+//         position), castleLost, epSquare }. Returns { uci, reason, reply } or
+//         null. Pure and deterministic (unit-tested).
+function humanPickPremove(opts) {
+  const o = opts || {};
+  const board = o.board, side = o.side;
+  if (!board || (side !== 'w' && side !== 'b')) return null;
+  const opp = oppColor(side);
+  const e = Math.max(100, Math.min(3600, Math.round(o.elo) || 1400));
+  // Book support is only meaningful when the move history is known from the
+  // start position (history: [] = start position; null/undefined = mid-game
+  // attach: never pretend an arbitrary capture UCI is an opening move).
+  const historyKnown = Array.isArray(o.history);
+  const history = (o.history || []).filter(Boolean);
+  const castleLost = o.castleLost || '';
+  const epSquare = o.epSquare || '-';
+  const val = (p) => p ? (PIECE_VALUE[p.toLowerCase()] || 0) : 0;
+  const oppLegal = legalMoves(board, opp, { castleLost, epSquare });
+  if (!oppLegal.length) return null;
+  const oppLegalSet = new Set(oppLegal);
+
+  // Plausible opponent replies: engine expectation (PV[0]), the opponent's
+  // book weights (top 3) and every available capture on one of our pieces.
+  const plausible = [];
+  const addPlausible = (m) => {
+    if (m && oppLegalSet.has(m) && plausible.indexOf(m) < 0) plausible.push(m);
+  };
+  const pv = (o.pv || []).filter(x => typeof x === 'string' && x.length >= 4);
+  if (pv[0]) addPlausible(pv[0]);
+  if (o.bookWeights) {
+    const bw = Object.keys(o.bookWeights)
+      .filter(m => o.bookWeights[m] > 0 && oppLegalSet.has(m))
+      .sort((a, b) => (o.bookWeights[b] - o.bookWeights[a]) || (a < b ? -1 : 1));
+    for (const m of bw.slice(0, 3)) addPlausible(m);
+  }
+  const capturesOn = new Map(); // target square -> [opponent capture uci]
+  for (const m of oppLegal) {
+    const to = m.slice(2, 4), T = sqToRC(to), tgt = board[T.r][T.f];
+    if (tgt && pieceColor(tgt) === side) {
+      if (!capturesOn.has(to)) capturesOn.set(to, []);
+      capturesOn.get(to).push(m);
+      addPlausible(m);
+    }
+  }
+  if (!plausible.length) return null;
+
+  // State after each plausible reply.
+  const afterReply = new Map();
+  for (const r of plausible) {
+    const b1 = applyUci(board, r);
+    const c1 = mergeCastleLost(castleLost, castleRightsLostByMove(board, r));
+    const e1 = epSquareAfter(board, r);
+    afterReply.set(r, {
+      board: b1, castleLost: c1, epSquare: e1,
+      legal: legalMoves(b1, side, { castleLost: c1, epSquare: e1 }),
+    });
+  }
+  // Moves that are legal after EVERY plausible reply.
+  const common = new Set(afterReply.get(plausible[0]).legal);
+  for (const r of plausible) {
+    const set = new Set(afterReply.get(r).legal);
+    for (const u of [...common]) if (!set.has(u)) common.delete(u);
+  }
+  if (!common.size) return null;
+
+  let best = null;
+  const consider = (cand) => {
+    if (!cand || !cand.uci) return;
+    if (!best || cand.score > best.score || (cand.score === best.score && cand.uci < best.uci)) best = cand;
+  };
+
+  // --- 1) Recapture premoves -------------------------------------------------
+  for (const [to, caps] of capturesOn) {
+    const T = sqToRC(to);
+    const victim = board[T.r][T.f];
+    const vType = victim.toLowerCase();
+    if (vType === 'k') continue;
+    const vVal = val(victim);
+    // Every legal defender of X must be able to recapture safely after every
+    // opponent capture on X.
+    const recInfo = new Map(); // recapture uci -> worst-case info
+    let feasible = true;
+    for (const cap of caps) {
+      const st = afterReply.get(cap);
+      const recs = st.legal.filter(m => m.slice(2, 4) === to && m.length === 4);
+      if (!recs.length) { feasible = false; break; }
+      const F = sqToRC(cap.slice(0, 2));
+      const aVal = val(board[F.r][F.f]);
+      let anyOk = false;
+      for (const rec of recs) {
+        const R = sqToRC(rec.slice(0, 2));
+        const rPiece = st.board[R.r][R.f];
+        if (!rPiece) continue;
+        const rVal = val(rPiece);
+        const b2 = applyUci(st.board, rec);
+        const stillAttacked = isAttacked(b2, T.r, T.f, opp);
+        // Skip recaptures that would just hang a more valuable piece on a
+        // defended square (e.g. queen takes a defended pawn that took ours).
+        if (stillAttacked && aVal < rVal) continue;
+        anyOk = true;
+        const score = vVal * 2 + aVal - rVal * 0.55 - (stillAttacked ? 1.5 : 0);
+        const prev = recInfo.get(rec);
+        if (!prev) recInfo.set(rec, { score, cap, worst: score });
+        else prev.worst = Math.min(prev.worst, score);
+      }
+      if (!anyOk) { feasible = false; break; }
+    }
+    if (!feasible) continue;
+    for (const [rec, info] of recInfo) {
+      // The recapture must be legal after EVERY opponent capture onto X.
+      let allCaps = true;
+      for (const cap of caps) {
+        if (!afterReply.get(cap).legal.includes(rec)) { allCaps = false; break; }
+      }
+      if (!allCaps) continue;
+      consider({ uci: rec, reason: 'recapture', reply: info.cap,
+        score: 30 + info.worst + (vVal >= 5 ? 6 : vVal >= 3 ? 3 : 0) });
+    }
+  }
+
+  // --- 2) Book / PV / forced-reply premoves ---------------------------------
+  const support = new Map(); // uci -> { score, hasPv, hasBook, reply }
+  const addSupport = (u, pts, kind, reply) => {
+    if (!u || !common.has(u)) return;
+    const prev = support.get(u) || { score: 0, hasPv: false, hasBook: false, reply: null };
+    prev.score += pts;
+    if (kind === 'pv') prev.hasPv = true;
+    if (kind === 'book') prev.hasBook = true;
+    if (!prev.reply) prev.reply = reply;
+    support.set(u, prev);
+  };
+  for (const r of plausible) {
+    const st = afterReply.get(r);
+    // Opponent reply leaves us exactly ONE legal move: forced reply.
+    if (st.legal.length === 1) addSupport(st.legal[0], 2.2, 'forced', r);
+    // Our book / repertoire choice after this reply.
+    if (historyKnown && history.length + 1 <= 16) {
+      const wNext = humanBookWeights(history.concat(r), e, o.style);
+      if (wNext) {
+        let top = null, topW = 0, total = 0;
+        for (const u of Object.keys(wNext)) {
+          const w = wNext[u];
+          if (!(w > 0) || !common.has(u)) continue;
+          total += w;
+          if (w > topW || (w === topW && (!top || u < top))) { top = u; topW = w; }
+        }
+        if (top && total > 0) addSupport(top, 1.6 * (topW / total), 'book', r);
+      }
+    }
+  }
+  // PV-supported: the engine expects opponent reply pv[0], then our pv[1].
+  if (pv.length >= 2 && pv[1] && oppLegalSet.has(pv[0]) && common.has(pv[1])) {
+    const st = afterReply.get(pv[0]);
+    if (st && st.legal.includes(pv[1])) addSupport(pv[1], 2.0, 'pv', pv[0]);
+  }
+  // Forced replies to any legal opponent check: if a check leaves us exactly
+  // one legal move and that move is common to all plausible replies, premove it.
+  for (const m of oppLegal) {
+    const bm = applyUci(board, m);
+    if (!isInCheck(bm, side)) continue;
+    const cm = mergeCastleLost(castleLost, castleRightsLostByMove(board, m));
+    const em = epSquareAfter(board, m);
+    const lm = legalMoves(bm, side, { castleLost: cm, epSquare: em });
+    if (lm.length === 1) addSupport(lm[0], 2.0, 'forced', m);
+  }
+  for (const [u, s] of support) {
+    if (s.score < 1.0) continue;
+    const F = sqToRC(u.slice(0, 2)), T = sqToRC(u.slice(2, 4));
+    const pc = board[F.r] && board[F.r][F.f];
+    const isCastle = !!(pc && pc.toLowerCase() === 'k' && Math.abs(T.f - F.f) === 2);
+    // Cautious castling must be book/PV supported by a decent margin.
+    if (isCastle && s.score < 1.2) continue;
+    const reason = isCastle ? 'castle'
+      : s.hasPv ? 'pv' : s.hasBook ? 'book' : 'forced';
+    const rank = 12 + Math.min(18, s.score * 10) - (isCastle ? 2 : 0);
+    consider({ uci: u, reason, reply: s.reply, score: rank });
+  }
+  return best ? { uci: best.uci, reason: best.reason, reply: best.reply || null } : null;
 }
 
 // --- Human plans, threats and "going with the flow" -------------------------
@@ -1983,19 +2364,21 @@ function humanPickMove(opts) {
 //    genuine long thinks
 //  - phase shape: openings are pattern recognition (quick), the middlegame is
 //    where calculation happens (slowest), endgames are quicker
-//  - a game's FIRST move is never a reflex snap: players settle in, glance at
-//    the clock and play after a short natural pause
+//  - first moves are fast like real players: often a reflex snap and never a
+//    scripted settling pause (no floor, no ×1.5 penalty)
 //  - familiar/forced moves are fast: book theory, recaptures, captures/checks;
 //    critical positions (one good move, sharp) get real calculation; blunders
 //    are banged out faster
 //  - time management: longer clocks buy somewhat longer thinks; low clocks
 //    speed every move up (panic tiers), and no single move may burn a big
 //    share of the remaining clock in fast controls
-//  - tempo streaks (AR(1)) and a GENTLE, bounded blend toward the opponent's
-//    pace — never enough to pin us to a cap when they think slowly
-//  - opening/book moves are capped tightly (book <= 1.5s, opening <= 2.4s,
-//    any move <= 6s, or 7.5s with >3 minutes left) and never take a
-//    critical-think or deep-tank boost
+//  - tempo streaks (AR(1)) and a real but bounded blend toward the opponent's
+//    pace — ~42% of the way to their recent think time in the middlegame and
+//    ~20% in the opening, capped so a slow/AFK opponent can never pin our
+//    moves to a ceiling (slow: at most +40% + 300ms; bullet +20% + 100ms)
+//  - opening/book moves are capped tightly (book <= 1.0s, first <= 1.2s,
+//    opening <= 1.8s, any move <= 6s or 7.5s with >3 minutes left) and never
+//    take a critical-think or deep-tank boost
 // opts: {elo, mode, complexity, isCapture, isCheck, isRecapture, isBook,
 // isFirstMove, isCritical, moveNumber, phase, materialDiff, isBlunder, tilt,
 // style, myTimeMs, oppTimeMs, oppPaceMs, prevThinkMs, rng}. Returns ms.
@@ -2029,12 +2412,13 @@ function humanThinkDelayMs(opts) {
   // 2) Phase: opening = recognition speed (faster still at high Elo),
   // middlegame = calculation, endgame = fewer pieces / quicker decisions.
   // No phase (fixed-position tests/harness) stays 1.0.
-  if (inOpening) median *= 0.68 - 0.28 * eNorm;
+  if (inOpening) median *= 0.62 - 0.26 * eNorm;
   else if (o.phase === 'endgame') median *= 0.62 - 0.04 * eNorm;
 
   // 3) Familiar / tactile / emotional modifiers.
-  if (openingBook) median *= 0.55;          // recalled theory / early moves
-  if (isFirst) median *= 1.5;               // settling in before move one
+  if (openingBook) median *= 0.42;          // recalled theory / early moves
+  // (No first-move penalty: the opening/book phase factors already make the
+  // first move fast, and a first move may take the reflex branch below.)
   if (o.isRecapture) median *= 0.32;        // near-reflex
   else if (o.isCapture || o.isCheck) median *= 0.72;
   // Critical positions get a real think; never in openings/book (recognising
@@ -2096,8 +2480,8 @@ function humanThinkDelayMs(opts) {
 
   // 6) Reflex / quick moves: a human spots the move and just plays it — a
   // snappy 220-560ms beat (110-280ms in a scramble), never a 0ms robot snap.
-  // Book/early moves and recaptures are most likely to be reflex; the first
-  // move of a game never is (people settle in first).
+  // Book/early moves, recaptures and first moves are most likely to be
+  // reflex; a fast opponent (small oppPaceMs) pulls us into reflex mode too.
   let quickChance = params.quickRate;
   if (openingBook) quickChance += 0.26;
   if (o.isRecapture) quickChance += 0.34;
@@ -2107,7 +2491,8 @@ function humanThinkDelayMs(opts) {
   if (timeShort || fastClock) quickChance += 0.14;
   if (inOpening) quickChance += 0.05;
   if (o.phase === 'endgame') quickChance += 0.05;
-  if (isFirst) quickChance = 0;
+  if (isFirst) quickChance += 0.10;
+  if (o.oppPaceMs != null && o.oppPaceMs > 0 && o.oppPaceMs <= 800) quickChance += 0.08;
   quickChance = clamp(quickChance, 0, 0.62);
   if (rng() < quickChance) {
     const lo = timeShort ? 110 : 220, hi = timeShort ? 280 : 560;
@@ -2140,18 +2525,27 @@ function humanThinkDelayMs(opts) {
     delay = Math.exp((1 - rho) * Math.log(Math.max(40, delay)) + rho * Math.log(prev));
   }
 
-  // 10) Gentle opponent-pace blend, bounded: a slow opponent adds at most
-  // +35% + 300ms (bullet +15% + 80ms), so they can never pin our moves to a
-  // cap. Clock-surplus correction is small (<= 600ms) and being behind on the
+  // 10) Opponent-pace replication, bounded. A human mirrors the pace of the
+  // game they are in: the delay moves ~42% of the way toward the opponent's
+  // recent think time (clamped to 8s) in the middlegame/endgame, and ~20% in
+  // the opening where the opponent's clock use is less informative (their
+  // pace is clamped to 6s there). The pull is capped so a slow or AFK
+  // opponent can never pin our moves to a ceiling: slow adds at most
+  // +40% + 300ms (bullet +20% + 100ms), opening +25% + 220ms (+10% + 60ms).
+  // Clock-surplus correction is small (<= 500ms) and being behind on the
   // clock hurries us slightly.
   if (o.oppPaceMs != null && o.oppPaceMs > 0) {
-    let paceDelay = delay * 0.85 + Math.min(o.oppPaceMs, 8000) * 0.15;
-    paceDelay = Math.min(paceDelay, delay * 1.35 + 300);
-    if (fastClock) paceDelay = Math.min(paceDelay, delay * 1.15 + 80);
+    const openingPace = inOpening || openingBook || earlyMove;
+    const blend = openingPace ? 0.20 : 0.42;
+    const paceCap = openingPace ? 6000 : 8000;
+    let paceDelay = delay * (1 - blend) + Math.min(o.oppPaceMs, paceCap) * blend;
+    const slowBound = openingPace ? delay * 1.25 + 220 : delay * 1.40 + 300;
+    paceDelay = Math.min(paceDelay, slowBound);
+    if (fastClock) paceDelay = Math.min(paceDelay, delay * (openingPace ? 1.10 : 1.20) + (openingPace ? 60 : 100));
     if (myMs != null && oppMs != null) {
       const gap = myMs - oppMs;
-      if (gap > 30000) paceDelay += Math.min(fastClock ? 120 : 600, gap * 0.004);
-      else if (gap < -30000) paceDelay *= 0.85;
+      if (gap > 30000) paceDelay += Math.min(fastClock ? 100 : 500, gap * 0.004);
+      else if (gap < -30000) paceDelay *= 0.88;
     }
     delay = paceDelay;
   }
@@ -2160,20 +2554,18 @@ function humanThinkDelayMs(opts) {
   delay *= 0.88 + rng() * 0.26;
 
   // 12) Caps. Routine moves peak at 6s (7.5s with >3 minutes left). Opening
-  // moves are quick: opening phase <= 2.4s, book/early <= 1.5s, first move
-  // has the same caps plus a settling floor. Fast controls (<= 75s on the
-  // clock) never let one move eat more than ~3.5% of the remaining clock
-  // (300ms floor), and no move may ever burn more than 5% of the clock.
+  // moves are quick: opening phase <= 1.8s, book/early <= 1.0s, first move
+  // <= 1.2s. Fast controls (<= 75s on the clock) never let one move eat more
+  // than ~3.5% of the remaining clock (300ms floor), and no move may ever
+  // burn more than 5% of the clock.
   let cap = o.mode === 'puzzle-rush' ? 2600 : o.mode === 'puzzle' ? 6000
     : (myMs != null && myMs > 180000 ? 7500 : 6000);
-  if (inOpening || earlyMove) cap = Math.min(cap, 2400);
-  if (openingBook) cap = Math.min(cap, 1500);
-  if (isFirst) cap = Math.min(cap, 2400);
+  if (inOpening || earlyMove) cap = Math.min(cap, 1800);
+  if (openingBook) cap = Math.min(cap, 1000);
+  if (isFirst) cap = Math.min(cap, 1200);
   if (o.isRecapture) cap = Math.min(cap, 2400); // a recapture is never a 6s think
   if (fastClock) delay = Math.min(delay, Math.max(300, myMs * 0.035));
   if (o.mode === 'game' && myMs != null) delay = Math.min(delay, Math.max(180, myMs * 0.05));
-  // The first move always gets a natural settling-in beat (never "instant").
-  if (isFirst) delay = Math.max(delay, timeShort ? 240 : fastClock ? 420 : 650);
   return Math.round(Math.max(floorMs, Math.min(cap, delay)));
 }
 
@@ -2556,6 +2948,40 @@ const HUMAN_REPERTOIRE_LINES = [
   'b1c3 d7d5 e2e4 d5e4 c3e4',                    // Dunst Opening
   // King's Indian Attack / King's Indian setups
   'g1f3 d7d5 g2g3 g8f6 f1g2 e7e6 e1g1 f8e7',
+  // --- Classic e4 systems (White) ------------------------------------------
+  'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 d2d3 g8f6 c2c3 d7d6',        // Italian Giuoco Piano
+  'e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 d7d6 c2c3 e8g8', // Ruy Lopez Closed
+  'e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 g8f6 b1c3 f8b4',        // Scotch Four Knights
+  'e2e4 e7e5 b1c3 g8f6 f2f4 d7d5 f4e5 f6e4 g1f3',             // Vienna Gambit main
+  'e2e4 e7e5 f2f4 e5f4 g1f3 g7g5 h2h4 g5g4 f3g5 h7h6 g5f7 e8f7', // King's Gambit Kieseritzky
+  'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4 c5b4 c2c3 b4a5 d2d4 e5d4', // Evans Gambit main
+  'e2e4 e7e5 d2d4 e5d4 c2c3 d4c3 f1c4 c3b2 c1b2 d7d6 g1f3 b8c6', // Danish Gambit main
+  'e2e4 c7c5 d2d4 c5d4 c2c3 d4c3 b1c3 g8f6 g1f3 d7d6 f1c4 e7e6', // Smith-Morra main
+  'e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 f1e2 e7e5', // Open Sicilian Najdorf 6.Be2
+  'e2e4 c7c6 d2d4 d7d5 e4e5 c8f5 g1f3 e7e6 f1e2 c6c5 c2c3 b8c6', // Caro-Kann Advance (Short)
+  'e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 c8f5 e4g3 f5g6 g1f3 g8f6', // Caro-Kann Classical
+  'e2e4 e7e5 g1f3 g8f6 f3e5 d7d6 e5f3 f6e4 d2d4 d6d5',        // Petrov main
+  'e2e4 e7e5 g1f3 d7d6 d2d4 g8f6 b1c3 b8d7 f1c4 f8e7',        // Philidor
+  'e2e4 e7e5 g1f3 b8c6 b1c3 g8f6 f1b5 f8b4 e1g1 e8g8',        // Four Knights Spanish
+  'e2e4 e7e5 g1f3 b8c6 f3e5 c6e5 d2d4 e5g6 d4d5',             // Halloween Gambit main
+  // --- Classic d4 systems (White) ------------------------------------------
+  'd2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5 f8e7 e2e3 e8g8 g1f3 b8d7', // QGD Orthodox
+  'd2d4 d7d5 c2c4 d5c4 g1f3 g8f6 e2e3 e7e6 f1c4 c7c5 e1g1 a7a6', // QGA main
+  'd2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 d5c4 a2a4 c8f5',        // Slav main
+  'd2d4 d7d5 c1f4 g8f6 e2e3 c7c5 c2c3 b8c6 g1f3 d8b6',        // London System
+  'd2d4 g8f6 c2c4 e7e6 g2g3 d7d5 f1g2 f8e7 g1f3 e8g8',        // Catalan
+  'd2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 g1f3 e8g8 f1e2 e7e5 d4d5', // King's Indian main
+  // --- Black defences (the bot's own repertoire when playing Black) --------
+  'e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 g7g6 c1e3 f8g7 f1e2 e8g8', // Sicilian Dragon
+  'e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g8f6 b1c3 e7e5',        // Sicilian Classical/Sveshnikov
+  'e2e4 e7e6 d2d4 d7d5 b1c3 g8f6 c1g5 f8e7 e4e5 f6d7',        // French Classical
+  'e2e4 e7e6 d2d4 d7d5 b1c3 f8b4 e4e5 c7c5 a2a3 b4c3 b2c3',   // French Winawer
+  'e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7',        // e5 Ruy Lopez
+  'd2d4 g8f6 c2c4 e7e6 b1c3 f8b4 e2e3 e8g8 f1d3 d7d5 g1f3 c7c5', // Nimzo-Indian
+  'e2e4 d7d5 e4d5 d8d5 b1c3 d5a5 d2d4 g8f6 g1f3 c8f5',        // Scandinavian
+  'e2e4 d7d6 d2d4 g8f6 b1c3 g7g6 f1c4 f8g7 g1f3 e8g8',        // Pirc
+  'e2e4 g7g6 d2d4 f8g7 b1c3 d7d6 f1c4 g8f6 g1f3 e8g8',        // Modern
+  'e2e4 g8f6 e4e5 f6d5 d2d4 d7d6 g1f3 c8g4 f1e2 e7e6',        // Alekhine
 ];
 
 // A compact opening book of mainstream and viral lines in UCI. Membership is

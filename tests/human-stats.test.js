@@ -35,7 +35,10 @@ const api = new Function(m[1] + '\nreturn {' + [
   'humanMovePrior', 'humanPlanUpdate', 'humanPhaseOf', 'humanThreatInfo',
   'humanFormUpdate', 'humanSlipMoves', 'humanPickMove', 'humanThinkDelayMs',
   'humanExpectedScore', 'humanResignDrawDecision', 'HUMAN_BAND_TABLE',
-  'HUMAN_BAND_OPENINGS',
+  'HUMAN_BAND_OPENINGS', 'humanRepertoirePlan', 'humanRepertoirePriority',
+  'humanRepertoireMoves', 'humanRepertoireChance', 'humanPremoveChance',
+  'humanPickPremove', 'findDoublePly', 'detectDoublePly', 'HUMAN_REPERTOIRE_LINES',
+  'boardToFenPart', 'diffBoards', 'countChanged', 'OPENING_BOOK_LINES',
 ].join(',') + '};')();
 const {
   parseBoard, applyUci, legalMoves, expectedPoints, scoreForColor,
@@ -45,6 +48,10 @@ const {
   humanPlanUpdate, humanPhaseOf, humanThreatInfo, humanFormUpdate,
   humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore,
   humanResignDrawDecision, HUMAN_BAND_TABLE, HUMAN_BAND_OPENINGS,
+  humanRepertoirePlan, humanRepertoirePriority, humanRepertoireMoves,
+  humanRepertoireChance, humanPremoveChance, humanPickPremove, findDoublePly,
+  detectDoublePly, HUMAN_REPERTOIRE_LINES, boardToFenPart, diffBoards,
+  countChanged, OPENING_BOOK_LINES,
 } = api;
 
 let passes = 0, failures = 0;
@@ -1048,7 +1055,7 @@ check('timing: mode scales think time (puzzle x0.8, puzzle-rush x0.45; no-clock 
       humanThinkDelayMs({ elo: 1400, mode: 'puzzle-rush', complexity: 0.5, rng: seqRng(TANK_SEQ) }) === Math.round(lf * 0.45) &&
       humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5, rng: seqRng(TANK_SEQ) }) === Math.round(lf * 1.05);
   })());
-check('timing: shape multipliers (book/early .55, recapture .32, capture/check .72, critical 1.45, blunder .80, first 1.5)',
+check('timing: shape multipliers (book/early .42, recapture .32, capture/check .72, critical 1.45, blunder .80, no first-move penalty)',
   (() => {
     const base = tdelay(1400);
     const r = (v) => Math.round(base * v);
@@ -1070,9 +1077,9 @@ check('timing: shape multipliers (book/early .55, recapture .32, capture/check .
     // Openings are never "critical": a book/opening critical flag adds no boost.
     const critOpen = tdelay(1400, { isCritical: true, phase: 'opening' }, NOTANK_SEQ);
     const noCritOpen = tdelay(1400, { phase: 'opening' }, NOTANK_SEQ);
-    return approx(book, r(0.55)) && approx(early, r(0.55)) && approx(recap, r(0.32)) &&
+    return approx(book, r(0.42)) && approx(early, r(0.42)) && approx(recap, r(0.32)) &&
       approx(cap, r(0.72)) && approx(chk, r(0.72)) && approx(crit, r(1.45)) &&
-      approx(blun, r(0.80)) && approx(first, r(1.5)) && approx(mat, r(0.85)) &&
+      approx(blun, r(0.80)) && approx(first, base) && approx(mat, r(0.85)) &&
       approx(tilt, r(1 - 0.15 * 0.5)) && approx(fast, r(0.78)) && approx(slow, r(1.4)) &&
       approx(c0, Math.round(base * 0.75 / 1.025)) && approx(c1, Math.round(base * 1.30 / 1.025)) &&
       approx(critOpen, noCritOpen);
@@ -1087,14 +1094,14 @@ check('timing: phase inverted-U (opening and endgame quicker than middlegame, op
       const mid = tdelay(e, { phase: 'middlegame' });
       const eg = tdelay(e, { phase: 'endgame' });
       const approx = (a, b) => Math.abs(a - b) <= 2;
-      return approx(op, Math.max(180, Math.round(base * (0.68 - 0.28 * en)))) &&
+      return approx(op, Math.max(180, Math.round(base * (0.62 - 0.26 * en)))) &&
         approx(mid, base) &&
         approx(eg, Math.round(base * (0.62 - 0.04 * en))) &&
         op < mid && eg < mid;
     });
   })(), [600, 2200, 2800].map(e => e + ':' + tdelay(e, { phase: 'opening' }, NOTANK_SEQ) + '/' +
     tdelay(e, { phase: 'middlegame' }) + '/' + tdelay(e, { phase: 'endgame' })).join(' '));
-check('timing: quick reflex branch (220-560ms snaps) and quickChance boosts/clamps',
+check('timing: quick reflex branch (220-560ms snaps) and quickChance boosts/clamps (incl. first move and fast opponent)',
   (() => {
     function expectChance(elo, o) {
       const p = humanBandParams(elo);
@@ -1110,7 +1117,8 @@ check('timing: quick reflex branch (220-560ms snaps) and quickChance boosts/clam
       if (timeShort || fastClock) q += 0.14;
       if (o.phase === 'opening') q += 0.05;
       if (o.phase === 'endgame') q += 0.05;
-      if (o.isFirstMove) q = 0;
+      if (o.isFirstMove) q += 0.10;
+      if (o.oppPaceMs != null && o.oppPaceMs > 0 && o.oppPaceMs <= 800) q += 0.08;
       return Math.max(0, Math.min(0.62, q));
     }
     const cases = [
@@ -1119,8 +1127,10 @@ check('timing: quick reflex branch (220-560ms snaps) and quickChance boosts/clam
       [1400, { isCapture: true }], [1400, { isCheck: true }],
       [1400, { isCritical: true }], [1400, { isBlunder: true }],
       [1400, { phase: 'opening' }], [1400, { phase: 'endgame' }],
+      [1400, { isFirstMove: true }], [1400, { oppPaceMs: 700 }], [1400, { oppPaceMs: 1200 }],
       [100, { isCritical: true, isBlunder: true }],
       [3600, { isBook: true, isRecapture: true, isCapture: true, phase: 'opening' }],
+      [3600, { isBook: true, isRecapture: true, isCapture: true, isFirstMove: true, phase: 'opening', myTimeMs: 60000 }],
     ];
     const QUICK_MID = 390; // 220 + 0.5 * (560 - 220)
     let ok = 0;
@@ -1143,13 +1153,13 @@ check('timing: quick reflex branch (220-560ms snaps) and quickChance boosts/clam
       myTimeMs: 60000, rng: seqRng([0.001, 0.5]) });
     const rushQuick = humanThinkDelayMs({ elo: 1400, mode: 'puzzle-rush', complexity: 0.5,
       rng: seqRng([0.001, 0.5]) });
-    // The first move of a game never takes the quick branch: even a 0.0001
-    // roll goes down the thinking path and respects the settling floor.
+    // The first move CAN be a reflex snap now (like real players at the
+    // board) — a 0.0001 roll lands on the 220ms end of the quick branch.
     const firstQuickTry = humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5,
       isFirstMove: true, isBook: true, phase: 'opening', moveNumber: 1,
       rng: seqRng([0.0001, 0.0001, 0.5, 0.5, 0.6]) });
     return ok === cases.length && shortFast === 195 && fastClock === 390 && rushQuick === 390 &&
-      firstQuickTry >= 650;
+      firstQuickTry === 220;
   })());
 const p14 = p1400;
 const base14 = p14.thinkBaseMs * 1.025 * Math.exp(-0.5 * p14.thinkSigma * p14.thinkSigma);
@@ -1204,8 +1214,8 @@ check('timing: clock-budget time management (hard positions use more of a big cl
     // Opening book move at 10+0 gets no budget increase: equals the plain
     // phase/book/time-control formula (budget factor clamped at 1.0; the tank
     // roll is skipped for book moves so the jitter lands on .99).
-    const bookExp = Math.round(p14.thinkBaseMs * (0.75 + 0.55 * 0.8) * (0.68 - 0.28 * ((1400 - 100) / 3500)) *
-      0.55 * tcFactorAt(600000) * sig * (0.88 + 0.99 * 0.26));
+    const bookExp = Math.round(p14.thinkBaseMs * (0.75 + 0.55 * 0.8) * (0.62 - 0.26 * ((1400 - 100) / 3500)) *
+      0.42 * tcFactorAt(600000) * sig * (0.88 + 0.99 * 0.26));
     const bookBig = run({ complexity: 0.8, isBook: true, phase: 'opening', moveNumber: 4, myTimeMs: 600000, oppTimeMs: 600000 });
     // Bullet (60s): the budget never slows fast controls down.
     const bulletBig = run({ complexity: 0.5, phase: 'middlegame', myTimeMs: 60000, oppTimeMs: 60000 });
@@ -1243,11 +1253,14 @@ check('timing: pace matching blends opponent pace with a tight bounded pull; ban
       const desired = Math.max(250, (myMs / 18) * 0.355);
       return Math.max(0.5, Math.min(fast ? 1.0 : 1.08, Math.sqrt(desired / Math.max(350, raw))));
     };
-    const pace = (raw, oppPace) => Math.min(raw * 0.85 + Math.min(oppPace, 8000) * 0.15, raw * 1.35 + 300);
+    // Middlegame pace replication: 42% blend toward the opponent's recent
+    // pace (clamped to 8s), bounded so a slow/AFK opponent adds at most
+    // +40% + 300ms (+20% + 100ms on a fast clock).
+    const pace = (raw, oppPace) => Math.min(raw * 0.58 + Math.min(oppPace, 8000) * 0.42, raw * 1.40 + 300);
     const raw5 = base14 * tcFactorAt(300000) * budgetAt(base14 * tcFactorAt(300000), 300000);
-    const slow = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 4000 });
+    const slow = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 2500 });
     const fast = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 700 });
-    const expSlow = Math.round(pace(raw5, 4000) * 1.01);
+    const expSlow = Math.round(pace(raw5, 2500) * 1.01);
     const expFast = Math.round(pace(raw5, 700) * 1.01);
     const raw400 = base14 * tcFactorAt(400000);
     const rawAhead = raw400 * budgetAt(raw400, 400000);
@@ -1255,13 +1268,19 @@ check('timing: pace matching blends opponent pace with a tight bounded pull; ban
     const expAheadPace = Math.round((pace(rawAhead, 2000) + 160) * 1.01);
     // A huge opponent pace must not pin every move to the cap: bounded pull.
     const afkPace = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 120000 });
+    const mid2000 = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 2000 });
     const bulletSlow = md({ myTimeMs: 55000, oppTimeMs: 55000, oppPaceMs: 4000 });
     const rawB = base14 * 0.45 * budgetAt(base14 * 0.45, 55000);
+    // Opening moves lean less on the opponent's pace (20%, capped at 6s,
+    // slow bound +25% + 220ms) — an opening opponent's clock use is noisier.
+    const opSlow = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 2500, phase: 'opening' });
+    const opFast = md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 700, phase: 'opening' });
     return Math.abs(slow - expSlow) <= 2 && Math.abs(fast - expFast) <= 2 &&
       Math.abs(aheadPace - expAheadPace) <= 2 && slow > fast * 1.3 &&
-      aheadPace > md({ myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: 2000 }) &&
-      afkPace > slow && afkPace <= Math.ceil((raw5 * 1.35 + 300) * 1.01) &&
-      bulletSlow <= Math.ceil((rawB * 1.15 + 80) * 1.01);
+      aheadPace > mid2000 &&
+      afkPace > slow && afkPace <= Math.ceil((raw5 * 1.40 + 300) * 1.01) &&
+      bulletSlow <= Math.ceil((rawB * 1.20 + 100) * 1.01) &&
+      opSlow > opFast && opSlow - opFast < slow - fast;
   })());
 check('timing: caps by mode/clock, hard opening/book/recapture caps, clock-share limit and floors (normal 180ms, scramble 80ms)',
   (() => {
@@ -1291,7 +1310,7 @@ check('timing: caps by mode/clock, hard opening/book/recapture caps, clock-share
       rng: seqRng([0.001, 0.5]) });
     return norm === 6000 && longClock === 7500 && five === 7500 && one === 2100 &&
       scramble === 420 && tiny === 180 && puzzle === 6000 && rush === 2600 &&
-      opBook === 1500 && opNonBook === 2400 && firstMove === 1500 && midGame === 7500 &&
+      opBook === 1000 && opNonBook === 1800 && firstMove === 1000 && midGame === 7500 &&
       recapHuge === 2400 && quickScramble === 195 && quickNormal === 390;
   })());
 check('timing: long-think tail is heavier at 2200 (sigma .67) than 600 (sigma .56); quickRate rises at 3000+',
@@ -1299,7 +1318,7 @@ check('timing: long-think tail is heavier at 2200 (sigma .67) than 600 (sigma .5
   p3000.quickRate > p2200.quickRate * 2 && p3600.quickRate > p3000.quickRate &&
   p3000.thinkBaseMs < p1400.thinkBaseMs * 0.3 && p3600.thinkBaseMs === 260 &&
   p2200.lagRho > p600.lagRho);
-check('timing: realistic 10+0 opening is fast at every band (book avg<1.2s cap 1.5s, non-book avg<2.1s cap 2.4s)',
+check('timing: realistic 10+0 opening is fast at every band (book avg<0.9s cap 1.0s, non-book avg<1.6s cap 1.8s)',
   BANDS36.every(e => {
     const rng = mulberry32(e + 4321);
     let sumB = 0, sumN = 0, maxB = 0, maxN = 0;
@@ -1311,25 +1330,34 @@ check('timing: realistic 10+0 opening is fast at every band (book avg<1.2s cap 1
         moveNumber: 7, isBook: false, myTimeMs: 600000, oppTimeMs: 600000, oppPaceMs: 5000, rng });
       sumB += b; sumN += nb; if (b > maxB) maxB = b; if (nb > maxN) maxN = nb;
     }
-    return maxB <= 1500 && maxN <= 2400 && sumB / n <= 1200 && sumN / n <= 2100;
+    return maxB <= 1000 && maxN <= 1800 && sumB / n <= 900 && sumN / n <= 1600;
   }), '1200: book avg ' + (() => {
     const rng = mulberry32(1200 + 4321); let s = 0;
     for (let i = 0; i < 400; i++) s += humanThinkDelayMs({ elo: 1200, mode: 'game', complexity: 0.8,
       phase: 'opening', moveNumber: 4, isBook: true, myTimeMs: 600000, oppTimeMs: 600000, oppPaceMs: 5000, rng });
     return Math.round(s / 400) + 'ms';
   })());
-check('timing: first move of a game is never an instant reflex — natural settling beat (0.65-1.5s)',
+check('timing: first move of a game is fast like a real player (snaps allowed, cap 1.0s, avg well under 0.6s)',
   BANDS36.every(e => {
     const rng = mulberry32(e + 77);
-    let min = Infinity, max = 0, sum = 0;
-    const n = 300;
+    let min = Infinity, max = 0, sum = 0, snaps = 0;
+    const n = 400;
     for (let i = 0; i < n; i++) {
       const d = humanThinkDelayMs({ elo: e, mode: 'game', complexity: 0.9, isBook: true,
         isFirstMove: true, phase: 'opening', moveNumber: 1, myTimeMs: 600000, oppTimeMs: 600000, rng });
       if (d < min) min = d; if (d > max) max = d; sum += d;
+      if (d <= 560) snaps++;
     }
-    return min >= 650 && max <= 1500 && sum / n >= 640 && sum / n <= 1500;
+    return min >= 180 && max <= 1000 && sum / n <= 600 && snaps >= 40;
   }));
+check('timing: a fast opponent (small oppPaceMs) noticeably speeds up Human Mode via the pace blend',
+  (() => {
+    const md = (pace) => humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5,
+      phase: 'middlegame', myTimeMs: 300000, oppTimeMs: 300000, oppPaceMs: pace, rng: seqRng(TANK_SEQ) });
+    return md(500) < md(2000) && md(2000) < md(6000) && md(400) <= Math.round((base14 * tcFactorAt(300000) *
+      Math.max(0.5, Math.min(1.08, Math.sqrt((Math.max(250, (300000 / 18) * 0.355)) /
+      Math.max(350, base14 * tcFactorAt(300000))))) * 0.58 + 400 * 0.42) * 1.01) + 2;
+  })());
 check('timing: empirical AR(1) log correlation sits in the calibrated band',
   (() => {
     function ac(elo) {
@@ -1521,6 +1549,210 @@ check('match sim: higher band commits fewer severe errors than lower band',
       if (lossOfPick(b) >= 150) bad2200++;
     }
     return bad1400 > bad2200 * 1.25;
+  })());
+
+// --- v6.3.0: viral/classic opening repertoire, Human premoves, fast-reply detection ---
+console.log('\nHuman repertoire, premoves and fast opponent detection (v6.3.0):');
+
+check('repertoire: expanded named lines (69) cover Alien Gambit, Caro-Kann, King\'s/Queen\'s Gambit, classics, viral gambits',
+  HUMAN_REPERTOIRE_LINES.length === 69 &&
+  HUMAN_REPERTOIRE_LINES.some(l => l.startsWith('e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 g8f6 e4g5 h7h6 g5f7 e8f7')) &&
+  HUMAN_REPERTOIRE_LINES.some(l => l.startsWith('e2e4 e7e5 f2f4 ')) &&
+  HUMAN_REPERTOIRE_LINES.some(l => l.startsWith('d2d4 d7d5 c2c4 ')) &&
+  HUMAN_REPERTOIRE_LINES.some(l => l.startsWith('c2c4 ')) &&
+  HUMAN_REPERTOIRE_LINES.some(l => l.startsWith('e2e4 e7e5 g1f3 b8c6 f1c4 ')) &&
+  HUMAN_REPERTOIRE_LINES.some(l => l.startsWith('e2e4 e7e5 g1f3 b8c6 f1b5 ')) &&
+  HUMAN_REPERTOIRE_LINES.some(l => l.startsWith('e2e4 c7c5 ')) &&
+  HUMAN_REPERTOIRE_LINES.some(l => l.startsWith('e2e4 c7c6 d2d4 d7d5 e4e5 ')) &&
+  HUMAN_REPERTOIRE_LINES.some(l => l.startsWith('d2d4 g8f6 c2c4 g7g6 ')) &&
+  ['e2e4', 'd2d4', 'c2c4', 'b1c3', 'g1f3'].every(u => humanRepertoireMoves([]).has(u)),
+  HUMAN_REPERTOIRE_LINES.length + ' lines');
+check('repertoire: every named line is a legal move sequence from the start position',
+  HUMAN_REPERTOIRE_LINES.every(line => {
+    let b = start;
+    const mvs = line.split(' ');
+    for (let i = 0; i < mvs.length; i++) {
+      const side = i % 2 === 0 ? 'w' : 'b';
+      if (!legalMoves(b, side).includes(mvs[i])) return false;
+      b = applyUci(b, mvs[i]);
+    }
+    return true;
+  }));
+check('repertoire: all named lines are part of the opening book for Book grading',
+  HUMAN_REPERTOIRE_LINES.every(l => OPENING_BOOK_LINES.includes(l)));
+
+check('repertoire: corpus gate humanRepertoireChance is clamped 0.25..0.85 with key corpus rates',
+  (() => {
+    let inRange = true;
+    for (let e = 100; e <= 3600; e += 100) for (const s of ['w', 'b']) {
+      const c = humanRepertoireChance(e, s);
+      if (!(c >= 0.25 && c <= 0.85)) inRange = false;
+    }
+    return inRange &&
+      near(humanRepertoireChance(100, 'w'), 0.85, 1e-9) &&
+      near(humanRepertoireChance(1200, 'w'), 0.25, 1e-9) &&
+      near(humanRepertoireChance(1200, 'b'), 0.85, 1e-9) &&
+      near(humanRepertoireChance(3000, 'w'), 0.4366667, 1e-6) &&
+      near(humanRepertoireChance(3000, 'b'), 0.5464706, 1e-6) &&
+      near(humanRepertoireChance(1400, 'w'), 0.0832 / 0.12, 1e-9) &&
+      near(humanRepertoireChance(2400, 'b'), 0.1865 / 0.34, 1e-9);
+  })(), '3000w=' + humanRepertoireChance(3000, 'w').toFixed(4) + ' 3000b=' + humanRepertoireChance(3000, 'b').toFixed(4));
+check('repertoire: humanRepertoirePlan is gated by repertoireWill (legacy callers stay always active)',
+  (() => {
+    const s0 = { repertoireSeed: 0.5, openingSeed: 0.5 };
+    const legacy = humanRepertoirePlan([], 3000, s0);
+    const high = humanRepertoirePlan([], 3000, Object.assign({ repertoireWill: 0.99 }, s0));
+    const low = humanRepertoirePlan([], 3000, Object.assign({ repertoireWill: 0.10 }, s0));
+    const blkHigh = humanRepertoirePlan(['e2e4'], 3000, Object.assign({ repertoireWill: 0.60 }, s0));
+    const blkLow = humanRepertoirePlan(['e2e4'], 3000, Object.assign({ repertoireWill: 0.10 }, s0));
+    const p1 = humanRepertoirePriority(3, 0.42), p2 = humanRepertoirePriority(3, 0.42);
+    return !!legacy && high === null && !!low && blkHigh === null && !!blkLow &&
+      p1 === p2 && p1 >= 0 && p1 < 1;
+  })());
+
+check('repertoire: seeded Alien Gambit plan plays g5f7 after 1.e4 c6 2.d4 d5 3.Nc3 dxe4 4.Nxe4 Nf6 5.Ng5 h6',
+  (() => {
+    const prefix = ['e2e4', 'c7c6', 'd2d4', 'd7d5', 'b1c3', 'd5e4', 'c3e4', 'g8f6', 'e4g5', 'h7h6'];
+    const style = { repertoireSeed: 0, openingSeed: 0, repertoireWill: 0 };
+    let b = start;
+    for (const u of prefix) b = applyUci(b, u);
+    const legal = legalMoves(b, 'w');
+    const plan = humanRepertoirePlan(prefix, 3000, style);
+    const w = humanBookWeights(prefix, 3000, style) || {};
+    const base = humanBookWeights(prefix, 3000) || {};
+    const after = humanRepertoirePlan(prefix.concat('g5f7'), 3000, style);
+    const dev = humanRepertoirePlan(prefix.concat('g5f3'), 3000, style);
+    // The unseeded trie/legacy tables never saw this line at 3000 — the
+    // repertoire injection is what puts g5f7 on the board.
+    return plan && plan.next === 'g5f7' && plan.side === 'w' && plan.pliesLeft === 3 &&
+      legal.includes('g5f7') && !(base.g5f7 > 0) &&
+      w.g5f7 > 0 && Object.keys(w).every(k => w[k] <= w.g5f7) &&
+      after && after.next === 'e8f7' && after.side === 'b' && dev === null;
+  })());
+check('repertoire: cooperative games follow plan.next legally at every Elo (named-line injection, fallback at line end)',
+  (() => {
+    let plans = 0, illegal = 0, longLines = 0, firstOk = true;
+    for (const elo of [600, 1200, 1800, 2600, 3000]) {
+      for (let i = 0; i < 30; i++) {
+        const seed = (i + 0.37) / 30;
+        const style = { repertoireSeed: seed, openingSeed: seed, repertoireWill: 0 };
+        let b = start, h = [], run = 0;
+        for (let ply = 0; ply < 10; ply++) {
+          const plan = humanRepertoirePlan(h, elo, style);
+          if (!plan) break;
+          plans++; run++;
+          const side = h.length % 2 === 0 ? 'w' : 'b';
+          if (!legalMoves(b, side).includes(plan.next)) { illegal++; break; }
+          if (ply === 0 && plan.next !== humanPrimaryFirstFromSeed(elo, seed)) firstOk = false;
+          // Every planned move is represented in the book weights with a boost.
+          const w = humanBookWeights(h, elo, style) || {};
+          if (!(w[plan.next] > 0)) illegal++;
+          b = applyUci(b, plan.next); h.push(plan.next);
+        }
+        if (run === 10) longLines++;
+      }
+    }
+    return illegal === 0 && plans > 900 && longLines > 30 && firstOk;
+  })());
+check('repertoire: as Black the seeded plan selects Caro-Kann (1...c6) and boosts its book weight; gate-off equals base',
+  (() => {
+    let seed = null;
+    for (let i = 0; i < 5000 && seed === null; i++) {
+      const s = i / 5000;
+      const p = humanRepertoirePlan(['e2e4'], 2000, { repertoireSeed: s, repertoireWill: 0 });
+      if (p && p.next === 'c7c6') seed = s;
+    }
+    if (seed === null) return false;
+    const style = { repertoireSeed: seed, repertoireWill: 0 };
+    const plan = humanRepertoirePlan(['e2e4'], 2000, style);
+    const w = humanBookWeights(['e2e4'], 2000, style) || {};
+    const base = humanBookWeights(['e2e4'], 2000) || {};
+    const gated = humanBookWeights(['e2e4'], 2000, { repertoireSeed: seed, repertoireWill: 0.99 }) || {};
+    return plan.side === 'b' && plan.next === 'c7c6' && w.c7c6 > base.c7c6 &&
+      near(gated.c7c6, base.c7c6, 1e-9);
+  })());
+
+check('premove chance: corpus instant-move table mapped to 0.06..0.92, opening higher, rises with Elo',
+  (() => {
+    let openOk = true;
+    for (let e = 100; e <= 3600; e += 100) {
+      if (humanPremoveChance(e, true) < humanPremoveChance(e, false)) openOk = false;
+    }
+    return openOk &&
+      near(humanPremoveChance(1400, false), 0.11859, 1e-5) &&
+      near(humanPremoveChance(1400, true), 0.202965, 1e-5) &&
+      near(humanPremoveChance(100, false), 0.102255, 1e-5) &&
+      near(humanPremoveChance(3600, true), 0.92, 1e-9) &&
+      humanPremoveChance(3000, false) > humanPremoveChance(1000, false) &&
+      humanPremoveChance(3000, true) > humanPremoveChance(1000, true);
+  })(), '1400: ' + humanPremoveChance(1400, false).toFixed(3) + '/' + humanPremoveChance(1400, true).toFixed(3));
+check('premove pick: recapture of an attacked piece is premoved (and only when a safe defender exists)',
+  (() => {
+    const rec = humanPickPremove({
+      board: parseBoard('4k3/8/8/3p4/4N3/3P4/8/4K3'), side: 'w', elo: 1600, history: [],
+    });
+    const noDef = humanPickPremove({
+      board: parseBoard('4k3/8/8/3p4/4N3/8/8/4K3'), side: 'w', elo: 1600, history: [],
+    });
+    const nothing = humanPickPremove({
+      board: parseBoard('4k3/8/8/8/8/8/8/4K3'), side: 'w', elo: 1600, history: [],
+    });
+    const badSide = humanPickPremove({ board: start, side: null, elo: 1600 });
+    return rec && rec.uci === 'd3e4' && rec.reason === 'recapture' && rec.reply === 'd5e4' &&
+      noDef === null && nothing === null && badSide === null;
+  })());
+check('premove pick: book / PV replies are legal after every likely opponent reply',
+  (() => {
+    const afterE4 = applyUci(start, 'e2e4');
+    const bookW = { e7e5: 0.6, c7c5: 0.3, e7e6: 0.1 };
+    const bookPick = humanPickPremove({ board: afterE4, side: 'w', elo: 1600, history: ['e2e4'], bookWeights: bookW });
+    const pvPick = humanPickPremove({ board: afterE4, side: 'w', elo: 1600, history: ['e2e4'],
+      bookWeights: bookW, pv: ['e7e5', 'g1f3'] });
+    const pvOnly = humanPickPremove({ board: afterE4, side: 'w', elo: 1600, history: ['e2e4'],
+      bookWeights: null, pv: ['e7e5', 'g1f3'] });
+    const replies = ['e7e5', 'c7c5', 'e7e6'];
+    const safeAfterAll = (pick) => !!pick && replies.every(r => legalMoves(applyUci(afterE4, r), 'w').includes(pick.uci));
+    return safeAfterAll(bookPick) && ['book', 'pv', 'forced'].includes(bookPick.reason) &&
+      pvPick && pvPick.uci === 'g1f3' && pvPick.reason === 'pv' && pvPick.reply === 'e7e5' &&
+      pvOnly && pvOnly.uci === 'g1f3' && pvOnly.reason === 'pv';
+  })());
+
+check('double-ply: exact legal two-ply matcher for quiet moves, capture+recapture, castling, promotion, en passant',
+  (() => {
+    const dp2 = (a, b) => findDoublePly(start, applyUci(applyUci(start, a), b), 'w', {});
+    const q1 = dp2('e2e4', 'e7e5'), q2 = dp2('d2d4', 'd7d5'), q3 = dp2('g1f3', 'g8f6');
+    const single = findDoublePly(start, applyUci(start, 'e2e4'), 'w', {});
+    // 1.e4 d5 2.exd5 Qxd5 from the position after 1...d5: side-to-move w only.
+    const bd5 = applyUci(applyUci(start, 'e2e4'), 'd7d5');
+    const bq = applyUci(applyUci(bd5, 'e4d5'), 'd8d5');
+    const cap = findDoublePly(bd5, bq, 'w', {});
+    const capWrong = findDoublePly(bd5, bq, 'b', {});
+    // Castling needs a legal blocked e-file position.
+    const cp = parseBoard('r3k2r/8/8/8/8/8/3PPP2/R3K2R');
+    const castleBoth = findDoublePly(cp, applyUci(applyUci(cp, 'e1g1'), 'e8g8'), 'w', {});
+    const castleQ = findDoublePly(cp, applyUci(applyUci(cp, 'd2d4'), 'e8c8'), 'w', {});
+    // Promotion with capture.
+    const pp = parseBoard('1r2k3/P7/8/8/8/8/8/4K3');
+    const promo = findDoublePly(pp, applyUci(applyUci(pp, 'a7b8q'), 'e8d7'), 'w', {});
+    // En passant: ...f7f5 exf6 e.p. (the one-square ...f7f6 exf6 path reaches the same board).
+    const epPos = parseBoard('4k3/5p2/8/4P3/8/8/8/4K3');
+    const epEnd = applyUci(applyUci(epPos, 'f7f5'), 'e5f6');
+    const ep = findDoublePly(epPos, epEnd, 'b', {});
+    return q1 && q1.first.uci === 'e2e4' && q1.second.uci === 'e7e5' && q1.epSquare === 'e6' && q1.castleLost === '' &&
+      q2 && q2.first.uci === 'd2d4' && q2.second.uci === 'd7d5' && q2.epSquare === 'd6' &&
+      q3 && q3.first.uci === 'g1f3' && q3.second.uci === 'g8f6' && q3.epSquare === '-' &&
+      single === null && capWrong === null &&
+      cap && cap.first.uci === 'e4d5' && cap.first.captured === 'p' && cap.second.uci === 'd8d5' &&
+      cap.second.captured === 'P' && cap.castleLost === '' && cap.epSquare === '-' &&
+      castleBoth && castleBoth.first.uci === 'e1g1' && castleBoth.second.uci === 'e8g8' &&
+      castleBoth.castleLost === 'KQkq' && castleBoth.epSquare === '-' &&
+      castleQ && castleQ.first.uci === 'd2d4' && castleQ.second.uci === 'e8c8' &&
+      castleQ.castleLost === 'kq' && castleQ.epSquare === '-' &&
+      promo && promo.first.uci === 'a7b8q' && promo.first.captured === 'r' &&
+      promo.second.uci === 'e8d7' && promo.castleLost === 'kq' &&
+      ep && ['f7f6', 'f7f5'].includes(ep.first.uci) && ep.second.uci === 'e5f6' &&
+      ep.epSquare === '-' && boardToFenPart(ep.boardAfterSecond) === boardToFenPart(epEnd) &&
+      boardToFenPart(cap.boardAfterSecond) === boardToFenPart(bq);
   })());
 
 console.log('\n=== ' + passes + ' passed, ' + failures + ' failed ===');

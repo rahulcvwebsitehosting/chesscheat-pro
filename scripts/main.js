@@ -22,6 +22,7 @@ var beastModeEnabled = false; // Chess.com 3200-beater: SF19 NNUE + deep search
 var humanModeEnabled = false; // play like a human at humanElo (Behavioral Clone from real games)
 var humanElo = 1200;          // target rating for Human mode (100–3700; 3700 uses the 3600 band)
 var autoResignDrawEnabled = false; // Human mode: resign lost games / offer draws like the band does
+var humanPremoveEnabled = true; // Human mode: premove obvious replies while the opponent thinks
 var brilliantModeEnabled = false; // attacking sacrifice / Brilliant (!!) hunting mode
 var rankPushEnabled = true;   // auto-start the next game (same mode) after game over
 var moveBadgesEnabled = true; // on-board move-quality symbols (brilliant/best/blunder…)
@@ -37,6 +38,7 @@ try {
   humanModeEnabled = !!saved.human;
   if (saved.humanElo) humanElo = Math.max(100, Math.min(3700, Math.round(saved.humanElo / 100) * 100 || 1200));
   autoResignDrawEnabled = !!saved.autoResignDraw;
+  if (saved.premove != null) humanPremoveEnabled = !!saved.premove;
   brilliantModeEnabled = !!saved.brilliant;
   if (saved.rankPush != null) rankPushEnabled = !!saved.rankPush;
   if (saved.badges != null) moveBadgesEnabled = !!saved.badges;
@@ -52,7 +54,8 @@ function saveSettings() {
     localStorage.setItem('cc-settings', JSON.stringify({
       depth: globalDepth, autoplay: autoplayEnabled, fast: fastModeEnabled,
       beast: beastModeEnabled, human: humanModeEnabled, humanElo,
-      autoResignDraw: autoResignDrawEnabled, brilliant: brilliantModeEnabled,
+      autoResignDraw: autoResignDrawEnabled, premove: humanPremoveEnabled,
+      brilliant: brilliantModeEnabled,
       rankPush: rankPushEnabled, badges: moveBadgesEnabled, evalBar: evalBarEnabled,
     }));
   } catch (e) {}
@@ -108,6 +111,8 @@ const S = {
   rankPushPendingAt: 0,   // when a detected game-over button may be clicked
   oppPaceMs: null,        // EMA of opponent think times (Human Mode pace matching)
   oppTurnStartedAt: 0,    // when the opponent's current turn began (pace measurement)
+  premove: null,          // queued Human Mode premove {uci, reason, reply, key, dueAt, fired}
+  premoveCheckedKey: '',  // opponent-turn key already rolled/chosen for a premove
   humanTilt: 0,           // 0..1 Human Mode "form": rises after a blunder (see humanFormUpdate)
   humanStreak: 0,         // consecutive Human Mode bad moves (feeds humanFormUpdate)
   humanStyle: null,       // per-game Human Mode personality (humanNewStyle)
@@ -835,6 +840,23 @@ function createPanelHTML() {
           <input type="checkbox" id="cc-autoresign-toggle" ${autoResignDrawEnabled ? 'checked' : ''}>
           <span class="track"></span>
         </label>
+      </div>
+
+      <div class="cc-autoplay" id="cc-premove-row">
+        <span class="cc-ap-text">
+          <span class="cc-ap-label">Human premoves</span>
+          <span class="cc-ap-status" id="cc-premove-status">${humanPremoveEnabled ? 'On — premoves obvious replies like a human' : 'Off'}</span>
+        </span>
+        <label class="cc-switch" title="Human mode: while the opponent thinks, premove obvious replies (recaptures, book/PV moves that are legal after every likely opponent reply) at the real corpus premove rate for your Elo">
+          <input type="checkbox" id="cc-premove-toggle" ${humanPremoveEnabled ? 'checked' : ''}>
+          <span class="track"></span>
+        </label>
+      </div>
+
+      <div class="cc-autoplay" id="cc-premove-setup-row">
+        <button class="cc-review-btn" id="cc-premove-setup-btn" style="font-size:12px" title="Open Chess.com Gameplay settings and turn on its built-in 'Enable Premoves' option (Chess.com must allow premoves on the board)">
+          Turn on Chess.com premoves
+        </button>
       </div>
 
       <div class="cc-autoplay">
@@ -1632,23 +1654,61 @@ function moveLooksPlayable(uci) {
   return isWhite === (S.sideToMove === 'w');
 }
 
-// Wait for the board to reach the exact expected position.
-//  'played' — the move landed exactly as planned
+// Wait for the board to reach the expected position — OR to show our move
+// followed immediately by the opponent's premoved reply. A fast opponent
+// answers in the same poll window, so the board jumps from startFen straight
+// to [our move + their reply] and never equals expectedFen; treating that as
+// "wrong" reset the autoplay key, set a 1.5s backoff and made the bot look
+// like it never detected an opponent premove.
+//  'played' — our move landed as planned (exactly, or followed by a legal reply)
 //  'wrong'  — the position settled somewhere else (never pile more input on)
 //  'none'   — nothing happened (try the next input method)
-async function waitBoardOutcome(startFen, expectedFen, timeoutMs) {
+function followedByOpponentReply(expectedFen, ourMover, nowFen) {
+  if (!expectedFen || !ourMover || !nowFen) return false;
+  let expBoard, nb;
+  try { expBoard = parseBoard(expectedFen); nb = parseBoard(nowFen); } catch (e) { return false; }
+  const d = diffBoards(expBoard, nb);
+  const opp = oppColor(ourMover);
+  if (!d || d.mover !== opp) return false;
+  // Only a legally playable opponent reply counts — not an animation frame or
+  // some unrelated board jump.
+  try {
+    if (!legalMoves(expBoard, opp).includes(d.uci)) return false;
+    return boardToFenPart(applyUci(expBoard, d.uci)) === nowFen;
+  } catch (e) { return false; }
+}
+async function waitBoardOutcome(startFen, expectedFen, timeoutMs, ctx) {
   let lastFen = null, stable = 0;
   const deadline = Date.now() + timeoutMs;
+  const startBoard = ctx && ctx.boardBefore ? ctx.boardBefore : null;
+  const uci = ctx && ctx.uci ? ctx.uci : null;
+  // The expected position is verified from the pre-move board so an opponent
+  // who answers our move instantly (premove) is recognised as "our move
+  // landed + legal reply", never as a wrong/failed input.
+  const expectedFromCtx = (startBoard && uci) ? expectedFenAfter(startBoard, uci) : null;
+  let ourMover = null;
+  if (expectedFromCtx && uci) {
+    const F = sqToRC(uci.slice(0, 2));
+    ourMover = startBoard[F.r] && startBoard[F.r][F.f] ? pieceColor(startBoard[F.r][F.f]) : null;
+  }
+  const isPlayedFen = (f) => (expectedFen && f === expectedFen) ||
+    (!!f && f !== startFen && followedByOpponentReply(expectedFromCtx, ourMover, f));
   while (Date.now() < deadline) {
     await sleep(90);
     const nowFen = getFenString();
-    if (expectedFen && nowFen === expectedFen) return 'played';
+    if (isPlayedFen(nowFen)) return 'played';
     if (nowFen === startFen) { lastFen = null; stable = 0; continue; }
+    if (nowFen === expectedFen && expectedFen) return 'played';
+    // A two-ply jump (our move + their reply) is already a settled "played"
+    // outcome, not an animation transient.
     if (nowFen === lastFen) stable++; else { stable = 0; lastFen = nowFen; }
   }
   // Only call it "wrong" once the board has settled somewhere that is not the
   // expected position — a transient animation frame must not abort the move.
-  if (lastFen && lastFen !== startFen && stable >= 2) return 'wrong';
+  if (expectedFen && lastFen && lastFen !== startFen && stable >= 2) {
+    if (isPlayedFen(lastFen)) return 'played';
+    return 'wrong';
+  }
   return 'none';
 }
 
@@ -1676,8 +1736,10 @@ async function playBestMove(uci) {
   S.lastMoveHighlight = uci;
   S.playingSince = Date.now();
   const startFen = S.fenPart;
+  const startBoard = S.board;
   const key = startFen + '|' + uci;
   S.lastAutoplayedKey = key;
+  const outcomeCtx = { boardBefore: startBoard, uci };
   const ap = document.getElementById('cc-autoplay-status');
   let played = false;
   let wrongResult = false; // board changed, but not to the expected position
@@ -1685,8 +1747,10 @@ async function playBestMove(uci) {
     // The EXACT position this move must produce. Verified after every attempt:
     // "board changed somehow" is not success — a king-only "castle" (rook left
     // behind) or an un-promoted pawn on the 8th rank must trigger a retry with
-    // another input method, not be reported as played.
-    const expectedFen = expectedFenAfter(S.board, uci);
+    // another input method, not be reported as played. The ONLY accepted
+    // variation is the exact position followed by a legal opponent reply
+    // (they premoved instantly) — see followedByOpponentReply.
+    const expectedFen = expectedFenAfter(startBoard, uci);
     const castle = castleRookMove(S.board, uci);
     if (ap) ap.textContent = castle ? 'Castling…'
       : uci[4] ? 'Promoting to ' + uci[4].toUpperCase() + '…'
@@ -1702,7 +1766,7 @@ async function playBestMove(uci) {
       // the previous attempt (or the site) already applied something.
       const before = getFenString();
       if (before !== startFen && !promoPickerOpen()) {
-        const settled = await waitBoardOutcome(startFen, expectedFen, 900);
+        const settled = await waitBoardOutcome(startFen, expectedFen, 900, outcomeCtx);
         outcome = settled === 'played' ? 'played' : 'wrong';
         break;
       }
@@ -1712,7 +1776,7 @@ async function playBestMove(uci) {
       if (how === 'drag') await dragMove(uci, kind);
       else await clickMove(uci, kind);
       outcome = await waitBoardOutcome(startFen, expectedFen,
-        uci[4] ? 2400 : (i === 0 ? 1400 : 1100));
+        uci[4] ? 2400 : (i === 0 ? 1400 : 1100), outcomeCtx);
       if (outcome !== 'none') break;
       await sleep(120); // let the board settle before the next method
     }
@@ -1756,11 +1820,17 @@ function noteOpponentPace(mover, now) {
   if (mover === S.yourColor) { S.oppTurnStartedAt = now; return; }
   if (S.oppTurnStartedAt) {
     const sample = now - S.oppTurnStartedAt;
-    if (sample >= 250 && sample <= 180000) {
-      // Cap a single slow/AFK sample so it cannot pin our pace to the cap.
-      const adjusted = Math.max(300, Math.min(12000, sample - 350));
+    if (sample >= 0 && sample <= 180000) {
+      // A sub-250ms reply is a premove / instant snap (two plies can even land
+      // in one poll, giving sample ~0). Feed a fast sample instead of dropping
+      // it, so Human Mode actually learns a fast opponent's pace. Slow/AFK
+      // samples are capped so one stall cannot pin our pace to the ceiling.
+      const adjusted = sample < 250 ? 120
+        : Math.min(12000, Math.max(300, sample - 350));
+      // Faster EMA (0.45 weight on the latest sample) so pace replication
+      // locks onto the opponent within a few moves instead of lagging behind.
       S.oppPaceMs = S.oppPaceMs == null ? adjusted
-        : Math.round(S.oppPaceMs * 0.65 + adjusted * 0.35);
+        : Math.round(S.oppPaceMs * 0.55 + adjusted * 0.45);
     }
     S.oppTurnStartedAt = 0;
   }
@@ -1818,6 +1888,7 @@ function maybeAutoplay() {
     else return;
   }
   let delay = S.mode === 'puzzle-rush' ? 150 : S.mode === 'puzzle' ? 250 : 800;
+  let humanModelDelay = 0;
   if (brilliantModeEnabled && S.mode === 'game') {
     // Turbo attacking tempo: short calculation beat so moves come quickly.
     delay = 90 + Math.round(Math.random() * 140);
@@ -1882,6 +1953,7 @@ function maybeAutoplay() {
       oppPaceMs: S.mode === 'game' ? S.oppPaceMs : null,
     });
     S.humanPrevThinkMs = delay;
+    humanModelDelay = delay;
     console.log('[ChessCheat] Human mode: thinking ' + delay + 'ms before ' + uci + ' (complexity ' + complexity.toFixed(2) +
       (thinkPhase ? ', ' + thinkPhase : '') +
       (S.humanPlan && S.humanPlan.kind ? ', plan ' + S.humanPlan.kind : '') + ')' +
@@ -1892,11 +1964,23 @@ function maybeAutoplay() {
   // Belt-and-suspenders clamp: the think delay can never stall autoplay for
   // long, whatever a future caller passes in.
   delay = Number.isFinite(delay) ? Math.max(60, Math.min(delay, 8000)) : 800;
+  // Human thinking already started when the position appeared: the engine
+  // search that produced this move took real time while the board sat there,
+  // and humans count that as thinking too. Wait only the REMAINING beat so
+  // total latency ≈ max(analysis time, human think delay) rather than their
+  // sum — a reflex move fires the moment the analysis lands, and a 4s tank
+  // still takes 4s in total instead of 4s on top of a 1s search.
+  let wait = delay;
+  if (humanModelDelay > 0) {
+    const elapsed = Math.max(0, Date.now() - (S.lastChangeAt || Date.now()));
+    wait = Math.max(0, delay - elapsed);
+  }
   if (S.playTimer != null) clearTimeout(S.playTimer);
   const token = ++S.playToken;
   S.playScheduledFor = key;
-  S.playDueAt = Date.now() + delay;
-  console.log('[ChessCheat] Autoplay scheduled:', uci, '(' + S.mode + ', think ' + delay + 'ms)');
+  S.playDueAt = Date.now() + wait;
+  console.log('[ChessCheat] Autoplay scheduled:', uci, '(' + S.mode + ', think ' + wait + 'ms' +
+    (wait !== delay ? ' of ' + delay + 'ms model, ' + (delay - wait) + 'ms already elapsed' : '') + ')');
   S.playTimer = setTimeout(() => {
     if (token !== S.playToken) return; // superseded/cleared schedule
     S.playTimer = null;
@@ -1912,7 +1996,246 @@ function maybeAutoplay() {
         S.analysis.fenPart === S.fenPart && !S.playing) {
       playBestMove(S.analysis.bestMove);
     }
-  }, delay);
+  }, wait);
+}
+
+/* ==================== HUMAN PREMOVES (obvious replies) ==================== */
+// A premove is fired while the OPPONENT is still to move, so it does not change
+// the board yet — the site highlights the target and executes it the moment
+// their move lands (or cancels it if it became illegal). There is nothing to
+// verify afterwards, so send one clean human-speed drag (never click-spam: a
+// second gesture could cancel the queued premove) and let tick()'s board-change
+// handler consume the result (single ply or combined double ply).
+async function playPremove(uci, meta) {
+  if (S.playing || !uci || !S.board || !S.fenPart) return;
+  if (isYourTurn()) return;
+  S.playing = true; S.playingSince = Date.now();
+  const ap = document.getElementById('cc-autoplay-status');
+  try {
+    cancelSelection();
+    await dragMove(uci, 'both');
+    if (ap) ap.textContent = 'On — premove queued ' + uci.slice(0, 2) + '→' + uci.slice(2, 4);
+    console.log('[ChessCheat] Human premove sent:', uci,
+      meta && meta.reason ? '(' + meta.reason + (meta.reply ? ' after ' + meta.reply : '') + ')' : '');
+  } catch (e) {
+    console.warn('[ChessCheat] premove input failed', e);
+  } finally {
+    S.playing = false;
+    S.playingSince = 0;
+  }
+}
+
+// Decide once per opponent turn whether to premove. While the opponent thinks:
+//   - roll the corpus instant-move rate for our Elo (humanPremoveChance; the
+//     opening uses the opening table, which is much higher at 1000–1200 and
+//     2400+ where real players premove book moves);
+//   - ask humanPickPremove for a safe obvious reply (recapture, forced reply,
+//     book/PV move legal after every likely reply, cautious castling);
+//   - if found, queue it with a short human beat (180–800ms) and fire it.
+// The roll happens exactly once per position (S.premoveCheckedKey), so a
+// failed roll never re-rolls on every poll; S.premove survives until the next
+// board change so the same premove is never sent twice.
+function maybeHumanPremove() {
+  if (!humanModeEnabled || !autoplayEnabled || !hackRunning || !humanPremoveEnabled) return;
+  if (S.mode !== 'game' || S.playing || !S.board) return;
+  // Only while the OPPONENT is to move, and only on a confirmed turn — a
+  // guessed side could make us drag our own piece on our own turn.
+  if (!S.turnConfirmed || isYourTurn()) return;
+  if (S.humanAutoEnded || S.humanConfirmKind) return;
+  const now = Date.now();
+  const key = S.fenPart + '|' + S.yourColor;
+  if (S.premove && S.premove.key === key) {
+    if (!S.premove.fired && now >= S.premove.dueAt && now - S.lastChangeAt >= 220) {
+      S.premove.fired = true; S.premove.firedAt = now;
+      playPremove(S.premove.uci, S.premove);
+    }
+    return;
+  }
+  if (S.premoveCheckedKey === key) return;
+  if (now - S.lastChangeAt < 220) return; // let the move animate/settle first
+  const fromStart = !!(S.historyFromStart && S.uciHistory);
+  const h = fromStart ? S.uciHistory : [];
+  const opening = !!(fromStart && h.length <= 12);
+  const freshAnalysis = !!(S.analysis && S.analysis.fenPart === S.fenPart);
+  const bookW = (fromStart && h.length <= 16)
+    ? humanBookWeights(h, humanElo, S.humanStyle) : null;
+  const pv = (freshAnalysis && S.analysis.pv && S.analysis.pv.length >= 2) ? S.analysis.pv : null;
+  const cand = humanPickPremove({
+    board: S.board, side: S.yourColor, history: fromStart ? h : null, elo: humanElo,
+    style: S.humanStyle, bookWeights: bookW, pv, castleLost: S.castleLost, epSquare: S.epSquare,
+  });
+  // With no candidate yet and the engine still analysing this opponent-to-move
+  // position, wait briefly for the PV: PV-supported premoves are the most
+  // common kind. Recapture/book candidates are already found without it.
+  if (!cand && !freshAnalysis && now - S.lastChangeAt < 2600) return;
+  S.premoveCheckedKey = key; // one roll per opponent turn, final
+  if (!cand) return;
+  if (Math.random() >= humanPremoveChance(humanElo, opening)) return;
+  S.premove = {
+    uci: cand.uci, reason: cand.reason, reply: cand.reply || null, key,
+    dueAt: now + 180 + Math.round(Math.random() * 620), fired: false, firedAt: 0,
+  };
+  console.log('[ChessCheat] Human premove planned:', cand.uci,
+    '(' + cand.reason + (cand.reply ? ' after ' + cand.reply : '') + ')');
+}
+
+/* ==================== CHESS.COM PREMOVE SETTING HELPER ==================== */
+// Chess.com's own "Enable Premoves" switch lives at Settings → All Settings →
+// Gameplay (https://www.chess.com/settings/gameplay). A premove on our side
+// does nothing unless that switch is on, so with Human premoves enabled the
+// panel opens that page once with a short-lived localStorage request; the
+// content script running there finds the "Enable Premoves" control, flips it,
+// writes the result back and closes the tab. Fail-open: a missing DOM element
+// only updates the button text — nothing else breaks.
+function isChessComSettingsPage() {
+  return /\/settings(\/|$)/i.test(location.pathname || '');
+}
+function readPremoveSetupReq() {
+  try { return JSON.parse(localStorage.getItem('cc-premove-setup-req') || 'null'); } catch (e) { return null; }
+}
+function writePremoveSetupRes(res) {
+  try { localStorage.setItem('cc-premove-setup-res', JSON.stringify(res)); } catch (e) {}
+}
+function requestChessComPremoveSetup(force) {
+  let previous = null;
+  try { previous = JSON.parse(localStorage.getItem('cc-premove-setup-res') || 'null'); } catch (e) {}
+  if (!force && previous && (previous.status === 'enabled' || previous.status === 'already')) return false;
+  let auto = null;
+  try { auto = JSON.parse(localStorage.getItem('cc-premove-setup-auto') || 'null'); } catch (e) {}
+  if (!force && auto && auto.at && Date.now() - auto.at < 7 * 86400000) return false;
+  try {
+    localStorage.setItem('cc-premove-setup-req', JSON.stringify({ at: Date.now(), force: !!force }));
+    localStorage.setItem('cc-premove-setup-auto', JSON.stringify({ at: Date.now() }));
+  } catch (e) {}
+  if (isChessComSettingsPage()) { runPremoveSetupHelper(); return true; }
+  try {
+    const w = window.open('https://www.chess.com/settings/gameplay', '_blank');
+    return !!w;
+  } catch (e) { return false; }
+}
+function deepQueryAll(selector) {
+  const out = [], seen = new Set();
+  const roots = [document];
+  try {
+    for (const el of document.querySelectorAll('*')) {
+      if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
+  } catch (e) {}
+  for (const root of roots) {
+    try {
+      for (const el of root.querySelectorAll(selector)) {
+        if (!seen.has(el)) { seen.add(el); out.push(el); }
+      }
+    } catch (e) {}
+  }
+  return out;
+}
+async function tryEnableChessComPremovesOnPage() {
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const textRe = /enable\s*premoves?/i;
+  const isControl = (el) => {
+    if (!el || (el.closest && el.closest('#cc-panel'))) return false;
+    const tag = el.tagName;
+    if (tag === 'INPUT') return el.type === 'checkbox' || el.getAttribute('role') === 'switch';
+    const cls = String(el.className && el.className.baseVal !== undefined ? el.className.baseVal : (el.className || ''));
+    return el.getAttribute('role') === 'switch' || el.getAttribute('role') === 'checkbox' ||
+      /switch|toggle|checkbox/i.test(cls);
+  };
+  const stateOf = (c) => {
+    if (c.tagName === 'INPUT') return !!c.checked;
+    if (c.getAttribute('aria-checked') != null) return c.getAttribute('aria-checked') === 'true';
+    if (c.getAttribute('aria-pressed') != null) return c.getAttribute('aria-pressed') === 'true';
+    const cls = String(c.className && c.className.baseVal !== undefined ? c.className.baseVal : (c.className || ''));
+    return /(^|[\s_-])(checked|enabled|on|active)([\s_-]|$)/i.test(cls);
+  };
+  const clickControl = (c) => {
+    try { c.scrollIntoView({ block: 'center' }); } catch (e) {}
+    try {
+      const r = c.getBoundingClientRect();
+      if (r && r.width && r.height) {
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+          firePointer(t, cx, cy, c, t.endsWith('down') ? 1 : 0);
+        }
+      }
+    } catch (e) {}
+    try { c.click(); } catch (e) {}
+  };
+  const all = deepQueryAll('label, li, tr, div, section, p, span, h1, h2, h3, h4, button, [class*="setting"], [class*="Setting"]');
+  const textEls = all.filter(el => !(el.closest && el.closest('#cc-panel')) &&
+    textRe.test(norm(el.textContent)) && norm(el.textContent).length <= 80);
+  // Deepest/shortest text node first: that is the actual label, not the page.
+  textEls.sort((a, b) => norm(a.textContent).length - norm(b.textContent).length);
+  for (const tx of textEls) {
+    let node = tx;
+    for (let up = 0; up < 5 && node; up++) {
+      let controls = [];
+      if (node.tagName === 'LABEL') {
+        const forId = node.getAttribute('for');
+        if (forId) {
+          const f = document.getElementById(forId);
+          if (f && isControl(f)) controls.push(f);
+        }
+      }
+      try {
+        controls = controls.concat([...node.querySelectorAll(
+          'input, [role="switch"], [role="checkbox"], button, [class*="switch"], [class*="toggle"], [class*="Switch"], [class*="Toggle"]'
+        )].filter(isControl));
+      } catch (e) {}
+      controls = controls.filter((c, i) => controls.indexOf(c) === i);
+      if (!controls.length) { node = node.parentElement; continue; }
+      for (const c of controls) {
+        if (stateOf(c)) return { status: 'already', label: norm(tx.textContent) };
+        clickControl(c);
+        for (let i = 0; i < 10; i++) {
+          await sleep(200);
+          if (stateOf(c)) return { status: 'enabled', label: norm(tx.textContent) };
+        }
+        // Clicked but the UI never reflects the state: do NOT click again
+        // (that could toggle it back off). Report and let the user verify.
+        return { status: 'clicked-unverified', label: norm(tx.textContent) };
+      }
+    }
+  }
+  return { status: textEls.length ? 'no-control' : 'not-found' };
+}
+async function runPremoveSetupHelper() {
+  if (!isChessComSettingsPage()) return;
+  const req = readPremoveSetupReq();
+  if (!req || !req.at || Date.now() - req.at > 120000) return;
+  let res = null;
+  for (let i = 0; i < 18; i++) {
+    await sleep(i === 0 ? 900 : 700);
+    const r = await tryEnableChessComPremovesOnPage();
+    res = r;
+    if (r.status === 'enabled' || r.status === 'already' || r.status === 'clicked-unverified') break;
+  }
+  if (!res) return;
+  writePremoveSetupRes(Object.assign({ at: Date.now(), page: location.pathname }, res));
+  try {
+    localStorage.setItem('cc-premove-setup-req', JSON.stringify(Object.assign({}, req, { doneAt: Date.now() })));
+  } catch (e) {}
+  if (res.status === 'enabled' || res.status === 'already') {
+    try { window.close(); } catch (e) {}
+  }
+}
+function syncPremoveSetupUI() {
+  const btn = document.getElementById('cc-premove-setup-btn');
+  if (!btn) return;
+  let res = null;
+  try { res = JSON.parse(localStorage.getItem('cc-premove-setup-res') || 'null'); } catch (e) {}
+  if (!res || !res.at) return;
+  if (res.status === 'enabled') {
+    btn.textContent = 'Chess.com premoves turned on ✓';
+    btn.disabled = true;
+  } else if (res.status === 'already') {
+    btn.textContent = 'Chess.com premoves already on ✓';
+    btn.disabled = true;
+  } else if (res.status === 'clicked-unverified') {
+    btn.textContent = 'Chess.com premoves switch clicked — please check it is on';
+  } else {
+    btn.textContent = 'Turn on Chess.com premoves (not found — enable it in Gameplay settings)';
+  }
 }
 
 /* ============================ RANK PUSH ============================ */
@@ -2623,10 +2946,16 @@ function startSearch() {
   sendEngineOptions(engine);
   engine.postMessage('position fen ' + fen);
   const searchClocks = (humanModeEnabled || brilliantModeEnabled) && S.mode === 'game' ? readClocks() : null;
+  // Human Mode opening moves (observed move history, first 16 plies) use a
+  // shorter verification search — a real player plays the opening from memory
+  // and the bot's first moves must not wait a full second of engine time on
+  // top of the human think beat.
+  const humanOpening = humanModeEnabled && S.mode === 'game' &&
+    !!(S.historyFromStart && S.uciHistory && S.uciHistory.length <= 16);
   const goCmd = buildGoCommand({ fast: fastModeEnabled, beast: beastModeEnabled,
     human: humanModeEnabled, brilliant: brilliantModeEnabled,
     mode: S.mode, autoplay: autoplayEnabled, depth: effectiveDepth(),
-    myTimeMs: searchClocks ? searchClocks.mineMs : null });
+    myTimeMs: searchClocks ? searchClocks.mineMs : null, opening: humanOpening });
   engine.postMessage(goCmd);
   console.log('[ChessCheat] Analyzing', fen, '|', goCmd);
 
@@ -3079,6 +3408,71 @@ function maybeHumanAutoEnd(now) {
 }
 
 /* ============================ POLLING LOOP ============================ */
+// State updates for a detected two-ply jump (our move + the opponent's instant
+// premove reply, or the opponent's move + our queued premove). Shared by the
+// live board handler and the settled-transient recovery in tick(). Castling
+// rights, en-passant square, pace, opening history, tilt and the opponent-move
+// card are all derived in move order.
+function applyDoublePlyState(dp, now, baseFen) {
+  const m1 = dp.first, m2 = dp.second;
+  S.preAmbiguousBoard = null; // clean two-ply read: transient chain over
+  S.turnConfirmed = true; S.turnSource = 'double-ply';
+  S.lastMoveHighlight = m2.uci; // latest move = the second ply
+  console.log('[ChessCheat] Double ply detected:', m1.uci, '+', m2.uci,
+    '— side to move stays', S.sideToMove, '(' + S.mode + ')');
+  // Castling rights and en-passant square are computed sequentially from the
+  // exact moves, so they stay correct even for a missed ply.
+  S.castleLost = mergeCastleLost(S.castleLost, dp.castleLost);
+  S.epSquare = dp.epSquare;
+  // Pace: process both plies in order. "us then them" ends with
+  // oppTurnStartedAt = 0 (our turn now); "them then us" leaves it at `now`
+  // (their turn starts again). A fast reply feeds a fast sample.
+  noteOpponentPace(m1.mover, now);
+  noteOpponentPace(m2.mover, now);
+  // Opening-book history keeps BOTH moves; >20 plies loses book claims.
+  if (S.historyFromStart) {
+    S.uciHistory.push(m1.uci, m2.uci);
+    if (S.uciHistory.length > 20) { S.uciHistory = []; S.historyFromStart = false; }
+  }
+  // A two-ply jump that includes an opponent move declines a pending draw.
+  if (m1.mover !== S.yourColor || m2.mover !== S.yourColor) {
+    if (S.humanDrawPending) { S.humanDrawPending = false; S.humanDeclinedDraw = true; }
+  }
+  // Human Mode form: only grade OUR move, and only when it was the first ply —
+  // the engine's last completed analysis (of the pre-jump clean position) is
+  // exactly the position we chose it from.
+  if (humanModeEnabled && m1.mover === S.yourColor) {
+    const prevAnalysis = (S.lastAnalysis && S.lastAnalysis.fenPart === baseFen) ? S.lastAnalysis : null;
+    const hp = prevAnalysis && prevAnalysis.humanPick ? prevAnalysis.humanPick : null;
+    const form = humanFormUpdate({ tilt: S.humanTilt || 0, streak: S.humanStreak || 0 },
+      { played: true, kind: hp ? hp.kind : null,
+        slipClass: hp ? hp.slipClass : null,
+        lossCp: hp && hp.lossCp != null ? hp.lossCp : null },
+      humanBandParams(humanElo));
+    S.humanTilt = form.tilt; S.humanStreak = form.streak;
+  }
+  // Badge: two plies cannot be graded from one search of the old position;
+  // the fresh analysis below judges the opponent's reply via S.oppLast.
+  S.lastPlayed = null; setMoveBadge(null);
+  if (m2.mover !== S.yourColor) {
+    const provisional = explainMove({
+      boardBefore: dp.boardAfterFirst, uci: m2.uci, pv: [m2.uci],
+      scoreWhiteBefore: null, scoreWhiteAfter: null, mover: m2.mover,
+      depth: effectiveDepth(),
+    });
+    S.oppLast = {
+      uci: m2.uci, label: provisional.label, mover: m2.mover,
+      boardBefore: dp.boardAfterFirst, points: provisional.points,
+      quality: 'Analysing why they played it…',
+      beforeScore: null, judged: false, resultFenPart: boardToFenPart(dp.boardAfterSecond),
+    };
+    renderOppLast();
+  } else {
+    S.oppLast = null;
+    const card = document.getElementById('cc-opp-last-card');
+    if (card) card.style.display = 'none';
+  }
+}
 function tick() {
   const boardEl = document.querySelector('wc-chess-board');
   if (!boardEl) return;
@@ -3118,30 +3512,41 @@ function tick() {
 
   if (fenPart !== S.fenPart) {
     const newBoard = parseBoard(fenPart);
-    const trans = S.board ? classifyBoardTransition(S.board, newBoard) : { type: 'new-position', changed: 64 };
+    // The previous snapshot may have been an animation transient (a piece
+    // mid-flight is absent from the DOM). Always diff against the last CLEAN
+    // board when one is remembered, so a move — or an opponent's premove reply
+    // landing during our own move's animation — is read from the real position
+    // instead of the transient snapshot.
+    const baseBoard = S.preAmbiguousBoard || S.board;
+    const baseFen = baseBoard ? boardToFenPart(baseBoard) : '';
+    const trans = baseBoard ? classifyBoardTransition(baseBoard, newBoard) : { type: 'new-position', changed: 64 };
     // Premove / very fast opponent: two plies can arrive between two polls of
-    // the board. The snapshot then contains moves by BOTH colours, so the
-    // single-move diff below would report only the furthest move (usually
-    // ours) and flip the turn to the opponent — which silently stopped
-    // autoplay and analysed the wrong side. Two plies bring the turn back to
-    // the same player, so the side to move simply stays as it was.
-    if (S.mode === 'game' && S.board && detectDoublePly(S.board, newBoard)) {
-      S.preAmbiguousBoard = null; // clean two-ply read: transient chain over
-      S.oppTurnStartedAt = 0; // two plies at once: no clean pace sample
-      S.turnConfirmed = true; S.turnSource = 'double-ply';
-      S.oppLast = null;
-      S.lastPlayed = null; setMoveBadge(null); // two plies: cannot grade one move
-      S.uciHistory = []; S.historyFromStart = false; S.lastMoveHighlight = null; // missed a ply: no book claims
-      S.epSquare = '-'; // two unobserved plies: en-passant square unknown
-      // Two plies include an opponent move: any pending draw offer was not
-      // accepted, so the next decision sees it as declined instead of hanging.
-      if (S.humanDrawPending) { S.humanDrawPending = false; S.humanDeclinedDraw = true; }
-      // A king/rook that left its home square in the skipped plies is gone for
-      // good: record the revocation from placement so it cannot come back.
-      S.castleLost = mergeCastleLost(S.castleLost, castleRightsMissing(newBoard));
-      const card = document.getElementById('cc-opp-last-card');
-      if (card) card.style.display = 'none';
-      console.log('[ChessCheat] Double ply detected (premove/fast reply) — side to move stays', S.sideToMove);
+    // the board. The snapshot then contains moves by BOTH colours, so a
+    // single-move diff would report only the furthest move (usually ours) and
+    // flip the turn to the opponent — silently stopping autoplay and analysing
+    // the wrong side. findDoublePly() is an exact legal 2-ply matcher (it works
+    // for capture + recapture, castling, en passant and promotion too, unlike
+    // the old colour heuristic) and runs in EVERY mode: games, puzzles and
+    // Puzzle Rush. Two plies bring the turn back to the same player, so the
+    // side to move simply stays as it was.
+    const doublePly = baseBoard
+      ? findDoublePly(baseBoard, newBoard, S.sideToMove, { castleLost: S.castleLost, epSquare: S.epSquare })
+      : null;
+    // Any observed board change resolves a pending Human premove: it fired
+    // with their move (possibly in the same double-ply snapshot), is still
+    // waiting as our next turn, or was cancelled because their move made it
+    // illegal. Either way the next position gets a fresh premove roll.
+    if (S.premove) {
+      const pm = S.premove;
+      const fired = doublePly
+        ? (doublePly.first.uci === pm.uci || doublePly.second.uci === pm.uci)
+        : (trans.type === 'move' && trans.diff.uci === pm.uci);
+      if (fired) console.log('[ChessCheat] Human premove executed:', pm.uci, '(' + pm.reason + ')');
+      S.premove = null;
+    }
+    S.premoveCheckedKey = '';
+    if (doublePly) {
+      applyDoublePlyState(doublePly, now, baseFen);
     } else if (trans.type === 'move') {
       S.preAmbiguousBoard = null; // clean diff: transient chain (if any) resolved
       const diff = trans.diff;
@@ -3151,9 +3556,9 @@ function tick() {
       console.log('[ChessCheat] Move detected:', diff.uci, 'by', diff.mover, '→ side to move', S.sideToMove);
       // Castling rights the board alone cannot know (a king/rook that moved
       // and came back home) + the en-passant square for the new position —
-      // S.board is still the PRE-move board here.
-      S.castleLost = mergeCastleLost(S.castleLost, castleRightsLostByMove(S.board, diff.uci));
-      S.epSquare = epSquareAfter(S.board, diff.uci);
+      // baseBoard is still the PRE-move clean board here.
+      S.castleLost = mergeCastleLost(S.castleLost, castleRightsLostByMove(baseBoard, diff.uci));
+      S.epSquare = epSquareAfter(baseBoard, diff.uci);
       noteOpponentPace(diff.mover, now);
       // Opening-book history: only trustworthy when this game was observed
       // from the start position (a mid-game attach never claims "Book").
@@ -3164,8 +3569,8 @@ function tick() {
       // Remember the move so the on-board quality badge can be graded as soon
       // as the engine finishes the position that this move created. The
       // pre-move eval is only valid if the last completed analysis was of
-      // THIS position (S.fenPart, not yet updated).
-      const prevAnalysis = (S.lastAnalysis && S.lastAnalysis.fenPart === S.fenPart)
+      // THIS position (the clean pre-move board, not yet updated).
+      const prevAnalysis = (S.lastAnalysis && S.lastAnalysis.fenPart === baseFen)
         ? S.lastAnalysis : null;
       const beforeScore = prevAnalysis ? prevAnalysis.scoreWhite : null;
       // Human Mode form: a bad move tilts the next few moves; good moves calm
@@ -3194,7 +3599,7 @@ function tick() {
       // the new position is analysed; the fresh badge replaces it once graded.
       setMoveBadge(null);
       S.lastPlayed = {
-        uci: diff.uci, mover: diff.mover, boardBefore: S.board,
+        uci: diff.uci, mover: diff.mover, boardBefore: baseBoard,
         beforeScore, wasBest: !!(prevAnalysis && prevAnalysis.engineBestMove === diff.uci),
         candidates: prevAnalysis ? (prevAnalysis.candidates || null) : null,
         beforeDepth: prevAnalysis ? (prevAnalysis.depth || 0) : 0,
@@ -3207,19 +3612,19 @@ function tick() {
       if (diff.mover !== S.yourColor) {
         // Opponent (or puzzle bot) just moved: explain WHY they played it.
         const provisional = explainMove({
-          boardBefore: S.board, uci: diff.uci, pv: [diff.uci],
+          boardBefore: baseBoard, uci: diff.uci, pv: [diff.uci],
           scoreWhiteBefore: beforeScore,
           scoreWhiteAfter: null, mover: diff.mover, depth: effectiveDepth(),
         });
         S.oppLast = {
           uci: diff.uci, label: provisional.label, mover: diff.mover,
-          boardBefore: S.board, points: provisional.points,
+          boardBefore: baseBoard, points: provisional.points,
           quality: 'Analysing why they played it…',
           beforeScore, judged: false, resultFenPart: fenPart,
         };
         renderOppLast();
       }
-    } else if (S.board && trans.type === 'new-position') {
+    } else if (baseBoard && trans.type === 'new-position') {
       // A brand-new position (next Puzzle Rush puzzle — same URL!, new
       // puzzle, new game/rematch), NOT a move. Never just alternate the turn
       // here (the old bug): re-derive everything for this position.
@@ -3341,8 +3746,20 @@ function tick() {
   // "plays one move, then searches the wrong side forever" failure: without
   // it, the kept side after a transient is simply wrong half the time.
   if (S.mode === 'game' && S.preAmbiguousBoard && S.board && now - S.lastChangeAt > 500) {
-    const settledDiff = diffBoards(S.preAmbiguousBoard, S.board);
     const cleanBoard = S.preAmbiguousBoard;
+    const cleanFen = boardToFenPart(cleanBoard);
+    // A premove reply can land while the animation was ambiguous: settle as a
+    // two-ply jump when the clean board explains two legal moves, otherwise as
+    // a normal single move.
+    const settledDouble = findDoublePly(cleanBoard, S.board, S.sideToMove,
+      { castleLost: S.castleLost, epSquare: S.epSquare });
+    if (settledDouble) {
+      applyDoublePlyState(settledDouble, now, cleanFen);
+      S.analysis = null;
+      S.needsAnalysis = true;
+      updateBadges();
+    } else {
+    const settledDiff = diffBoards(cleanBoard, S.board);
     S.preAmbiguousBoard = null;
     if (settledDiff) {
       S.sideToMove = oppColor(settledDiff.mover);
@@ -3357,7 +3774,7 @@ function tick() {
         if (S.uciHistory.length > 20) S.historyFromStart = false;
       }
       const prevSettled = (S.lastAnalysis &&
-        S.lastAnalysis.fenPart === boardToFenPart(cleanBoard)) ? S.lastAnalysis : null;
+        S.lastAnalysis.fenPart === cleanFen) ? S.lastAnalysis : null;
       S.lastPlayed = {
         uci: settledDiff.uci, mover: settledDiff.mover, boardBefore: cleanBoard,
         beforeScore: prevSettled ? prevSettled.scoreWhite : null,
@@ -3371,6 +3788,7 @@ function tick() {
       S.analysis = null;
       S.needsAnalysis = true;
       updateBadges();
+    }
     }
   }
 
@@ -3391,7 +3809,7 @@ function tick() {
   // exists and the turn is unconfirmed (e.g. after animation transients):
   // covered by !diffConfirmed + !searching above, it can no longer poison
   // an in-flight search, but it can un-stick a wrong kept side.
-  const diffConfirmed = S.turnConfirmed && S.turnSource === 'diff';
+  const diffConfirmed = S.turnConfirmed && (S.turnSource === 'diff' || S.turnSource === 'double-ply');
   if (S.mode === 'game' && !diffConfirmed && !S.searching && !S.startTimer &&
       now - S.lastChangeAt > 1500 && now - S.clockCheckAt > 2000) {
     S.clockCheckAt = now;
@@ -3412,7 +3830,10 @@ function tick() {
   if (humanModeEnabled && autoResignDrawEnabled) {
     humanEndBusy = maybeHumanAutoEnd(now) || S.humanAutoEnded;
   }
-  if (!humanEndBusy) maybeAutoplay();
+  if (!humanEndBusy) {
+    maybeHumanPremove(); // Human Mode: premove obvious replies while the opponent thinks
+    maybeAutoplay();
+  }
   checkRankPush();
   renderHighlightBoxes(); // keep the suggestion boxes glued to the board
   renderEvalRail();       // …and the eval rail sized to the board
@@ -3447,6 +3868,7 @@ async function startAnalysis() {
   S.analysis = null; S.lastAnalysis = null; S.oppLast = null;
   S.lastPlayed = null; setMoveBadge(null);
   S.lastAutoplayedKey = null; clearPlaySchedule(); S.playing = false; S.playingSince = 0; S.lastAutoplayFailAt = 0;
+  S.premove = null; S.premoveCheckedKey = '';
   S.preAmbiguousBoard = null;
   S.oppPaceMs = null;
   S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
@@ -3493,6 +3915,7 @@ function stopAnalysis() {
   clearTimeout(S.aliveWatchdog);
   clearTimeout(S.searchWatchdog);
   clearPlaySchedule();
+  S.premove = null; S.premoveCheckedKey = '';
   if (engine) { try { engine.terminate(); } catch (e) {} engine = null; }
   S.evalScore = null;
   renderEvalRail();
@@ -3544,6 +3967,9 @@ function setupPanelDrag(panel) {
 
 function initialize() {
   injectStyles();
+  // Running inside a Chess.com settings tab opened by the premove helper?
+  // Flip the site's "Enable Premoves" switch if requested, then close.
+  if (isChessComSettingsPage()) runPremoveSetupHelper();
   const existing = document.getElementById('cc-panel');
   if (existing) existing.remove();
   const panel = document.createElement('div');
@@ -3602,6 +4028,11 @@ function initialize() {
   const autoResignToggle = document.getElementById('cc-autoresign-toggle');
   const autoResignStatus = document.getElementById('cc-autoresign-status');
   const autoResignRow = document.getElementById('cc-autoresign-row');
+  const premoveToggle = document.getElementById('cc-premove-toggle');
+  const premoveStatus = document.getElementById('cc-premove-status');
+  const premoveRow = document.getElementById('cc-premove-row');
+  const premoveSetupRow = document.getElementById('cc-premove-setup-row');
+  const premoveSetupBtn = document.getElementById('cc-premove-setup-btn');
   const rankPushToggle = document.getElementById('cc-rankpush-toggle');
   const rankPushStatus = document.getElementById('cc-rankpush-status');
   const badgesToggle = document.getElementById('cc-move-badges-toggle');
@@ -3640,6 +4071,15 @@ function initialize() {
         : 'On — active when Human mode is on')
       : 'Off';
     if (autoResignRow) autoResignRow.classList.toggle('cc-disabled', !humanModeEnabled);
+    if (premoveToggle) premoveToggle.checked = humanPremoveEnabled;
+    if (premoveStatus) premoveStatus.textContent = humanPremoveEnabled
+      ? (humanModeEnabled
+        ? 'On — premoves obvious replies like a human'
+        : 'On — active when Human mode is on')
+      : 'Off';
+    if (premoveRow) premoveRow.classList.toggle('cc-disabled', !humanModeEnabled);
+    if (premoveSetupRow) premoveSetupRow.classList.toggle('cc-disabled', !humanModeEnabled);
+    syncPremoveSetupUI();
     if (rankPushToggle) rankPushToggle.checked = rankPushEnabled;
     if (rankPushStatus) rankPushStatus.textContent = rankPushEnabled
       ? 'On — new game in the same mode after each game'
@@ -3689,9 +4129,13 @@ function initialize() {
   if (humanToggle) humanToggle.addEventListener('change', (e) => {
     humanModeEnabled = e.target.checked;
     resetHumanAutoEndState(); // fresh auto-end state per Human session
+    S.premove = null; S.premoveCheckedKey = '';
     if (humanModeEnabled) {
       fastModeEnabled = false; beastModeEnabled = false; brilliantModeEnabled = false; // Human supersedes both
       if (!S.humanStyle) S.humanStyle = humanNewStyle();
+      // Premoves need Chess.com's own "Enable Premoves" setting on; open the
+      // settings helper once (auto rate-limited, fail-open) when autoplay is on.
+      if (humanPremoveEnabled && autoplayEnabled) requestChessComPremoveSetup(false);
     }
     saveSettings();
     syncFastUI();
@@ -3714,6 +4158,23 @@ function initialize() {
     if (!autoResignDrawEnabled) resetHumanAutoEndState();
     saveSettings();
     syncFastUI();
+  });
+
+  if (premoveToggle) premoveToggle.addEventListener('change', (e) => {
+    humanPremoveEnabled = e.target.checked;
+    if (!humanPremoveEnabled) { S.premove = null; S.premoveCheckedKey = ''; }
+    saveSettings();
+    syncFastUI();
+    if (humanPremoveEnabled && humanModeEnabled && autoplayEnabled) requestChessComPremoveSetup(false);
+  });
+
+  if (premoveSetupBtn) premoveSetupBtn.addEventListener('click', () => {
+    const ok = requestChessComPremoveSetup(true);
+    if (!ok) {
+      premoveSetupBtn.textContent = 'Popup blocked — open chess.com/settings/gameplay → Gameplay → Enable Premoves';
+    } else {
+      premoveSetupBtn.textContent = 'Opening Chess.com Gameplay settings…';
+    }
   });
 
   if (beastToggle) beastToggle.addEventListener('change', async (e) => {
@@ -3779,7 +4240,10 @@ function initialize() {
     autoplayStatus.textContent = autoplayEnabled
       ? (hackRunning ? 'On — watching for your turn' : 'On — will move for you once analysis starts')
       : 'Off';
-    if (autoplayEnabled) maybeAutoplay();
+    if (autoplayEnabled) {
+      maybeAutoplay();
+      if (humanModeEnabled && humanPremoveEnabled) requestChessComPremoveSetup(false);
+    }
   });
 
   if (rankPushToggle) rankPushToggle.addEventListener('change', (e) => {
@@ -3815,6 +4279,8 @@ function initialize() {
   // Rank Push runs on its own timer so tick() early-returns at game end
   // (new-position handling, promotion guard, …) can't starve it.
   setInterval(checkRankPush, 800);
+  // Pick up the result written by the settings tab that enabled premoves.
+  setInterval(syncPremoveSetupUI, 1500);
 
   // Auto-resume a remembered session (Rank Push clicks New Game → Chess.com
   // may reload the board page → fresh content script). Without this the
