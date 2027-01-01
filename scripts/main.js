@@ -620,23 +620,6 @@ function detectMode() {
   return 'game';
 }
 
-// Moving clock = that side to move (normal games only).
-function detectClockTurn(bottomColor) {
-  const clocks = Array.from(document.querySelectorAll('[class*="clock"]'))
-    .filter(el => /\d+:\d+/.test(el.textContent || '') && el.getBoundingClientRect().height > 0);
-  if (clocks.length < 2) return null;
-  clocks.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-  const pickActive = (el) => {
-    const hay = (el.className && el.className.baseVal !== undefined ? '' : String(el.className || '')) + ' ' +
-      (el.closest('[class*="active"],[class*="running"]') ? 'active' : '');
-    return /active|running/.test(hay);
-  };
-  const topEl = clocks[0], botEl = clocks[clocks.length - 1];
-  if (pickActive(botEl)) return bottomColor;
-  if (pickActive(topEl)) return oppColor(bottomColor);
-  return null;
-}
-
 // Parse a Chess.com clock readout ("9:41", "0:07.3", "1:02:03") to ms.
 function parseClockMs(text) {
   if (!text) return null;
@@ -653,19 +636,69 @@ function parseClockMs(text) {
   return null;
 }
 
-// Remaining time for both sides (top clock = opponent, bottom = us, matching
-// detectClockTurn's geometry). Either value may be null when unreadable —
-// e.g. puzzles/Rush have no paired clocks, in which case Human Mode simply
-// falls back to the mode-based think times.
-function readClocks() {
-  const clocks = Array.from(document.querySelectorAll('[class*="clock"]'))
-    .filter(el => /\d+:\d+/.test(el.textContent || '') && el.getBoundingClientRect().height > 0)
-    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-  if (clocks.length < 2) return { mineMs: null, oppMs: null };
-  return {
-    oppMs: parseClockMs(clocks[0].textContent),
-    mineMs: parseClockMs(clocks[clocks.length - 1].textContent),
+// Locate the two visible clock elements (top row = opponent, bottom row = us).
+// Current Chess.com boards render clocks as `.move-time-content` inside the
+// #player-top / #player-bottom rows (v6.3.2 live finding: there is no
+// [class*="clock"] element any more, so the old selector returned null and
+// clock-based Human timing never activated on timed games). Older
+// [class*="clock"] markup is still supported as a fallback.
+function readClockEls() {
+  const visible = (el) => {
+    if (!el) return false;
+    try { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; } catch (e) { return false; }
   };
+  const usable = (el) => visible(el) && /\d+:\d+/.test(el.textContent || '') && parseClockMs(el.textContent) != null;
+  const firstIn = (root) => {
+    if (!root) return null;
+    for (const sel of ['.move-time-content', '.move-time-time', '[class*="clock-clock"]', '[class*="clock-component"]', '[class*="clock"]']) {
+      for (const el of Array.from(root.querySelectorAll(sel))) if (usable(el)) return el;
+    }
+    return null;
+  };
+  const topRow = document.querySelector('#player-top, #board-layout-player-top, .board-layout-player-top');
+  const botRow = document.querySelector('#player-bottom, #board-layout-player-bottom, .board-layout-player-bottom');
+  const top = firstIn(topRow), bot = firstIn(botRow);
+  if (top && bot) return { top, bot };
+  const pairFrom = (selector) => {
+    const els = Array.from(document.querySelectorAll(selector)).filter(usable);
+    if (els.length < 2) return null;
+    els.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+    return { top: els[0], bot: els[els.length - 1] };
+  };
+  return pairFrom('.move-time-content') || pairFrom('[class*="clock"]');
+}
+
+// Moving clock = that side to move (normal games only).
+function detectClockTurn(bottomColor) {
+  const pair = readClockEls();
+  if (!pair) return null;
+  const active = (el) => {
+    let node = el;
+    for (let i = 0; i < 5 && node; i++, node = node.parentElement) {
+      const raw = node.className && node.className.baseVal !== undefined ? node.className.baseVal : (node.className || '');
+      const hay = String(raw) + ' ' + (node.getAttribute ? String(node.getAttribute('aria-label') || '') : '');
+      if (/active|running/i.test(hay) || /(^|[\s_-])turn([\s_-]|$)/i.test(hay)) return true;
+    }
+    return false;
+  };
+  const topA = active(pair.top), botA = active(pair.bot);
+  if (botA && !topA) return bottomColor;
+  if (topA && !botA) return oppColor(bottomColor);
+  return null;
+}
+
+// Remaining time for both sides (top clock = opponent, bottom = us, unless the
+// board is flipped so our colour sits at the top). Either value may be null
+// when unreadable — e.g. puzzles/Rush have no paired clocks, in which case
+// Human Mode falls back to the mode-based think times.
+function readClocks() {
+  const pair = readClockEls();
+  if (!pair) return { mineMs: null, oppMs: null };
+  const topMs = parseClockMs(pair.top.textContent);
+  const botMs = parseClockMs(pair.bot.textContent);
+  const swapped = !!(typeof S !== 'undefined' && S && S.mode === 'game' &&
+    S.yourColor && S.bottomColor && S.yourColor !== S.bottomColor);
+  return swapped ? { mineMs: topMs, oppMs: botMs } : { mineMs: botMs, oppMs: topMs };
 }
 
 // Parity of the move list: odd number of half-moves played => Black to move.
@@ -3190,15 +3223,17 @@ function finishAnalysis(bestMove) {
       const complexity = cps.length
         ? Math.min(1, Math.max(0, (cps.filter(cp => Math.abs(bestCpHere - cp) <= 50).length - 1) / 5))
         : 0.5;
-      // Time trouble makes humans sloppier: feed the picker's pressure term
-      // from the actual clocks when they can be read (same thresholds as the
-      // calibrated fit: <20s -> 1, <60s -> 0.6, <180s -> 0.3, else 0).
+      // Time trouble makes humans a little sloppier. v6.3.3: the old
+      // thresholds (<20s -> 1, <60s -> 0.6, <180s -> 0.3) kept a whole 1-minute
+      // game at pressure 0.6-1.0 and made Human mode look random. Pressure now
+      // only turns on in a genuine scramble (<40s -> 0.2, <20s -> 0.45,
+      // <10s -> 0.8) and is applied with gentle multipliers in humanPickMove.
       const clocksPick = readClocks();
       let timePressure = 0;
       if (clocksPick.mineMs != null) {
-        if (clocksPick.mineMs < 20000) timePressure = 1;
-        else if (clocksPick.mineMs < 60000) timePressure = 0.6;
-        else if (clocksPick.mineMs < 180000) timePressure = 0.3;
+        if (clocksPick.mineMs < 10000) timePressure = 0.8;
+        else if (clocksPick.mineMs < 20000) timePressure = 0.45;
+        else if (clocksPick.mineMs < 40000) timePressure = 0.2;
       }
       // Opening variety, natural-move priors and momentum all need the
       // observed move history and material balance (only trusted from move 1).

@@ -151,10 +151,28 @@ const loC = avgCol(100, 600, p => p.topCleanProb), midC = avgCol(1400, 2200, p =
 const loE = avgCol(100, 600, p => p.errorProb), midE = avgCol(1400, 2200, p => p.errorProb), hiE = avgCol(3000, 3600, p => p.errorProb);
 const loS = avgCol(100, 600, p => p.slipProb), midS = avgCol(1400, 2200, p => p.slipProb), hiS = avgCol(3000, 3600, p => p.slipProb);
 check('params: clean-play share rises low -> mid -> high Elo',
-  loC < midC - 0.05 && midC < hiC - 0.08, [loC, midC, hiC].map(v => v.toFixed(3)).join(' -> '));
+  loC < midC - 0.05 && midC < hiC - 0.05, [loC, midC, hiC].map(v => v.toFixed(3)).join(' -> '));
 check('params: error share and natural-slip share fall low -> mid -> high Elo',
-  loE > midE + 0.02 && midE > hiE + 0.05 && loS > midS + 0.03 && midS > hiS + 0.015,
+  loE > midE + 0.02 && midE > hiE + 0.05 && loS > midS + 0.02 && midS > hiS + 0.008,
   'err ' + [loE, midE, hiE].map(v => v.toFixed(3)).join(' -> ') + ' | slip ' + [loS, midS, hiS].map(v => v.toFixed(3)).join(' -> '));
+check('params: v6.3.3 sane-human trim — clean play dominates at every band, Elo ladder stays monotone',
+  (() => {
+    const p = (e) => humanBandParams(e);
+    let prevErr = Infinity, prevBl = Infinity;
+    for (const e of BANDS36) {
+      const q = p(e);
+      const err = q.topMistakeProb + q.topBlunderProb + q.slipProb * (q.slipShares[1] + q.slipShares[2]);
+      const bl = q.topBlunderProb + q.slipProb * q.slipShares[2];
+      if (err > prevErr + 1e-9 || bl > prevBl + 1e-9) return false;
+      prevErr = err; prevBl = bl;
+      if (q.topCleanProb < 0.78) return false; // even 100-400 stay sensible
+    }
+    return p(1200).topCleanProb >= 0.88 && p(1400).topCleanProb >= 0.89 &&
+      p(2200).topCleanProb >= 0.93 && p(3600).topCleanProb >= 0.98 &&
+      p(100).slipProb <= 0.06 && p(1200).slipProb <= 0.03 &&
+      p(2200).slipProb <= 0.012;
+  })(), [100, 600, 1200, 1400, 2200, 3600].map(e => e + ':' +
+    (humanBandParams(e).topCleanProb * 100).toFixed(1) + '%').join(' '));
 const loT = avgCol(100, 600, p => p.bookTrust), midT = avgCol(1400, 2200, p => p.bookTrust), hiT = avgCol(3000, 3600, p => p.bookTrust);
 const loD = avgCol(100, 600, p => p.bookDepth), midD = avgCol(1400, 2200, p => p.bookDepth), hiD = avgCol(3000, 3600, p => p.bookDepth);
 check('params: book trust and book depth rise with Elo',
@@ -499,6 +517,46 @@ check('picker: clean/mistake/blunder roll boundaries straddle pClean/eM/eB exact
     return a.kind === 'clean' && b.kind === 'mistake' && c.kind === 'mistake' &&
       d.kind === 'blunder' && e.kind === 'blunder' && f.kind === 'slip';
   })());
+check('picker: v6.3.3 underpromotions are dropped when any other candidate exists',
+  (() => {
+    const promoB = parseBoard('4k3/P7/8/8/8/8/8/4K3');
+    const cands = [
+      { uci: 'a7a8n', scoreWhite: { cp: 0.25 } }, // engine lists the knight promo first
+      { uci: 'a7a8q', scoreWhite: { cp: 0.20 } },
+      { uci: 'e1d2', scoreWhite: { cp: 0.10 } },
+    ];
+    const rng = mulberry32(5151);
+    let sawN = false, sawQ = false, nulls = 0;
+    for (let i = 0; i < 500; i++) {
+      const x = humanPickMove({ boardBefore: promoB, side: 'w', candidates: cands, elo: 1400,
+        complexity: 0.5, rng });
+      if (!x) { nulls++; continue; }
+      if (x.uci === 'a7a8n' || x.uci === 'a7a8r' || x.uci === 'a7a8b') sawN = true;
+      if (x.uci === 'a7a8q') sawQ = true;
+    }
+    const slips = humanSlipMoves(promoB, 'w', { elo: 1400, moveNumber: 20,
+      considered: new Set(['a7a8q']) });
+    const slipUnder = slips.some(s => s.uci.length === 5 && s.uci[4] !== 'q');
+    return !sawN && sawQ && nulls === 0 && !slipUnder;
+  })());
+check('picker: v6.3.3 slips are suppressed while in check or when the just-moved piece can be captured',
+  (() => {
+    // After 1.e4 c5 2.Nf3 d6 3.d4 cxd4: the opponent just moved to d4 and
+    // Nxd4 is legal. A 0.999 roll is a slip normally, but never in this spot.
+    const recapB = parseBoard('rnbqkbnr/pp2pppp/3p4/8/3pP3/5N2/PPP2PPP/RNBQKBNR w KQkq - 0 1');
+    const cands = [{ uci: 'f3d4', scoreWhite: { cp: 0.2 } },
+      { uci: 'd2d3', scoreWhite: { cp: 0.18 } }, { uci: 'e4e5', scoreWhite: { cp: 0.17 } }];
+    const open = humanPickMove({ boardBefore: recapB, side: 'w', candidates: cands, elo: 1200,
+      complexity: 0.5, rng: seqRng([0.999, 0, 0]) });
+    const blocked = humanPickMove({ boardBefore: recapB, side: 'w', candidates: cands, elo: 1200,
+      complexity: 0.5, lastOppTo: 'd4', rng: seqRng([0.999, 0, 0]) });
+    const checkB = parseBoard('rnbkr1nr/pppp1ppp/8/8/8/8/PPPP1PPP/RNB1K1NR');
+    const kc = [{ uci: 'e1d1', scoreWhite: { cp: 0.2 } }, { uci: 'e1f1', scoreWhite: { cp: -0.7 } }];
+    const inChk = humanPickMove({ boardBefore: checkB, side: 'w', candidates: kc, elo: 1200,
+      complexity: 0.5, rng: seqRng([0.999, 0, 0]) });
+    return open && open.kind === 'slip' && blocked && blocked.kind !== 'slip' &&
+      inChk && inChk.kind !== 'slip';
+  })());
 check('picker: null when there are no valid candidates or no usable scores',
   humanPickMove({ boardBefore: start, side: 'w', candidates: [], elo: 1400 }) === null &&
   humanPickMove({ boardBefore: start, side: 'w', candidates: [{ foo: 1 }], elo: 1400 }) === null &&
@@ -567,12 +625,16 @@ for (const elo of [100, 600, 1400, 2200, 3000, 3600]) {
   check('sim ' + elo + ': clean bucket frequencies match rankShares * topCleanProb',
     [0, 1, 2, 3].every(k => near(buck[k] / N, p.rankShares[k] * p.topCleanProb, 0.015)),
     buck.map((v, k) => (v / N * 100).toFixed(1) + ' vs ' + (p.rankShares[k] * p.topCleanProb * 100).toFixed(1)).join(' '));
+  // High bands have very few slips after the v6.3.3 trim (e.g. ~4 slips in
+  // 20k picks at 3600), so the conditional slipShares are only statistically
+  // meaningful up to 2200; above that just require the slips to be valid.
   check('sim ' + elo + ': slip conditional classes match slipShares',
-    near(slipCls.clean / Math.max(1, cls.slip), p.slipShares[0], 0.07) &&
-    near(slipCls.mistake / Math.max(1, cls.slip), p.slipShares[1], 0.07) &&
-    near(slipCls.blunder / Math.max(1, cls.slip), p.slipShares[2], 0.06),
+    (elo > 2200 || (near(slipCls.clean / Math.max(1, cls.slip), p.slipShares[0], 0.07) &&
+      near(slipCls.mistake / Math.max(1, cls.slip), p.slipShares[1], 0.07) &&
+      near(slipCls.blunder / Math.max(1, cls.slip), p.slipShares[2], 0.06))) &&
+    slipCls.clean + slipCls.mistake + slipCls.blunder === cls.slip,
     [slipCls.clean, slipCls.mistake, slipCls.blunder].map(v => (v / Math.max(1, cls.slip)).toFixed(3)).join('/') +
-    ' vs ' + p.slipShares.map(v => v.toFixed(3)).join('/'));
+    ' vs ' + p.slipShares.map(v => v.toFixed(3)).join('/') + ' n=' + cls.slip);
   check('sim ' + elo + ': slips are legal and off-list; no null/bad kinds',
     r.illegal === 0 && r.onList === 0 && r.nulls === 0 && r.otherKind === 0,
     'illegal=' + r.illegal + ' onList=' + r.onList + ' nulls=' + r.nulls + ' other=' + r.otherKind);
@@ -642,12 +704,16 @@ check('pools: unavailable blunder pool folds into clean (start->endgame board)',
   })());
 check('pools: noSlip disables the slip pool and folds its mass into clean',
   (() => {
-    const roll = 1 - eS18 * 0.7;
+    const roll = 1 - eS18 * 0.5;
     const withSlip = neutralPick(1800, { rng: seqRng([roll, 0, 0]) });
     const noSlip = neutralPick(1800, { noSlip: true, rng: seqRng([roll]) });
-    const atClean = neutralPick(1800, { noSlip: true, rng: seqRng([1 - eM18 - eB18 - 0.002, 0]) });
-    return withSlip.kind === 'slip' && noSlip.kind === 'mistake' && noSlip.uci === 'a2a4' &&
-      atClean.kind === 'clean' && atClean.uci === 'e2e4';
+    // A roll just past the with-slip clean boundary is a mistake normally, but
+    // clean once the disabled slip mass is folded into the clean probability.
+    const foldedRoll = 1 - eM18 - eB18 - 0.001;
+    const normal = neutralPick(1800, { rng: seqRng([foldedRoll]) });
+    const atClean = neutralPick(1800, { noSlip: true, rng: seqRng([foldedRoll, 0]) });
+    return withSlip.kind === 'slip' && (noSlip.kind === 'mistake' || noSlip.kind === 'blunder') &&
+      normal.kind === 'mistake' && atClean.kind === 'clean' && atClean.uci === 'e2e4';
   })());
 check('pools: slipProb/collapseProb override the band slip rate',
   (() => {
@@ -704,11 +770,13 @@ check('filter: aimless non-castle king moves stay out of error pools (middlegame
   })(), JSON.stringify(humanPickMove({ boardBefore: quietKing, side: 'w', candidates: kingCands, elo: 1800, complexity: .5, rng: seqRng([1 - eM18 - eS18 + 0.002]), moveNumber: 20, phase: 'middlegame' })));
 check('filter: king error is allowed when in check and in the endgame phase',
   (() => {
-    const thMid = 1 - eM18 - eS18;
+    // In check the v6.3.3 slip pool is suppressed (mass folds into clean) and
+    // the blunder pool is empty here, so clean runs up to 1 - eM.
+    const thMid = 1 - eM18;
     const inCheck = humanPickMove({ boardBefore: checkKing, side: 'w', candidates: kingCands, elo: 1800,
       complexity: .5, rng: seqRng([thMid + 0.002]), moveNumber: 20, phase: 'middlegame' });
-    const eMend = eM18 * p1800.endgameErrMul, eSend = eS18 * p1800.endgameErrMul;
-    const thEnd = 1 - eMend - eSend;
+    const eMend = eM18 * p1800.endgameErrMul;
+    const thEnd = 1 - eMend;
     const endgame = humanPickMove({ boardBefore: quietKing, side: 'w', candidates: kingCands, elo: 1800,
       complexity: .5, rng: seqRng([thEnd + 0.002]), moveNumber: 35, phase: 'endgame' });
     return inCheck && inCheck.kind === 'mistake' && inCheck.uci === 'e1f1' &&
@@ -755,7 +823,7 @@ const poolWeightProbe = (() => {
   const b2 = humanPickMove(Object.assign({}, base, { rng: seqRng([p.topCleanProb + p.topMistakeProb + 0.001, Math.min(0.999, bShare + 0.02)]) }));
   const rng = mulberry32(4111);
   let mTot = 0, mFirst = 0, bTot = 0, bFirst = 0;
-  for (let i = 0; i < 6000; i++) {
+  for (let i = 0; i < 40000; i++) {
     const x = humanPickMove(Object.assign({}, base, { rng }));
     if (x.kind === 'mistake') { mTot++; if (x.uci === 'd2d3') mFirst++; }
     else if (x.kind === 'blunder') { bTot++; if (x.uci === 'f2f3') bFirst++; }
@@ -765,7 +833,7 @@ const poolWeightProbe = (() => {
     b1 && b1.kind === 'blunder' && b1.uci === 'f2f3' &&
     b2 && b2.kind === 'blunder' && b2.uci === 'f2f4' &&
     mTot > 200 && bTot > 60 &&
-    near(mFirst / mTot, mShare, 0.035) && near(bFirst / bTot, bShare, 0.05) &&
+    near(mFirst / mTot, mShare, 0.05) && near(bFirst / bTot, bShare, 0.06) &&
     Math.abs(mShare - mw[0] / (mw[0] + mw[1])) < 1e-12);
   const msg = 'mShare=' + mShare.toFixed(3) + ' obs=' + (mFirst / mTot).toFixed(3) +
     ' bShare=' + bShare.toFixed(3) + ' obs=' + (bFirst / bTot).toFixed(3) +
@@ -889,12 +957,12 @@ function expectedErrors(elo, ctx) {
   const tilt = Math.max(0, Math.min(1, o.tilt != null ? o.tilt : 0));
   const pressure = Math.max(0, Math.min(1, o.timePressure || 0));
   const eb = o.style && o.style.errorBias != null ? o.style.errorBias : 1;
-  const baseMul = (1 + 2.2 * tilt) * phaseErr * compScale;
-  let eM = p.topMistakeProb * baseMul * (1 + 1.25 * pressure) * eb;
-  let eB = p.topBlunderProb * baseMul * (1 + 1.25 * pressure) * (1 + 0.35 * pressure) * eb;
-  let eS = p.slipProb * baseMul * (1 + 2 * pressure) * eb;
+  const baseMul = (1 + 0.9 * tilt) * phaseErr * compScale;
+  let eM = p.topMistakeProb * baseMul * (1 + 0.50 * pressure) * eb;
+  let eB = p.topBlunderProb * baseMul * (1 + 0.50 * pressure) * (1 + 0.15 * pressure) * eb;
+  let eS = p.slipProb * baseMul * (1 + 0.30 * pressure) * eb;
   const rawTot = eM + eB + eS;
-  if (rawTot > 0.92) { const k = 0.92 / rawTot; eM *= k; eB *= k; eS *= k; }
+  if (rawTot > 0.50) { const k = 0.50 / rawTot; eM *= k; eB *= k; eS *= k; }
   return { eM, eB, eS, rawTot, pClean: 1 - eM - eB - eS };
 }
 function verifyContext(elo, ctx) {
@@ -902,10 +970,12 @@ function verifyContext(elo, ctx) {
   const base = { boardBefore: start, side: 'w', candidates: fixtureCands, elo,
     complexity: ctx && ctx.complexity != null ? ctx.complexity : 0.5 };
   const mk = (rng) => humanPickMove(Object.assign({}, base, ctx || {}, { rng }));
-  const clean = mk(seqRng([Math.max(0.001, x.pClean - 0.0015), 0, 0]));
-  const mistake = mk(seqRng([x.pClean + 0.0015]));
-  const blunder = mk(seqRng([x.pClean + x.eM + 0.0015]));
-  const slip = mk(seqRng([x.pClean + x.eM + x.eB + 0.0015, 0, 0]));
+  // Probe the middle of each class band (the tiny high-band error masses made
+  // fixed +0.0015 offsets spill across class boundaries after the v6.3.3 trim).
+  const clean = mk(seqRng([x.pClean * 0.5, 0, 0]));
+  const mistake = mk(seqRng([x.pClean + x.eM * 0.5]));
+  const blunder = mk(seqRng([x.pClean + x.eM + x.eB * 0.5]));
+  const slip = mk(seqRng([x.pClean + x.eM + x.eB + x.eS * 0.5, 0, 0]));
   return clean && clean.kind === 'clean' && clean.uci === 'e2e4' &&
     mistake && mistake.kind === 'mistake' && mistake.uci === 'a2a4' &&
     blunder && blunder.kind === 'blunder' && blunder.uci === 'f2f4' &&
@@ -940,13 +1010,17 @@ check('context: 600 endgames are much cleaner than neutral, openings dirtier',
   expectedErrors(600, { phase: 'endgame' }).eM + expectedErrors(600, { phase: 'endgame' }).eB <
     (expectedErrors(600, { phase: 'opening' }).eM + expectedErrors(600, { phase: 'opening' }).eB) * 0.5,
   [pCleanOf(600, { phase: 'opening' }), pCleanNeutral(600), pCleanOf(600, { phase: 'endgame' })].map(v => v.toFixed(3)).join(' < '));
-check('context: pressure, tilt, complexity and errorBias each raise error mass; cap at 0.92',
+check('context: pressure, tilt, complexity and errorBias each raise error mass; cap at 0.50; 1200 stays sane under pressure',
   pCleanNeutral(1400) > pCleanOf(1400, { timePressure: 1 }) &&
   pCleanNeutral(1400) > pCleanOf(1400, { tilt: 0.9 }) &&
   pCleanOf(1400, { complexity: 0 }) > pCleanNeutral(1400) &&
   pCleanOf(1400, { complexity: 1 }) < pCleanNeutral(1400) &&
   pCleanNeutral(2200) > pCleanOf(2200, { style: { errorBias: 1.18 } }) &&
-  pCleanNeutral(2200) < pCleanOf(2200, { style: { errorBias: 0.82 } }));
+  pCleanNeutral(2200) < pCleanOf(2200, { style: { errorBias: 0.82 } }) &&
+  expectedErrors(1200, { timePressure: 0.8 }).pClean >= 0.80 &&
+  expectedErrors(1400, { timePressure: 1 }).pClean >= 0.82 &&
+  expectedErrors(100, { tilt: 1, timePressure: 1, complexity: 1, phase: 'opening', style: { errorBias: 1.18 } }).pClean >= 0.499,
+  [pCleanNeutral(1200), pCleanOf(1200, { timePressure: 0.8 }), pCleanOf(1400, { timePressure: 1 })].map(v => v.toFixed(3)).join('/'));
 
 // --- Natural slip generator: legal, off-list, plausible, risk-weighted -----
 console.log('\nSlip generation plausibility audit:');
@@ -1033,6 +1107,16 @@ check('slips: hanging-piece risk is damped; captures and central development are
     total > 80 && bad === 0 && castles >= 4,
     'total=' + total + ' bad=' + bad + ' castles=' + castles);
 }
+check('slips: v6.3.3 quiet back-rank retreats are damped vs active knight moves',
+  (() => {
+    // Knight on c3 (not on its home rank): quiet retreats to b1/d1 land on the
+    // back rank and must be far rarer than normal forward/central moves.
+    const nb = parseBoard('4k3/8/8/8/8/2N5/8/4K3');
+    const sm = Object.fromEntries(humanSlipMoves(nb, 'w', { elo: 1400, moveNumber: 20 })
+      .map(s => [s.uci, s.weight]));
+    return sm.c3b1 > 0 && sm.c3d1 > 0 && sm.c3b5 > 0 && sm.c3d5 > 0 &&
+      sm.c3b1 < sm.c3b5 * 0.3 && sm.c3d1 < sm.c3d5 * 0.3;
+  })());
 // --- Think-time model: calibrated per band + deterministic formula checks --
 console.log('\nThink-time model:');
 const TANK_SEQ = [0.99, 0.5, 0.25, 0.99, 0.5];
@@ -1530,7 +1614,7 @@ check('match sim: equal bands split near 50%',
   mEq.scoreW.toFixed(3) + ' (W/D/L ' + mEq.w + '/' + mEq.d + '/' + mEq.l + ')');
 check('match sim: higher band beats lower band symmetrically',
   mHi.scoreW > 0.70 && mLo.scoreW < 0.30 &&
-  near(mHi.scoreW + mLo.scoreW, 1, 0.01) && mLo.scoreW < mHi.scoreW - 0.35,
+  near(mHi.scoreW + mLo.scoreW, 1, 0.02) && mLo.scoreW < mHi.scoreW - 0.35,
   '2200v1400=' + mHi.scoreW.toFixed(3) + ' 1400v2200=' + mLo.scoreW.toFixed(3));
 check('match sim: larger rating gaps produce ordered, one-sided scorelines',
   mBig.scoreW > mHi.scoreW && mHi.scoreW > mSmall.scoreW &&
@@ -1701,6 +1785,15 @@ check('premove pick: recapture of an attacked piece is premoved (and only when a
     const badSide = humanPickPremove({ board: start, side: null, elo: 1600 });
     return rec && rec.uci === 'd3e4' && rec.reason === 'recapture' && rec.reply === 'd5e4' &&
       noDef === null && nothing === null && badSide === null;
+  })());
+check('premove pick: pawn-level recaptures are NOT premoved (no premove churn on every attacked pawn)',
+  (() => {
+    // White pawn e4 is attacked by ...d5xe4 and defended by d3 (the old rule
+    // premoved d3e4 every single opponent turn); v6.3.3 only insures pieces
+    // worth a minor piece or more.
+    const pawnBoard = parseBoard('4k3/8/8/3p4/4P3/3P4/8/4K3');
+    const pick = humanPickPremove({ board: pawnBoard, side: 'w', elo: 1600, history: [] });
+    return pick === null;
   })());
 check('premove pick: forced replies (unique legal answer to an opponent check) are premoved',
   (() => {

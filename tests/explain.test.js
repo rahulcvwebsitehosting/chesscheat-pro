@@ -979,7 +979,7 @@ check('context: calibrated phase multipliers separate low-band endgames and mid-
 
 // --- Human-ness helpers: book variety, natural-move priors, tilt, style ---
 check('human params: top-clean share is higher and top error share lower at 2200 than 600',
-  hp2200.topCleanProb > hp600.topCleanProb + 0.15 &&
+  hp2200.topCleanProb > hp600.topCleanProb + 0.08 &&
   hp2200.errorProb < hp600.errorProb * 0.75 &&
   hp2200.slipProb < hp600.slipProb * 0.6,
   [hp600.topCleanProb, hp2200.topCleanProb, hp600.errorProb, hp2200.errorProb].map(v => v.toFixed(3)).join(' / '));
@@ -1276,10 +1276,18 @@ check('promotion picker: selects .promotion-piece options (live Chess.com picker
   /\[class\*="promotion-piece"\]/.test(mainSrcForPromo) &&
   /function promoChoiceElements/.test(mainSrcForPromo) &&
   /promoPickerOpen\(\)/.test(mainSrcForPromo));
+check('clock reader: supports current Chess.com .move-time-content clock rows (plus legacy [class*=clock])',
+  /\.move-time-content/.test(mainSrcForPromo) && /#player-top/.test(mainSrcForPromo) &&
+  /#player-bottom/.test(mainSrcForPromo) && /\[class\*="clock"\]/.test(mainSrcForPromo) &&
+  /function readClockEls\(\)/.test(mainSrcForPromo) && /function readClocks\(\)/.test(mainSrcForPromo));
+check('time pressure: v6.3.3 scramble thresholds are gentle (no whole-game pressure in bullet)',
+  /clocksPick\.mineMs < 10000\) timePressure = 0\.8/.test(mainSrcForPromo) &&
+  /clocksPick\.mineMs < 20000\) timePressure = 0\.45/.test(mainSrcForPromo) &&
+  /clocksPick\.mineMs < 40000\) timePressure = 0\.2/.test(mainSrcForPromo));
 check('page bridge: manifest declares the MAIN-world document_start content script',
   (() => {
     const man = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
-    return man.version === '6.3.2' && Array.isArray(man.content_scripts) &&
+    return man.version === '6.3.3' && Array.isArray(man.content_scripts) &&
       man.content_scripts.some(cs => cs.world === 'MAIN' && cs.run_at === 'document_start' &&
         Array.isArray(cs.js) && cs.js.includes('scripts/page-bridge.js'));
   })());
