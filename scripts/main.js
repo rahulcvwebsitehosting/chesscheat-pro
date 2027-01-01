@@ -115,6 +115,7 @@ const S = {
   premoveCheckedKey: '',  // opponent-turn key already rolled/chosen for a premove
   premoveSent: null,      // last premove drag sent {uci, baseFen, at} — visual-echo guard
   premoveVisualFen: '',   // DOM FEN currently showing that premove's visual relocation
+  bridgeHistoryLen: null, // MAIN-world bridge: last seen history length (exact ply count)
   humanTilt: 0,           // 0..1 Human Mode "form": rises after a blunder (see humanFormUpdate)
   humanStreak: 0,         // consecutive Human Mode bad moves (feeds humanFormUpdate)
   humanStyle: null,       // per-game Human Mode personality (humanNewStyle)
@@ -498,13 +499,30 @@ function isValidFenPart(fenPart) {
   }) && /[Kk]/.test(fenPart);
 }
 
-// Full FEN from Chess.com's own game controller when the page exposes it
-// (`wc-chess-board.game.getFEN()`). Content scripts run in an isolated world,
-// so this can legitimately be unavailable — resolveFenExtras() falls back to
-// castling rights inferred from piece placement + tracked move revocation and
-// the en-passant square from the last observed double push. Anything read here
-// is still validated against the DOM board before use.
+// Authoritative game state published by the MAIN-world bridge
+// (scripts/page-bridge.js) on <html data-cc-game>. Content scripts run in an
+// isolated world and cannot touch `wc-chess-board.game`, so the bridge reads
+// the game controller's own getFEN()/getLastMove()/getHistorySANs() and
+// publishes it as JSON. parsePageBridge() validates version, freshness and FEN
+// so a missing/stale/corrupt attribute simply falls back to DOM reading.
+function readPageBridgeState() {
+  try {
+    const root = document.documentElement;
+    if (!root || !root.getAttribute) return null;
+    return parsePageBridge(root.getAttribute('data-cc-game'), Date.now());
+  } catch (e) { return null; }
+}
+
+// Full FEN from Chess.com's own game controller. In game mode the MAIN-world
+// bridge exposes the controller's getFEN() (including exact castling rights
+// and en-passant square); the direct el.game path is kept as a fallback.
+// resolveFenExtras() still checks that the FEN's board+side match the position
+// being searched, so a stale probe can never inject wrong rights.
 function readPageFullFen() {
+  try {
+    const bridge = readPageBridgeState();
+    if (bridge && bridge.fen) return bridge.fen;
+  } catch (e) {}
   try {
     const el = document.querySelector('wc-chess-board');
     if (!el) return null;
@@ -519,6 +537,42 @@ function readPageFullFen() {
     }
   } catch (e) {}
   return null;
+}
+
+// Clean live board placement FEN: in game mode the bridge's authoritative
+// game FEN wins when available (it never shows an animation transient or a
+// premove's visual relocation); otherwise read the DOM board as before.
+function liveBoardFen() {
+  if (S.mode === 'game') {
+    const b = readPageBridgeState();
+    if (b && b.boardFen) return b.boardFen;
+  }
+  return getFenString();
+}
+
+// Castling rights already forfeited according to the bridge's exact FEN
+// castling field, expressed as the "lost" subset of KQkq used by this file's
+// inferred-rights helpers. Rights are never regained during a game, so every
+// placement-permitted right missing from the bridge field is recorded as lost.
+function bridgeCastleLost(board, castling) {
+  const placed = castlingField(board, '');
+  const have = String(castling || '');
+  let lost = '';
+  for (const ch of placed) if (have.indexOf(ch) < 0) lost += ch;
+  return lost;
+}
+
+// Anchor tracked position state to the bridge's authoritative snapshot: side
+// to move, castling rights, en-passant square and ply count all come from the
+// same getFEN() read as the board placement, so a missed DOM update, animation
+// transient or premove visual echo can never leave the turn stuck.
+function applyBridgeAnchor(bridge, board) {
+  if (!bridge || !board) return;
+  S.sideToMove = bridge.turn;
+  S.turnConfirmed = true; S.turnSource = 'bridge';
+  S.castleLost = bridgeCastleLost(board, bridge.castling);
+  S.epSquare = bridge.ep;
+  S.bridgeHistoryLen = bridge.historyLen;
 }
 
 /* ============================ TURN / MODE DETECTION ============================ */
@@ -847,9 +901,9 @@ function createPanelHTML() {
       <div class="cc-autoplay" id="cc-premove-row">
         <span class="cc-ap-text">
           <span class="cc-ap-label">Human premoves</span>
-          <span class="cc-ap-status" id="cc-premove-status">${humanPremoveEnabled ? 'On — premoves obvious replies like a human' : 'Off'}</span>
+          <span class="cc-ap-status" id="cc-premove-status">${humanPremoveEnabled ? 'On — premoves only forced replies' : 'Off'}</span>
         </span>
-        <label class="cc-switch" title="Human mode: while the opponent thinks, premove obvious replies (recaptures, book/PV moves that are legal after every likely opponent reply) at the real corpus premove rate for your Elo">
+        <label class="cc-switch" title="Human mode: while the opponent thinks, premove only forced/obvious replies — recaptures, unique forced replies and guaranteed mate-in-1. Speculative book/PV guesses are never premoved.">
           <input type="checkbox" id="cc-premove-toggle" ${humanPremoveEnabled ? 'checked' : ''}>
           <span class="track"></span>
         </label>
@@ -1571,20 +1625,35 @@ async function clickMove(uci, kind) {
 //    clicking random board pieces is how the old code "bugged out".
 function promoPickerOpen() {
   const sel = '[class*="promot"], [class*="Promotion"], [class*="promo"], [data-cy*="promot"], [data-testid*="promot"]';
-  if (document.querySelector(sel)) return true;
+  // Chess.com keeps a hidden `.promotion-window` (display:none, 0x0) in the
+  // board DOM even when no picker is open — only a visibly laid-out picker
+  // counts, otherwise the retry/backoff logic thinks a picker is always open.
+  const visible = (el) => {
+    if (!el) return false;
+    try { const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return true; } catch (e) {}
+    try {
+      const cs = getComputedStyle(el);
+      return cs.display !== 'none' && cs.visibility !== 'hidden';
+    } catch (e) { return false; }
+  };
+  for (const el of document.querySelectorAll(sel)) if (visible(el)) return true;
   for (const el of document.querySelectorAll('wc-chess-board, [class*="promot"], [class*="Promotion"]')) {
-    if (el.shadowRoot && el.shadowRoot.querySelector(sel)) return true;
+    if (el.shadowRoot) for (const x of el.shadowRoot.querySelectorAll(sel)) if (visible(x)) return true;
   }
   return false;
 }
 // Collect promotion-picker options from light DOM and open shadow roots.
-// Chess.com has shipped several picker designs (.piece.wq, data-piece-type,
-// data-cy="promotion-queen", aria-label="Queen", centered button modals, ...).
+// Chess.com has shipped several picker designs: the live board renders the
+// choices as `<div class="promotion-piece wq|wr|wb|wn">` inside
+// `.promotion-window` (v6.3.2 fix — these are NOT `.piece` elements, so the
+// old `.piece[class*="wq"]` selector never matched, leaving the picker open
+// and autoplay stuck on every promotion), plus .piece.wq, data-piece-type,
+// data-cy="promotion-queen", aria-label="Queen", centered button modals, ...
 function promoChoiceElements() {
   const out = [], seen = new Set();
   const sels = [
     '[data-piece-type]', '[data-cy*="promot"]', '[data-testid*="promot"]',
-    '.promo-choice', '.promotion-choice',
+    '.promo-choice', '.promotion-choice', '[class*="promotion-piece"]',
     '[class*="promot"] button, [class*="Promotion"] button, [class*="promo"] button',
     '[class*="promot"] [role="button"], [class*="Promotion"] [role="button"]',
     '.piece[class*="wq"], .piece[class*="bq"], .piece[class*="wr"], .piece[class*="br"]',
@@ -1658,9 +1727,14 @@ async function tryPromotionPicker(uci, prePieces, expectedFen) {
       } catch (e) {}
       for (let v = 0; v < 10; v++) {
         await sleep(80);
-        const now = getFenString();
+        const now = liveBoardFen();
         if (expectedFen ? now === expectedFen : now !== (S.fenPart || '')) return true;
       }
+    } else {
+      // No picker option is visible: give an animating picker a few beats to
+      // appear, then bail out quickly so the caller can retry with the next
+      // input method instead of spinning for 3+ seconds.
+      if (i >= 6 && !promoPickerOpen()) return false;
     }
     await sleep(75);
   }
@@ -1717,7 +1791,7 @@ async function waitBoardOutcome(startFen, expectedFen, timeoutMs, ctx) {
     (!!f && f !== startFen && followedByOpponentReply(expectedFromCtx, ourMover, f));
   while (Date.now() < deadline) {
     await sleep(90);
-    const nowFen = getFenString();
+    const nowFen = liveBoardFen();
     if (isPlayedFen(nowFen)) return 'played';
     if (nowFen === startFen) { lastFen = null; stable = 0; continue; }
     if (nowFen === expectedFen && expectedFen) return 'played';
@@ -1779,14 +1853,18 @@ async function playBestMove(uci) {
       : 'Playing ' + uci.slice(0, 2) + '→' + uci.slice(2, 4) + '…';
     console.log('[ChessCheat] Autoplay:', uci, castle ? '(castle)' : '', uci[4] ? '(promote=' + uci[4] + ')' : '');
     let outcome = 'none';
-    // Promotions need the picker click to land: try click-to-move first.
+    // Promotions need the picker click to land: click-to-move with BOTH
+    // pointer + mouse events is the strategy that works on the live board
+    // (mouse-only events never select a piece on current Chess.com and used to
+    // waste ~6s before the next strategy succeeded). Drag and pointer-only
+    // remain as fallbacks.
     const strategies = uci[4]
-      ? [['click', 'mouse'], ['click', 'both'], ['drag', 'both'], ['drag', 'mouse'], ['click', 'pointer']]
+      ? [['click', 'both'], ['drag', 'both'], ['click', 'pointer'], ['click', 'mouse'], ['drag', 'mouse']]
       : AUTOPLAY_STRATEGIES;
     for (let i = 0; i < strategies.length; i++) {
       // Never fire more input once the board has left the start position —
       // the previous attempt (or the site) already applied something.
-      const before = getFenString();
+      const before = liveBoardFen();
       if (before !== startFen && !promoPickerOpen()) {
         const settled = await waitBoardOutcome(startFen, expectedFen, 900, outcomeCtx);
         outcome = settled === 'played' ? 'played' : 'wrong';
@@ -1911,6 +1989,7 @@ function maybeAutoplay() {
   }
   let delay = S.mode === 'puzzle-rush' ? 150 : S.mode === 'puzzle' ? 250 : 800;
   let humanModelDelay = 0;
+  let humanFastClockNow = false;
   if (brilliantModeEnabled && S.mode === 'game') {
     // Turbo attacking tempo: short calculation beat so moves come quickly.
     delay = 90 + Math.round(Math.random() * 140);
@@ -1966,6 +2045,7 @@ function maybeAutoplay() {
       (hp.kind === 'slip' && hp.slipClass === 'blunder') ||
       (hp.lossCp != null && hp.lossCp >= 200)));
     const clocksNow = readClocks();
+    humanFastClockNow = clocksNow.mineMs != null && clocksNow.mineMs <= 75000;
     delay = humanThinkDelayMs({
       elo: humanElo, mode: S.mode, complexity, isCapture, isCheck, isRecapture,
       isBook: !!(bookW && bookW[uci]), isFirstMove, moveNumber, isCritical,
@@ -1986,14 +2066,15 @@ function maybeAutoplay() {
   // Belt-and-suspenders clamp: the think delay can never stall autoplay for
   // long, whatever a future caller passes in.
   delay = Number.isFinite(delay) ? Math.max(60, Math.min(delay, 8000)) : 800;
-  // Human thinking already started when the position appeared: the engine
-  // search that produced this move took real time while the board sat there,
-  // and humans count that as thinking too. Wait only the REMAINING beat so
-  // total latency ≈ max(analysis time, human think delay) rather than their
-  // sum — a reflex move fires the moment the analysis lands, and a 4s tank
-  // still takes 4s in total instead of 4s on top of a 1s search.
+  // Human thinking must be VISIBLE: v6.3.2 compressed the timing model to 0.5x
+  // and credited the whole engine search as thinking, which made Human mode
+  // play as fast as Fast mode. Now the band's calibrated think beat is waited
+  // in full in normal games after the move is known (Human clearly thinks
+  // longer than Fast/Beast), while on fast controls (<= 75s on the clock) the
+  // time already spent in the engine search still counts so the bot never
+  // burns its clock on top of the search.
   let wait = delay;
-  if (humanModelDelay > 0) {
+  if (humanModelDelay > 0 && humanFastClockNow) {
     const elapsed = Math.max(0, Date.now() - (S.lastChangeAt || Date.now()));
     wait = Math.max(0, delay - elapsed);
   }
@@ -2067,16 +2148,13 @@ async function playPremove(uci, meta) {
   }
 }
 
-// Decide once per opponent turn whether to premove. While the opponent thinks:
-//   - roll the corpus instant-move rate for our Elo (humanPremoveChance; the
-//     opening uses the opening table, which is much higher at 1000–1200 and
-//     2400+ where real players premove book moves);
-//   - ask humanPickPremove for a safe obvious reply (recapture, forced reply,
-//     book/PV move legal after every likely reply, cautious castling);
-//   - if found, queue it with a short human beat (180–800ms) and fire it.
-// The roll happens exactly once per position (S.premoveCheckedKey), so a
-// failed roll never re-rolls on every poll; S.premove survives until the next
-// board change so the same premove is never sent twice.
+// Decide once per opponent turn whether to premove. Only forced/obvious
+// replies are considered (humanPickPremove: recaptures, unique forced replies
+// and guaranteed mate-in-1) — no speculative book/PV/castling guesses, no
+// per-Elo random gate, and no waiting for the engine's PV: when a forced
+// reply exists it is queued and fired immediately (~40–120ms beat) so premoves
+// are fast. The check happens once per position (S.premoveCheckedKey),
+// S.premove survives until the next board change and is sent once.
 function maybeHumanPremove() {
   if (!humanModeEnabled || !autoplayEnabled || !hackRunning || !humanPremoveEnabled) return;
   if (S.mode !== 'game' || S.playing || !S.board) return;
@@ -2093,7 +2171,7 @@ function maybeHumanPremove() {
   const now = Date.now();
   const key = S.fenPart + '|' + S.yourColor;
   if (S.premove && S.premove.key === key) {
-    if (!S.premove.fired && now >= S.premove.dueAt && now - S.lastChangeAt >= 220) {
+    if (!S.premove.fired && now >= S.premove.dueAt) {
       S.premove.fired = true; S.premove.firedAt = now;
       Promise.resolve(playPremove(S.premove.uci, S.premove)).catch(e =>
         console.warn('[ChessCheat] premove execution failed', e));
@@ -2101,23 +2179,16 @@ function maybeHumanPremove() {
     return;
   }
   if (S.premoveCheckedKey === key) return;
-  if (now - S.lastChangeAt < 220) return; // let the move animate/settle first
+  if (now - S.lastChangeAt < 70) return; // let the move animate/settle first
   const fromStart = !!(S.historyFromStart && S.uciHistory);
-  const h = fromStart ? S.uciHistory : [];
-  const opening = !!(fromStart && h.length <= 12);
-  const freshAnalysis = !!(S.analysis && S.analysis.fenPart === S.fenPart);
-  const bookW = (fromStart && h.length <= 16)
-    ? humanBookWeights(h, humanElo, S.humanStyle) : null;
-  const pv = (freshAnalysis && S.analysis.pv && S.analysis.pv.length >= 2) ? S.analysis.pv : null;
+  const h = fromStart ? S.uciHistory : null;
+  // Forced-only premove picker: recaptures, unique forced replies and
+  // guaranteed mate-in-1. Book/PV/castling speculation is not premoved.
   const cand = humanPickPremove({
-    board: S.board, side: S.yourColor, history: fromStart ? h : null, elo: humanElo,
-    style: S.humanStyle, bookWeights: bookW, pv, castleLost: S.castleLost, epSquare: S.epSquare,
+    board: S.board, side: S.yourColor, history: h, elo: humanElo,
+    style: S.humanStyle, castleLost: S.castleLost, epSquare: S.epSquare,
   });
-  // With no candidate yet and the engine still analysing this opponent-to-move
-  // position, wait briefly for the PV: PV-supported premoves are the most
-  // common kind. Recapture/book candidates are already found without it.
-  if (!cand && !freshAnalysis && now - S.lastChangeAt < 2600) return;
-  S.premoveCheckedKey = key; // one roll per opponent turn, final
+  S.premoveCheckedKey = key; // one check per opponent turn, final
   if (!cand) return;
   // Only 4-char premoves (castling / en passant included). A 5-char promotion
   // premove would open the promotion picker during the opponent's turn and can
@@ -2126,13 +2197,17 @@ function maybeHumanPremove() {
     console.log('[ChessCheat] Human premove skipped (promotion premoves not attempted):', cand.uci);
     return;
   }
-  if (Math.random() >= humanPremoveChance(humanElo, opening)) return;
   S.premove = {
     uci: cand.uci, reason: cand.reason, reply: cand.reply || null, key,
-    dueAt: now + 180 + Math.round(Math.random() * 620), fired: false, firedAt: 0,
+    dueAt: now + 40 + Math.round(Math.random() * 80), fired: false, firedAt: 0,
   };
   console.log('[ChessCheat] Human premove planned:', cand.uci,
     '(' + cand.reason + (cand.reply ? ' after ' + cand.reply : '') + ')');
+  // Fire now — the forced premove does not need to wait for a later tick.
+  const pm = S.premove;
+  pm.fired = true; pm.firedAt = now;
+  Promise.resolve(playPremove(pm.uci, pm)).catch(e =>
+    console.warn('[ChessCheat] premove execution failed', e));
 }
 
 /* ==================== CHESS.COM PREMOVE SETTING HELPER ==================== */
@@ -2583,9 +2658,9 @@ function handleEngineMessage(event) {
       requestAnalysis();
       return;
     }
-    // The DOM may already show a newer position while the 150ms tick loop has
-    // not noticed it yet. Never finish with a move for the old board.
-    const liveFen = getFenString();
+    // The board may already be on a newer position while the 150ms tick loop
+    // has not noticed it yet. Never finish with a move for the old board.
+    const liveFen = liveBoardFen();
     if (S.fenPart && liveFen && liveFen !== S.fenPart) {
       console.warn('[ChessCheat] Board changed during search — discarding result (tick will re-analyse)');
       return;
@@ -3574,18 +3649,31 @@ function tick() {
   S.mode = detectMode();
   updateBadges();
 
-  const fenPart = getFenString();
+  const domFen = getFenString();
+  // MAIN-world bridge: in games Chess.com's own game controller gives the
+  // exact board placement, side to move, castling/en-passant fields and ply
+  // count. DOM scraping can miss a move during an animation or show a queued
+  // premove's visual relocation; the bridge FEN has neither problem. When the
+  // bridge is missing/stale (unsupported browser, blocked injection, no game)
+  // we fall back to the DOM board and the existing diff/echo logic below.
+  const bridge = S.mode === 'game' ? readPageBridgeState() : null;
+  const bridgeActive = !!(bridge && isValidFenPart(bridge.boardFen));
+  const fenPart = bridgeActive ? bridge.boardFen : domFen;
   if (!isValidFenPart(fenPart)) return;
   // Promotion picker open (pawn parked on the back rank): not a settled
   // position — wait for the picker click to resolve the promotion, then
   // diff clean-board → promoted-board as one move.
-  if (hasBackRankPawn(fenPart)) {
+  if (hasBackRankPawn(fenPart) || hasBackRankPawn(domFen)) {
     // A pawn parked on the back rank means the promotion picker is open.
     // Keep trying to complete the promotion automatically instead of stalling
     // until the user clicks it manually.
     if (S.analysis && S.analysis.bestMove && S.analysis.bestMove[4]) maybeAutoplay();
     return;
   }
+  // Exact number of plies played since the last tracked snapshot (null when
+  // the bridge was not available for the previous snapshot).
+  const bridgeJump = bridgeActive && S.bridgeHistoryLen != null
+    ? bridge.historyLen - S.bridgeHistoryLen : null;
 
   // A premove visual echo was showing and the board came back to the clean
   // base on its own (the premove was removed/cancelled before any move):
@@ -3630,8 +3718,9 @@ function tick() {
     const trans = baseBoard ? classifyBoardTransition(baseBoard, newBoard) : { type: 'new-position', changed: 64 };
     // While our premove is queued the site may briefly render an in-between
     // frame (piece lifted / animating). Don't anchor the state on it: keep
-    // waiting for a real single or double move against the clean base.
-    if (pendingPremove && trans.type === 'ambiguous') break positionChanged;
+    // waiting for a real single or double move against the clean base. (The
+    // bridge FEN is always a committed position, never a mid-animation frame.)
+    if (!bridgeActive && pendingPremove && trans.type === 'ambiguous') break positionChanged;
     // Any other change is real (opponent move, opponent + our premove, new
     // game): the queued premove is resolved either way.
     S.premoveSent = null;
@@ -3662,7 +3751,66 @@ function tick() {
       S.premove = null;
     }
     S.premoveCheckedKey = '';
-    if (doublePly) {
+    // Authoritative ply count from the MAIN-world bridge disambiguates every
+    // snapshot jump without guessing from changed squares: <0 is a new game
+    // (history reset), 0 with a changed board is an inconsistent read/reset,
+    // 1 is a single move, 2 a two-ply exchange (usually our premove reply),
+    // >2 a multi-move jump to resync. Anything the board diff cannot attribute
+    // exactly falls back to a bridge resync instead of guessing a side.
+    const bridgeNewPos = bridgeActive && bridgeJump != null && bridgeJump < 0;
+    const bridgeResync = bridgeActive && !bridgeNewPos && (
+      bridgeJump != null
+        ? (bridgeJump === 0 || bridgeJump > 2 ||
+           (bridgeJump === 2 && !doublePly) ||
+           (bridgeJump === 1 && trans.type !== 'move'))
+        : (trans.type !== 'move' && !doublePly)
+    );
+    if (bridgeNewPos) {
+      // A brand-new game (rematch / new game) or a takeback: re-derive
+      // everything for this position from the bridge snapshot.
+      S.yourColor = (bridge.playingAs === 'w' || bridge.playingAs === 'b')
+        ? bridge.playingAs : S.bottomColor;
+      S.preAmbiguousBoard = null;
+      S.oppPaceMs = null; S.oppTurnStartedAt = 0; // new game: pace re-learns
+      S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle();
+      resetHumanAutoEndState();
+      S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
+      S.lastMoveHighlight = null;
+      S.castleLost = ''; S.epSquare = '-'; // brand-new position: fresh rights
+      S.oppLast = null;
+      S.lastPlayed = null; setMoveBadge(null);
+      const card = document.getElementById('cc-opp-last-card');
+      if (card) card.style.display = 'none';
+      S.sideToMove = bridge.turn;
+      S.turnConfirmed = true; S.turnSource = 'bridge';
+      console.log('[ChessCheat] New position (bridge history reset, plies:', bridgeJump,
+        ') → yourColor', S.yourColor, '| side to move', S.sideToMove,
+        '| confirmed:', S.turnConfirmed, '(' + S.turnSource + ')');
+    } else if (bridgeResync) {
+      // The bridge ply count says moves happened that the board diff could
+      // not attribute cleanly (several fast moves between polls, or an odd
+      // intermediate snapshot). Resync from the authoritative game FEN and
+      // let the fresh analysis below handle the new position. A missed DOM
+      // diff can therefore never leave the turn stuck on the wrong side.
+      S.preAmbiguousBoard = null;
+      if (bridge.playingAs === 'w' || bridge.playingAs === 'b') S.yourColor = bridge.playingAs;
+      S.sideToMove = bridge.turn;
+      S.turnConfirmed = true; S.turnSource = 'bridge';
+      S.lastMoveHighlight = bridge.lastMove
+        ? bridge.lastMove.from + bridge.lastMove.to : null;
+      S.uciHistory = []; S.historyFromStart = false;
+      S.castleLost = bridgeCastleLost(newBoard, bridge.castling);
+      S.epSquare = bridge.ep;
+      S.oppLast = null;
+      S.lastPlayed = null; setMoveBadge(null);
+      const card = document.getElementById('cc-opp-last-card');
+      if (card) card.style.display = 'none';
+      if (bridge.lastMove && bridge.lastMove.color && bridge.lastMove.color !== S.yourColor) {
+        noteOpponentPace(bridge.lastMove.color, now);
+      }
+      console.log('[ChessCheat] Bridge resync (plies +' +
+        (bridgeJump == null ? '?' : bridgeJump) + ') → side to move', S.sideToMove);
+    } else if (doublePly) {
       applyDoublePlyState(doublePly, now, baseFen);
     } else if (trans.type === 'move') {
       S.preAmbiguousBoard = null; // clean diff: transient chain (if any) resolved
@@ -3789,6 +3937,13 @@ function tick() {
       const card = document.getElementById('cc-opp-last-card');
       if (card) card.style.display = 'none'; // don't leave a stale card on screen
     }
+    // Bridge anchor: side to move, castling rights and en-passant square come
+    // from the same authoritative FEN snapshot as the board placement, so the
+    // tracked turn always agrees with the real game even if a diff was odd.
+    if (bridgeActive) {
+      applyBridgeAnchor(bridge, newBoard);
+      S.preAmbiguousBoard = null; // bridge snapshots are never mid-animation
+    }
     S.prevFenPart = S.fenPart;
     S.fenPart = fenPart;
     S.board = newBoard;
@@ -3825,6 +3980,33 @@ function tick() {
     // frame kept stopping the engine so no search ever completed.
     S.needsAnalysis = true;
     return;
+  }
+
+  // Bridge turn reconciliation (stable position): the authoritative game FEN
+  // says whose turn it is. If the tracked side ever disagrees (missed diff,
+  // premove cancellation, rescued transient), fix it immediately and restart
+  // analysis for the real side instead of waiting for a manual move.
+  if (bridgeActive && S.board) {
+    const prevSide = S.sideToMove;
+    const prevColor = S.yourColor;
+    S.preAmbiguousBoard = null;
+    applyBridgeAnchor(bridge, S.board);
+    // Also keep our colour anchored to the game controller's playingAs (a
+    // rematch can swap colours; a flipped board must not change who we play).
+    if (bridge.playingAs === 'w' || bridge.playingAs === 'b') S.yourColor = bridge.playingAs;
+    if (prevSide !== S.sideToMove || prevColor !== S.yourColor) {
+      console.log('[ChessCheat] Turn resync:', prevSide, '→', S.sideToMove,
+        prevColor !== S.yourColor ? '(yourColor ' + prevColor + '→' + S.yourColor + ', bridge)' : '(bridge)');
+      abortSearch();
+      clearPlaySchedule();
+      S.analysis = null;
+      S.needsAnalysis = true;
+      S.lastAutoplayedKey = null; S.lastAutoplayFailAt = 0;
+      S.lastChangeAt = now;
+      S.premove = null; S.premoveCheckedKey = ''; // stale premove is for the old side/position
+      S.premoveSent = null; S.premoveVisualFen = '';
+      updateBadges();
+    }
   }
 
   // Debounce analysis until the board has stopped changing. A premoving or
@@ -3934,7 +4116,10 @@ function tick() {
   // exists and the turn is unconfirmed (e.g. after animation transients):
   // covered by !diffConfirmed + !searching above, it can no longer poison
   // an in-flight search, but it can un-stick a wrong kept side.
-  const diffConfirmed = S.turnConfirmed && (S.turnSource === 'diff' || S.turnSource === 'double-ply');
+  // The bridge is the authoritative source in game mode, so the clock/move-
+  // list fallback is only needed when the bridge is unavailable.
+  const diffConfirmed = bridgeActive ||
+    (S.turnConfirmed && (S.turnSource === 'diff' || S.turnSource === 'double-ply'));
   if (S.mode === 'game' && !diffConfirmed && !S.searching && !S.startTimer &&
       now - S.lastChangeAt > 1500 && now - S.clockCheckAt > 2000) {
     S.clockCheckAt = now;
@@ -3973,13 +4158,20 @@ function tick() {
 async function startAnalysis() {
   const boardEl = document.querySelector('wc-chess-board');
   if (!boardEl) return { status: false, error: 'Chess board not found. Make sure you are on chess.com' };
-  const fenPart = getFenString();
+  S.mode = detectMode();
+  const domFen = getFenString();
+  // Prefer the MAIN-world bridge's authoritative game FEN (board, side to
+  // move, castling, en passant, player colour) in games; otherwise read the
+  // DOM board as before.
+  const bridge = S.mode === 'game' ? readPageBridgeState() : null;
+  const bridgeActive = !!(bridge && isValidFenPart(bridge.boardFen));
+  const fenPart = bridgeActive ? bridge.boardFen : domFen;
   if (!isValidFenPart(fenPart)) return { status: false, error: 'Could not read the board yet — wait for it to load, then try again.' };
 
-  S.mode = detectMode();
   S.puzzlePath = location.pathname;
   S.bottomColor = detectFlipped(boardEl) ? 'b' : 'w';
-  S.yourColor = S.bottomColor;
+  S.yourColor = bridgeActive && (bridge.playingAs === 'w' || bridge.playingAs === 'b')
+    ? bridge.playingAs : S.bottomColor;
   if (S.mode !== 'game') {
     // Puzzles: do NOT assume the solver moves next (the bot often moves
     // first). In-check inference is certain; otherwise solver is only a
@@ -3988,6 +4180,10 @@ async function startAnalysis() {
     // drag the bot's piece on a guess.
     const r = resolvePuzzleSide(parseBoard(fenPart), S.yourColor);
     S.sideToMove = r.side; S.turnConfirmed = r.confirmed; S.turnSource = r.source;
+  } else if (bridgeActive) {
+    // Game mode with the bridge: side to move is authoritative, no voting.
+    S.sideToMove = bridge.turn;
+    S.turnConfirmed = true; S.turnSource = 'bridge';
   } else {
     S.sideToMove = voteInitialSide(fenPart, S.bottomColor, S.mode);
     S.turnConfirmed = false; S.turnSource = 'vote';
@@ -4004,8 +4200,11 @@ async function startAnalysis() {
   S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
   resetHumanAutoEndState();
   S.uciHistory = []; S.historyFromStart = (fenPart === START_FEN_PART);
-  S.lastMoveHighlight = null;
-  S.castleLost = ''; S.epSquare = '-';
+  S.lastMoveHighlight = bridgeActive && bridge.lastMove
+    ? bridge.lastMove.from + bridge.lastMove.to : null;
+  S.castleLost = bridgeActive ? bridgeCastleLost(S.board, bridge.castling) : '';
+  S.epSquare = bridgeActive ? bridge.ep : '-';
+  S.bridgeHistoryLen = bridgeActive ? bridge.historyLen : null;
   S.oppTurnStartedAt = isYourTurn() ? 0 : Date.now(); // opponent moves first: start timing them now
   S.needsAnalysis = false;
   S.lastChangeAt = Date.now(); S.clockCheckAt = 0;
@@ -4210,7 +4409,7 @@ function initialize() {
     if (premoveToggle) premoveToggle.checked = humanPremoveEnabled;
     if (premoveStatus) premoveStatus.textContent = humanPremoveEnabled
       ? (humanModeEnabled
-        ? 'On — premoves obvious replies like a human'
+        ? 'On — premoves only forced replies'
         : 'On — active when Human mode is on')
       : 'Off';
     if (premoveRow) premoveRow.classList.toggle('cc-disabled', !humanModeEnabled);

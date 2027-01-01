@@ -6,9 +6,9 @@ const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'chess-pure.js'), 'utf8');
 const m = src.match(/\/\/ ==== PURE-CHESS-START ====([\s\S]*?)\/\/ ==== PURE-CHESS-END ====/);
 if (!m) { console.error('FAIL: pure-chess block markers not found'); process.exit(1); }
-const EXTRA_EXPORTS = 'humanRepertoirePlan, humanRepertoirePriority, humanRepertoireChance, humanPremoveChance, humanPickPremove, findDoublePly, detectDoublePly';
+const EXTRA_EXPORTS = 'humanRepertoirePlan, humanRepertoirePriority, humanRepertoireChance, humanPremoveChance, humanPickPremove, findDoublePly, detectDoublePly, parsePageBridge';
 const api = new Function(m[1] + '\nreturn {START_FEN_PART, parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, uciToSan, sansToUcis, chessComSpecialFlags, chessComPawnSac, chessComAccuracy, chessComMoveAccuracy, chessComEvalBarPct, moveSacrificeInfoPure, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel, ' + EXTRA_EXPORTS + '};')();
-const { START_FEN_PART, parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, uciToSan, sansToUcis, chessComSpecialFlags, chessComPawnSac, chessComAccuracy, chessComMoveAccuracy, chessComEvalBarPct, moveSacrificeInfoPure, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel, humanRepertoirePlan, humanRepertoirePriority, humanRepertoireChance, humanPremoveChance, humanPickPremove, findDoublePly, detectDoublePly } = api;
+const { START_FEN_PART, parseBoard, applyUci, diffBoards, explainMove, isInCheck, isAttacked, moveLabel, classifyLoss, countChanged, hasBackRankPawn, classifyBoardTransition, inferSideToMoveFromCheck, resolvePuzzleSide, fastMovetimeMs, beastMovetimeMs, humanMovetimeMs, humanBandParams, legalMoves, humanSlipMoves, humanPickMove, humanThinkDelayMs, humanExpectedScore, humanMovePrior, humanBookWeights, humanBookTrust, humanRepertoireMoves, humanFormUpdate, humanNewStyle, humanPhaseOf, humanThreatInfo, humanPlanUpdate, humanPlanPrior, humanFirstMoveShares, humanBookDepthPlies, humanProfileSummary, brilliantPickMove, brilliantAttackScore, brilliantEnPrise, brilliantMovetimeMs, uciToSan, sansToUcis, chessComSpecialFlags, chessComPawnSac, chessComAccuracy, chessComMoveAccuracy, chessComEvalBarPct, moveSacrificeInfoPure, boardNonPawnMaterial, isOpeningPhase, castlingField, castleRightsMissing, mergeCastleLost, castleRightsLostByMove, epSquareAfter, engineFen, fullFenExtras, resolveFenExtras, buildGoCommand, boardToFenPart, expectedFenAfter, castleRookMove, highlightSquares, materialFor, moveSacrificesMaterial, expectedPoints, classifyMove, isBookMove, OPENING_BOOK_LINES, HUMAN_REPERTOIRE_LINES, pickNewGameLabel, humanRepertoirePlan, humanRepertoirePriority, humanRepertoireChance, humanPremoveChance, humanPickPremove, findDoublePly, detectDoublePly, parsePageBridge } = api;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -791,22 +791,22 @@ check('legalMoves: promotion position has 9 moves (4 promo + 5 king)',
 check('legalMoves: pinned knight cannot move (only 4 king moves)',
   legalMoves(parseBoard('4r3/8/8/8/8/8/4N3/4K3'), 'w').length === 4,
   legalMoves(parseBoard('4r3/8/8/8/8/8/4N3/4K3'), 'w').join(','));
-check('human go command: depth 24, 1s budget (700ms rush)',
-  buildGoCommand({ human: true, mode: 'game' }) === 'go depth 24 movetime 1000' &&
-  buildGoCommand({ human: true, mode: 'puzzle-rush' }) === 'go depth 24 movetime 700');
-check('human go command: 1-minute clocks shorten engine time (600ms, 350ms under 15s)',
-  humanMovetimeMs('game', 60000) === 600 && humanMovetimeMs('game', 55000) === 600 &&
-  humanMovetimeMs('game', 14999) === 350 &&
-  buildGoCommand({ human: true, mode: 'game', myTimeMs: 60000 }) === 'go depth 24 movetime 600' &&
-  buildGoCommand({ human: true, mode: 'game', myTimeMs: 12000 }) === 'go depth 24 movetime 350' &&
-  buildGoCommand({ human: true, mode: 'game', myTimeMs: 300000 }) === 'go depth 24 movetime 1000' &&
-  humanMovetimeMs('puzzle-rush', 60000) === 700 && humanMovetimeMs('puzzle', 60000) === 1000);
-check('human go command: opening moves use a short verification search (400ms; 300ms/400ms on fast clocks)',
-  humanMovetimeMs('game', 300000, true) === 400 && humanMovetimeMs('game', 60000, true) === 400 &&
-  humanMovetimeMs('game', 12000, true) === 300 && humanMovetimeMs('game', 300000, false) === 1000 &&
-  humanMovetimeMs('puzzle-rush', 60000, true) === 700 &&
-  buildGoCommand({ human: true, mode: 'game', opening: true }) === 'go depth 24 movetime 400' &&
-  buildGoCommand({ human: true, mode: 'game', myTimeMs: 300000 }) === 'go depth 24 movetime 1000');
+check('human go command: depth 24, 500ms budget (450ms rush)',
+  buildGoCommand({ human: true, mode: 'game' }) === 'go depth 24 movetime 500' &&
+  buildGoCommand({ human: true, mode: 'puzzle-rush' }) === 'go depth 24 movetime 450');
+check('human go command: 1-minute clocks shorten engine time (350ms, 200ms under 15s)',
+  humanMovetimeMs('game', 60000) === 350 && humanMovetimeMs('game', 55000) === 350 &&
+  humanMovetimeMs('game', 14999) === 200 &&
+  buildGoCommand({ human: true, mode: 'game', myTimeMs: 60000 }) === 'go depth 24 movetime 350' &&
+  buildGoCommand({ human: true, mode: 'game', myTimeMs: 12000 }) === 'go depth 24 movetime 200' &&
+  buildGoCommand({ human: true, mode: 'game', myTimeMs: 300000 }) === 'go depth 24 movetime 500' &&
+  humanMovetimeMs('puzzle-rush', 60000) === 450 && humanMovetimeMs('puzzle', 60000) === 600);
+check('human go command: opening moves use a short verification search (250ms; 200ms under 15s)',
+  humanMovetimeMs('game', 300000, true) === 250 && humanMovetimeMs('game', 60000, true) === 250 &&
+  humanMovetimeMs('game', 12000, true) === 200 && humanMovetimeMs('game', 300000, false) === 500 &&
+  humanMovetimeMs('puzzle-rush', 60000, true) === 450 &&
+  buildGoCommand({ human: true, mode: 'game', opening: true }) === 'go depth 24 movetime 250' &&
+  buildGoCommand({ human: true, mode: 'game', myTimeMs: 300000 }) === 'go depth 24 movetime 500');
 check('beast still wins over human when both set',
   buildGoCommand({ human: true, beast: true, mode: 'game' }).startsWith('go depth 60'));
 
@@ -1197,6 +1197,91 @@ check('brilliant: unnecessary sacrifice in a clearly winning position is rejecte
     const p = brilliantPickMove({ boardBefore: greekBoard, side: 'w', candidates: lines,
       beforeScoreWhite: { cp: 5.4 }, rating: 1000, epTolerance: 0.05 });
     return p && p.uci === 'd3h7' && !p.brilliant;
+  })());
+
+// v6.3.2: MAIN-world game bridge payload parsing (doubles as the autoplay
+// reliability fix — the bridge FEN/turn/ply count is validated strictly and
+// anything stale/corrupt falls back to DOM reading).
+const bridgeNow = 1700000000000;
+const bridgeFen = 'r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3';
+const goodBridgeRaw = JSON.stringify({
+  v: 1, at: bridgeNow - 500, fen: bridgeFen, turn: 'b', playingAs: 'w',
+  lastMove: { from: 'f1', to: 'c4', san: 'Bc4', color: 'w' },
+  historyLen: 5, sansTail: ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4'], state: 'Idle', gameOver: false,
+});
+const pb = parsePageBridge(goodBridgeRaw, bridgeNow);
+check('parsePageBridge: accepts a fresh valid MAIN-world payload and normalizes fields',
+  !!pb && pb.fen === bridgeFen && pb.boardFen === bridgeFen.split(' ')[0] &&
+  pb.turn === 'b' && pb.castling === 'KQkq' && pb.ep === '-' && pb.historyLen === 5 &&
+  pb.playingAs === 'w' && pb.age === 500 && pb.lastMove && pb.lastMove.from === 'f1' &&
+  pb.lastMove.to === 'c4' && pb.lastMove.color === 'w' && pb.lastMove.san === 'Bc4' &&
+  pb.sansTail.length === 5 && pb.v === 1 && pb.gameOver === false && pb.state === 'Idle',
+  JSON.stringify(pb));
+check('parsePageBridge: turn comes from the FEN active-colour field, not the turn hint',
+  (() => {
+    const raw = JSON.parse(goodBridgeRaw);
+    raw.fen = bridgeFen.replace(' b ', ' w ');
+    raw.turn = 'b';
+    const r = parsePageBridge(raw, bridgeNow);
+    return r && r.turn === 'w';
+  })());
+check('parsePageBridge: rejects stale, far-future, wrong-version and corrupt payloads',
+  parsePageBridge(JSON.stringify(Object.assign(JSON.parse(goodBridgeRaw), { at: bridgeNow - 3501 })), bridgeNow) === null &&
+  parsePageBridge(JSON.stringify(Object.assign(JSON.parse(goodBridgeRaw), { at: bridgeNow + 6000 })), bridgeNow) === null &&
+  parsePageBridge(JSON.stringify(Object.assign(JSON.parse(goodBridgeRaw), { at: bridgeNow + 1000 })), bridgeNow) !== null &&
+  parsePageBridge(JSON.stringify(Object.assign(JSON.parse(goodBridgeRaw), { v: 2 })), bridgeNow) === null &&
+  parsePageBridge('{not json', bridgeNow) === null &&
+  parsePageBridge(null, bridgeNow) === null &&
+  parsePageBridge('', bridgeNow) === null &&
+  parsePageBridge([], bridgeNow) === null &&
+  parsePageBridge(goodBridgeRaw, bridgeNow, 100) === null);
+check('parsePageBridge: rejects malformed FEN placement/ranks/fields',
+  (() => {
+    const mk = (fen) => parsePageBridge(JSON.stringify(Object.assign(JSON.parse(goodBridgeRaw), { fen })), bridgeNow);
+    return mk('8/8/8/8/8/8/8/8 w - - 0 1') === null &&
+      mk('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1') !== null &&
+      mk('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR x KQkq - 0 1') === null &&
+      mk('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP w KQkq - 0 1') === null &&
+      mk('rnbqkbnr/ppppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1') === null &&
+      mk('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR') === null &&
+      mk('') === null;
+  })());
+check('parsePageBridge: sanitizes castling/en-passant, clamps metadata, drops bad lastMove',
+  (() => {
+    const raw = JSON.parse(goodBridgeRaw);
+    raw.fen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w ZZZZ z9 - 0 1';
+    raw.lastMove = { from: 'zz', to: 'e4' };
+    raw.playingAs = 'white-ish';
+    raw.historyLen = -4;
+    raw.sansTail = null;
+    const r = parsePageBridge(raw, bridgeNow);
+    return r && r.castling === '-' && r.ep === '-' && r.lastMove === null &&
+      r.playingAs === null && r.historyLen === 0 && r.sansTail.length === 0;
+  })());
+check('parsePageBridge: parses full castling/ep fields and last 12 SAN tail',
+  (() => {
+    const raw = JSON.parse(goodBridgeRaw);
+    raw.fen = 'rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3';
+    raw.sansTail = ['m1','m2','m3','m4','m5','m6','m7','m8','m9','m10','m11','m12','m13','m14'];
+    const r = parsePageBridge(raw, bridgeNow);
+    return r && r.castling === 'KQkq' && r.ep === 'd6' && r.sansTail.length === 12 &&
+      r.sansTail[0] === 'm3' && r.sansTail[11] === 'm14';
+  })());
+
+// v6.3.2 live regression: Chess.com's promotion picker renders options as
+// <div class="promotion-piece wq"> inside .promotion-window (not .piece.wq).
+// Without this selector the picker stayed open and autoplay hung on promotions.
+const mainSrcForPromo = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'main.js'), 'utf8');
+check('promotion picker: selects .promotion-piece options (live Chess.com picker DOM)',
+  /\[class\*="promotion-piece"\]/.test(mainSrcForPromo) &&
+  /function promoChoiceElements/.test(mainSrcForPromo) &&
+  /promoPickerOpen\(\)/.test(mainSrcForPromo));
+check('page bridge: manifest declares the MAIN-world document_start content script',
+  (() => {
+    const man = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
+    return man.version === '6.3.2' && Array.isArray(man.content_scripts) &&
+      man.content_scripts.some(cs => cs.world === 'MAIN' && cs.run_at === 'document_start' &&
+        Array.isArray(cs.js) && cs.js.includes('scripts/page-bridge.js'));
   })());
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL TESTS PASSED');

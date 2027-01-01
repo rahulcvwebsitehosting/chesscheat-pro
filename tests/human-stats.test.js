@@ -1040,7 +1040,7 @@ const NOTANK_SEQ = [0.99, 0.5, 0.25, 0.5];
 const tdelay = (elo, extra, seq) => humanThinkDelayMs(Object.assign({
   elo, mode: 'game', complexity: 0.5, rng: seqRng(seq || TANK_SEQ),
 }, extra || {}));
-check('timing: neutral deterministic think delay matches base*complexity*lognormal formula at every band',
+check('timing: neutral deterministic think delay matches base*complexity*lognormal formula at every band (1.0x calibrated base)',
   BANDS36.every(e => {
     const p = humanBandParams(e);
     const expected = Math.round(p.thinkBaseMs * 1.025 * 1.05 *
@@ -1097,12 +1097,12 @@ check('timing: phase inverted-U (opening and endgame quicker than middlegame, op
       const approx = (a, b) => Math.abs(a - b) <= 2;
       return approx(op, Math.max(180, Math.round(base * (0.62 - 0.26 * en)))) &&
         approx(mid, base) &&
-        approx(eg, Math.round(base * (0.62 - 0.04 * en))) &&
+        approx(eg, Math.max(180, Math.round(base * (0.62 - 0.04 * en)))) &&
         op < mid && eg < mid;
     });
   })(), [600, 2200, 2800].map(e => e + ':' + tdelay(e, { phase: 'opening' }, NOTANK_SEQ) + '/' +
     tdelay(e, { phase: 'middlegame' }) + '/' + tdelay(e, { phase: 'endgame' })).join(' '));
-check('timing: quick reflex branch (220-560ms snaps) and quickChance boosts/clamps (incl. first move and fast opponent)',
+check('timing: quick reflex branch (220-560ms snaps, 110-280ms scramble) and quickChance boosts/clamps (incl. first move and fast opponent)',
   (() => {
     function expectChance(elo, o) {
       const p = humanBandParams(elo);
@@ -1200,7 +1200,7 @@ check('timing: clock factors, clock-budget time management, time-control scaling
       tcFactorAt(600000) <= 1.75 && tcFactorAt(300000) < 1.4 &&
       budgetAt(raw10, 600000) > 1.05 && budgetAt(raw1, 60000) === 1 &&
       budgetAt(rawShort, 12000) < 0.9 &&
-      inBounds(even5, 180, 7500) && inBounds(oneMin, 180, 2100) && inBounds(short, 80, 420);
+      inBounds(even5, 180, 4500) && inBounds(oneMin, 180, 2100) && inBounds(short, 80, 420);
     function inBounds(v, lo, hi) { return v >= lo && v <= hi; }
   })(), '5min=' + tdelay(1400, { myTimeMs: 300000, oppTimeMs: 300000 }) +
   ' 1min=' + tdelay(1400, { myTimeMs: 60000, oppTimeMs: 60000 }));
@@ -1283,7 +1283,7 @@ check('timing: pace matching blends opponent pace with a tight bounded pull; ban
       bulletSlow <= Math.ceil((rawB * 1.20 + 100) * 1.01) &&
       opSlow > opFast && opSlow - opFast < slow - fast;
   })());
-check('timing: caps by mode/clock, hard opening/book/recapture caps, clock-share limit and floors (normal 180ms, scramble 80ms)',
+check('timing: caps by mode/clock, trimmed opening/book/recapture caps, clock-share limit and floors (normal 180ms, scramble 80ms)',
   (() => {
     const huge = [0.99, 1e-6, 0.01, 0.99, 0.5];
     const h = (extra) => humanThinkDelayMs(Object.assign({ elo: 1400, mode: 'game', complexity: 0.5,
@@ -1309,17 +1309,17 @@ check('timing: caps by mode/clock, hard opening/book/recapture caps, clock-share
       myTimeMs: 12000, rng: seqRng([0.001, 0.5]) });
     const quickNormal = humanThinkDelayMs({ elo: 1400, mode: 'game', complexity: 0.5,
       rng: seqRng([0.001, 0.5]) });
-    return norm === 6000 && longClock === 7500 && five === 7500 && one === 2100 &&
-      scramble === 420 && tiny === 180 && puzzle === 6000 && rush === 2600 &&
-      opBook === 1000 && opNonBook === 1800 && firstMove === 1000 && midGame === 7500 &&
-      recapHuge === 2400 && quickScramble === 195 && quickNormal === 390;
+    return norm === 4000 && longClock === 4500 && five === 4500 && one === 2100 &&
+      scramble === 420 && tiny === 180 && puzzle === 4500 && rush === 1800 &&
+      opBook === 800 && opNonBook === 1200 && firstMove === 800 && midGame === 4500 &&
+      recapHuge === 1200 && quickScramble === 195 && quickNormal === 390;
   })());
 check('timing: long-think tail is heavier at 2200 (sigma .67) than 600 (sigma .56); quickRate rises at 3000+',
   p2200.thinkSigma > p600.thinkSigma * 1.15 &&
   p3000.quickRate > p2200.quickRate * 2 && p3600.quickRate > p3000.quickRate &&
   p3000.thinkBaseMs < p1400.thinkBaseMs * 0.3 && p3600.thinkBaseMs === 260 &&
   p2200.lagRho > p600.lagRho);
-check('timing: realistic 10+0 opening is fast at every band (book avg<0.9s cap 1.0s, non-book avg<1.6s cap 1.8s)',
+check('timing: realistic 10+0 opening is fast at every band (book max<=800ms avg<=0.7s, non-book opening max<=1200ms avg<=1.2s)',
   BANDS36.every(e => {
     const rng = mulberry32(e + 4321);
     let sumB = 0, sumN = 0, maxB = 0, maxN = 0;
@@ -1331,14 +1331,14 @@ check('timing: realistic 10+0 opening is fast at every band (book avg<0.9s cap 1
         moveNumber: 7, isBook: false, myTimeMs: 600000, oppTimeMs: 600000, oppPaceMs: 5000, rng });
       sumB += b; sumN += nb; if (b > maxB) maxB = b; if (nb > maxN) maxN = nb;
     }
-    return maxB <= 1000 && maxN <= 1800 && sumB / n <= 900 && sumN / n <= 1600;
+    return maxB <= 800 && maxN <= 1200 && sumB / n <= 700 && sumN / n <= 1200;
   }), '1200: book avg ' + (() => {
     const rng = mulberry32(1200 + 4321); let s = 0;
     for (let i = 0; i < 400; i++) s += humanThinkDelayMs({ elo: 1200, mode: 'game', complexity: 0.8,
       phase: 'opening', moveNumber: 4, isBook: true, myTimeMs: 600000, oppTimeMs: 600000, oppPaceMs: 5000, rng });
     return Math.round(s / 400) + 'ms';
   })());
-check('timing: first move of a game is fast like a real player (snaps allowed, cap 1.0s, avg well under 0.6s)',
+check('timing: first move of a game is fast like a real player (snaps allowed, cap 0.8s, avg well under 0.6s)',
   BANDS36.every(e => {
     const rng = mulberry32(e + 77);
     let min = Infinity, max = 0, sum = 0, snaps = 0;
@@ -1349,7 +1349,7 @@ check('timing: first move of a game is fast like a real player (snaps allowed, c
       if (d < min) min = d; if (d > max) max = d; sum += d;
       if (d <= 560) snaps++;
     }
-    return min >= 180 && max <= 1000 && sum / n <= 600 && snaps >= 40;
+    return min >= 180 && max <= 800 && sum / n <= 600 && snaps >= 100;
   }));
 check('timing: a fast opponent (small oppPaceMs) noticeably speeds up Human Mode via the pace blend',
   (() => {
@@ -1702,7 +1702,29 @@ check('premove pick: recapture of an attacked piece is premoved (and only when a
     return rec && rec.uci === 'd3e4' && rec.reason === 'recapture' && rec.reply === 'd5e4' &&
       noDef === null && nothing === null && badSide === null;
   })());
-check('premove pick: book / PV replies are legal after every likely opponent reply',
+check('premove pick: forced replies (unique legal answer to an opponent check) are premoved',
+  (() => {
+    // Black knight d4 can check on b3 (Nd4-b3+); white's ONLY legal reply is
+    // a2xb3 (king boxed in by own knight b1 + pawns a2/b2). For any other
+    // black move a2b3 is illegal, so the premove can only fire when forced.
+    const forcedBoard = parseBoard('7k/8/8/8/3n4/8/PP6/KN6');
+    const pick = humanPickPremove({ board: forcedBoard, side: 'w', elo: 1600, history: [] });
+    const replies = legalMoves(applyUci(forcedBoard, 'd4b3'), 'w');
+    // Same idea without the b1 knight: after ...Nb3+ white has TWO legal
+    // answers (Kb1 and axb3), so nothing is forced and nothing is premoved.
+    const freeKingBoard = parseBoard('7k/8/8/8/3n4/8/PP6/K7');
+    const freePick = humanPickPremove({ board: freeKingBoard, side: 'w', elo: 1600, history: [] });
+    const freeReplies = legalMoves(applyUci(freeKingBoard, 'd4b3'), 'w');
+    return pick && pick.uci === 'a2b3' && pick.reason === 'forced' && pick.reply === 'd4b3' &&
+      replies.length === 1 && freeReplies.length === 2 && freePick === null;
+  })());
+check('premove pick: guaranteed mate-in-1 (same mating move after EVERY opponent reply) is premoved',
+  (() => {
+    const mateBoard = parseBoard('8/8/8/3Q4/3p4/5K2/7k/6p1');
+    const pick = humanPickPremove({ board: mateBoard, side: 'w', elo: 1600, history: [] });
+    return pick && pick.uci === 'd5h5' && pick.reason === 'mate' && pick.reply === null;
+  })());
+check('premove pick: speculative book / PV / castling guesses are NOT premoved (v6.3.2 forced-only)',
   (() => {
     const afterE4 = applyUci(start, 'e2e4');
     const bookW = { e7e5: 0.6, c7c5: 0.3, e7e6: 0.1 };
@@ -1711,11 +1733,12 @@ check('premove pick: book / PV replies are legal after every likely opponent rep
       bookWeights: bookW, pv: ['e7e5', 'g1f3'] });
     const pvOnly = humanPickPremove({ board: afterE4, side: 'w', elo: 1600, history: ['e2e4'],
       bookWeights: null, pv: ['e7e5', 'g1f3'] });
-    const replies = ['e7e5', 'c7c5', 'e7e6'];
-    const safeAfterAll = (pick) => !!pick && replies.every(r => legalMoves(applyUci(afterE4, r), 'w').includes(pick.uci));
-    return safeAfterAll(bookPick) && ['book', 'pv', 'forced'].includes(bookPick.reason) &&
-      pvPick && pvPick.uci === 'g1f3' && pvPick.reason === 'pv' && pvPick.reply === 'e7e5' &&
-      pvOnly && pvOnly.uci === 'g1f3' && pvOnly.reason === 'pv';
+    // Castling is available and "obvious", but it is legal after every
+    // opponent reply without being forced -> never premoved.
+    const castlePos = parseBoard('r3k2r/8/8/8/8/8/3PPP2/R3K2R');
+    const castlePick = humanPickPremove({ board: castlePos, side: 'w', elo: 1600,
+      pv: ['e8g8', 'e1g1'], bookWeights: { e8g8: 1 } });
+    return bookPick === null && pvPick === null && pvOnly === null && castlePick === null;
   })());
 
 check('double-ply: exact legal two-ply matcher for quiet moves, capture+recapture, castling, promotion, en passant',

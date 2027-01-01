@@ -277,6 +277,67 @@ function resolveFenExtras(args) {
   };
 }
 
+// Parse the MAIN-world bridge payload (scripts/page-bridge.js) published as
+// JSON on <html data-cc-game>. Strict validation: version, freshness (default
+// max age 3500ms, tolerant of small clock skew), FEN board placement, side to
+// move, castling/en-passant fields and move metadata. Returns a normalized
+// state object or null so callers can safely fall back to DOM detection when
+// the bridge is missing, stale or corrupt.
+function parsePageBridge(raw, now, maxAgeMs) {
+  if (raw == null) return null;
+  let p = raw;
+  if (typeof raw === 'string') {
+    try { p = JSON.parse(raw); } catch (e) { return null; }
+  }
+  if (!p || typeof p !== 'object' || p.v !== 1) return null;
+  if (typeof p.fen !== 'string' || !p.fen) return null;
+  const at = Number(p.at);
+  if (!Number.isFinite(at) || at <= 0) return null;
+  const t = now != null ? Number(now) : Date.now();
+  const maxAge = maxAgeMs != null ? Number(maxAgeMs) : 3500;
+  const age = t - at;
+  if (!Number.isFinite(age) || age > maxAge || age < -5000) return null;
+  const parts = p.fen.trim().split(/\s+/);
+  if (parts.length < 4) return null;
+  const boardFen = parts[0];
+  if (!/[Kk]/.test(boardFen)) return null;
+  const ranks = boardFen.split('/');
+  if (ranks.length !== 8) return null;
+  for (const rank of ranks) {
+    let n = 0;
+    for (const c of rank) {
+      if ('12345678'.includes(c)) n += parseInt(c, 10);
+      else if ('pnbrqkPNBRQK'.includes(c)) n += 1;
+      else return null;
+    }
+    if (n !== 8) return null;
+  }
+  const turn = parts[1] === 'b' ? 'b' : parts[1] === 'w' ? 'w' : null;
+  if (!turn) return null;
+  const castling = /^(K?Q?k?q?|-)$/.test(parts[2]) ? parts[2] : '-';
+  const ep = /^([a-h][1-8]|-)$/.test(parts[3]) ? parts[3] : '-';
+  let lastMove = null;
+  if (p.lastMove && typeof p.lastMove === 'object' &&
+      typeof p.lastMove.from === 'string' && typeof p.lastMove.to === 'string' &&
+      /^[a-h][1-8]$/.test(p.lastMove.from) && /^[a-h][1-8]$/.test(p.lastMove.to)) {
+    lastMove = {
+      from: p.lastMove.from, to: p.lastMove.to,
+      san: typeof p.lastMove.san === 'string' ? p.lastMove.san : '',
+      color: p.lastMove.color === 'w' || p.lastMove.color === 'b' ? p.lastMove.color : null,
+    };
+  }
+  const historyLen = Number.isFinite(Number(p.historyLen)) && Number(p.historyLen) >= 0
+    ? Math.floor(Number(p.historyLen)) : 0;
+  const sansTail = Array.isArray(p.sansTail) ? p.sansTail.slice(-12).map(x => String(x)) : [];
+  const playingAs = p.playingAs === 'w' || p.playingAs === 'b' ? p.playingAs : null;
+  return {
+    v: 1, at, age, fen: p.fen.trim(), boardFen, turn,
+    castling, ep, lastMove, historyLen, sansTail, playingAs,
+    state: typeof p.state === 'string' ? p.state : null,
+    gameOver: typeof p.gameOver === 'boolean' ? p.gameOver : null,
+  };
+}
+
 // Screen grid position (col,row 0..7 from top-left as displayed) for a UCI
 // move's from/to squares, honouring board orientation. Pure: unit-tested.
 // Highlight rendering uses this + the board's live rect in fixed-position
@@ -586,22 +647,21 @@ function beastMovetimeMs(mode) {
   return 5000;
 }
 // Human mode search budget. It needs enough depth for honest MultiPV
-// candidate grades, but in a 1-minute (bullet) game a full second of engine
-// time on every move burns the whole clock. Fast clock readings (<= 75s) get
-// a shorter budget; the last 15 seconds get shorter still.
+// candidate grades, but fast per-move timing matters more than a full second
+// of engine time: v6.3.2 halved the budgets so a routine move (search +
+// human think beat) lands around ~1s instead of 2s+. Opening moves are played
+// from memory (a short verification search is plenty — the human picker is
+// dominated by the observed opening book); fast clocks get shorter budgets
+// and the last 15 seconds shorter still.
 function humanMovetimeMs(mode, myTimeMs, opening) {
-  if (mode === 'puzzle-rush') return 700;
-  if (mode !== 'game') return 1000;
+  if (mode === 'puzzle-rush') return 450;
+  if (mode !== 'game') return 600;
   if (myTimeMs != null) {
-    if (myTimeMs < 15000) return opening ? 300 : 350;
-    if (myTimeMs <= 75000) return opening ? 400 : 600;
+    if (myTimeMs < 15000) return 200;
+    if (myTimeMs <= 75000) return opening ? 250 : 350;
   }
-  // Opening moves are played from memory: real players snap them out in a
-  // fraction of a second. A short verification search is plenty there (the
-  // human picker is dominated by the observed opening book), so the bot's
-  // first moves are not stuck behind a full second of engine time.
-  if (opening) return 400;
-  return 1000;
+  if (opening) return 250;
+  return 500;
 }
 // Brilliant mode needs deep MultiPV to spot sound sacrifices and their
 // follow-up tactics; 5s in normal games (2.5s in Puzzle Rush), shortened on
@@ -1318,23 +1378,26 @@ function humanRepertoirePlan(history, elo, style) {
 }
 
 // --- Human premoves -----------------------------------------------------------
-// Pick a safe, obvious premove while the OPPONENT is to move (so it becomes
-// our move next). A premove is only returned when it is clearly right:
+// Pick a FORCED, obvious premove while the OPPONENT is to move (so it becomes
+// our move next). Only clearly forced/obvious replies are returned (v6.3.2):
 //   1. recapture — our piece on X is an attractive target and one defender Y
 //      can safely capture on X after EVERY legal opponent capture onto X. If
 //      the opponent does not capture, Y->X is illegal on our own piece, so the
 //      site cancels the premove by itself;
-//   2. forced reply — an opponent check that leaves us exactly one legal move
-//      (also legal after every plausible reply);
-//   3. book / PV — our book or engine choice after the opponent's likely
-//      reply, and legal after ALL plausible replies (a surprise check or
-//      capture cancels it instead of triggering it);
-//   4. cautious castling — castling is legal after every plausible reply
-//      (never in check / through check) and is book or PV supported.
-// opts: { board, side (OUR colour), history, elo, style, bookWeights (for the
-//         opponent's next move), pv (analysis of this opponent-to-move
-//         position), castleLost, epSquare }. Returns { uci, reason, reply } or
-//         null. Pure and deterministic (unit-tested).
+//   2. forced reply — after a legal opponent move that leaves us exactly ONE
+//      legal move (a check with a single answer), and that move is never legal
+//      after any opponent move where it is not the unique reply. So the
+//      premove can only ever fire when it is literally forced — any other
+//      opponent move either cancels it (illegal) or is also forcing;
+//   3. guaranteed mate-in-1 — the same move is legal AND checkmates after
+//      EVERY legal opponent reply.
+// Speculative book/PV/castling "likely best move" premoves are intentionally
+// NOT returned any more: premoving a guess can fire a move the position no
+// longer calls for. `pv` / `bookWeights` / Elo / history are accepted for
+// backwards compatibility and ignored.
+// opts: { board, side (OUR colour), castleLost, epSquare }
+// Returns { uci, reason: 'recapture'|'forced'|'mate', reply } or null.
+// Pure and deterministic (unit-tested).
 function humanPickPremove(opts) {
   const o = opts || {};
   const board = o.board, side = o.side;
@@ -1344,62 +1407,26 @@ function humanPickPremove(opts) {
   // reliably and can hold the autoplay lock; ordinary promotions still play
   // normally on our own turn.)
   const opp = oppColor(side);
-  const e = Math.max(100, Math.min(3600, Math.round(o.elo) || 1400));
-  // Book support is only meaningful when the move history is known from the
-  // start position (history: [] = start position; null/undefined = mid-game
-  // attach: never pretend an arbitrary capture UCI is an opening move).
-  const historyKnown = Array.isArray(o.history);
-  const history = (o.history || []).filter(Boolean);
   const castleLost = o.castleLost || '';
   const epSquare = o.epSquare || '-';
   const val = (p) => p ? (PIECE_VALUE[p.toLowerCase()] || 0) : 0;
   const oppLegal = legalMoves(board, opp, { castleLost, epSquare });
   if (!oppLegal.length) return null;
-  const oppLegalSet = new Set(oppLegal);
 
-  // Plausible opponent replies: engine expectation (PV[0]), the opponent's
-  // book weights (top 3) and every available capture on one of our pieces.
-  const plausible = [];
-  const addPlausible = (m) => {
-    if (m && oppLegalSet.has(m) && plausible.indexOf(m) < 0) plausible.push(m);
+  // Per-reply states are built lazily (only for replies we actually inspect)
+  // and cached: board after the reply, rights/ep after it and our legal moves.
+  const replyStates = new Map();
+  const stateAfter = (m) => {
+    let st = replyStates.get(m);
+    if (st) return st;
+    const b1 = applyUci(board, m);
+    const c1 = mergeCastleLost(castleLost, castleRightsLostByMove(board, m));
+    const e1 = epSquareAfter(board, m);
+    st = { board: b1, castleLost: c1, epSquare: e1,
+      legal: legalMoves(b1, side, { castleLost: c1, epSquare: e1 }) };
+    replyStates.set(m, st);
+    return st;
   };
-  const pv = (o.pv || []).filter(x => typeof x === 'string' && x.length >= 4);
-  if (pv[0]) addPlausible(pv[0]);
-  if (o.bookWeights) {
-    const bw = Object.keys(o.bookWeights)
-      .filter(m => o.bookWeights[m] > 0 && oppLegalSet.has(m))
-      .sort((a, b) => (o.bookWeights[b] - o.bookWeights[a]) || (a < b ? -1 : 1));
-    for (const m of bw.slice(0, 3)) addPlausible(m);
-  }
-  const capturesOn = new Map(); // target square -> [opponent capture uci]
-  for (const m of oppLegal) {
-    const to = m.slice(2, 4), T = sqToRC(to), tgt = board[T.r][T.f];
-    if (tgt && pieceColor(tgt) === side) {
-      if (!capturesOn.has(to)) capturesOn.set(to, []);
-      capturesOn.get(to).push(m);
-      addPlausible(m);
-    }
-  }
-  if (!plausible.length) return null;
-
-  // State after each plausible reply.
-  const afterReply = new Map();
-  for (const r of plausible) {
-    const b1 = applyUci(board, r);
-    const c1 = mergeCastleLost(castleLost, castleRightsLostByMove(board, r));
-    const e1 = epSquareAfter(board, r);
-    afterReply.set(r, {
-      board: b1, castleLost: c1, epSquare: e1,
-      legal: legalMoves(b1, side, { castleLost: c1, epSquare: e1 }),
-    });
-  }
-  // Moves that are legal after EVERY plausible reply.
-  const common = new Set(afterReply.get(plausible[0]).legal);
-  for (const r of plausible) {
-    const set = new Set(afterReply.get(r).legal);
-    for (const u of [...common]) if (!set.has(u)) common.delete(u);
-  }
-  if (!common.size) return null;
 
   let best = null;
   const consider = (cand) => {
@@ -1411,6 +1438,16 @@ function humanPickPremove(opts) {
     if (!best || cand.score > best.score || (cand.score === best.score && cand.uci < best.uci)) best = cand;
   };
 
+  // Captures on our pieces (target square -> [opponent capture uci]).
+  const capturesOn = new Map();
+  for (const m of oppLegal) {
+    const to = m.slice(2, 4), T = sqToRC(to), tgt = board[T.r][T.f];
+    if (tgt && pieceColor(tgt) === side) {
+      if (!capturesOn.has(to)) capturesOn.set(to, []);
+      capturesOn.get(to).push(m);
+    }
+  }
+
   // --- 1) Recapture premoves -------------------------------------------------
   for (const [to, caps] of capturesOn) {
     const T = sqToRC(to);
@@ -1418,12 +1455,12 @@ function humanPickPremove(opts) {
     const vType = victim.toLowerCase();
     if (vType === 'k') continue;
     const vVal = val(victim);
-    // Every legal defender of X must be able to recapture safely after every
-    // opponent capture on X.
+    // One of our defenders on X must be able to recapture safely after EVERY
+    // legal opponent capture on X.
     const recInfo = new Map(); // recapture uci -> worst-case info
     let feasible = true;
     for (const cap of caps) {
-      const st = afterReply.get(cap);
+      const st = stateAfter(cap);
       const recs = st.legal.filter(m => m.slice(2, 4) === to && m.length === 4);
       if (!recs.length) { feasible = false; break; }
       const F = sqToRC(cap.slice(0, 2));
@@ -1452,7 +1489,7 @@ function humanPickPremove(opts) {
       // The recapture must be legal after EVERY opponent capture onto X.
       let allCaps = true;
       for (const cap of caps) {
-        if (!afterReply.get(cap).legal.includes(rec)) { allCaps = false; break; }
+        if (!stateAfter(cap).legal.includes(rec)) { allCaps = false; break; }
       }
       if (!allCaps) continue;
       consider({ uci: rec, reason: 'recapture', reply: info.cap,
@@ -1460,62 +1497,64 @@ function humanPickPremove(opts) {
     }
   }
 
-  // --- 2) Book / PV / forced-reply premoves ---------------------------------
-  const support = new Map(); // uci -> { score, hasPv, hasBook, reply }
-  const addSupport = (u, pts, kind, reply) => {
-    if (!u || !common.has(u)) return;
-    const prev = support.get(u) || { score: 0, hasPv: false, hasBook: false, reply: null };
-    prev.score += pts;
-    if (kind === 'pv') prev.hasPv = true;
-    if (kind === 'book') prev.hasBook = true;
-    if (!prev.reply) prev.reply = reply;
-    support.set(u, prev);
-  };
-  for (const r of plausible) {
-    const st = afterReply.get(r);
-    // Opponent reply leaves us exactly ONE legal move: forced reply.
-    if (st.legal.length === 1) addSupport(st.legal[0], 2.2, 'forced', r);
-    // Our book / repertoire choice after this reply.
-    if (historyKnown && history.length + 1 <= 16) {
-      const wNext = humanBookWeights(history.concat(r), e, o.style);
-      if (wNext) {
-        let top = null, topW = 0, total = 0;
-        for (const u of Object.keys(wNext)) {
-          const w = wNext[u];
-          if (!(w > 0) || !common.has(u)) continue;
-          total += w;
-          if (w > topW || (w === topW && (!top || u < top))) { top = u; topW = w; }
-        }
-        if (top && total > 0) addSupport(top, 1.6 * (topW / total), 'book', r);
-      }
-    }
-  }
-  // PV-supported: the engine expects opponent reply pv[0], then our pv[1].
-  if (pv.length >= 2 && pv[1] && oppLegalSet.has(pv[0]) && common.has(pv[1])) {
-    const st = afterReply.get(pv[0]);
-    if (st && st.legal.includes(pv[1])) addSupport(pv[1], 2.0, 'pv', pv[0]);
-  }
-  // Forced replies to any legal opponent check: if a check leaves us exactly
-  // one legal move and that move is common to all plausible replies, premove it.
+  // --- 2) Forced replies -----------------------------------------------------
+  // Candidate replies are our unique legal move after an opponent check.
+  const forcedCandidates = new Map(); // our uci -> opponent move that forces it
   for (const m of oppLegal) {
     const bm = applyUci(board, m);
-    if (!isInCheck(bm, side)) continue;
-    const cm = mergeCastleLost(castleLost, castleRightsLostByMove(board, m));
-    const em = epSquareAfter(board, m);
-    const lm = legalMoves(bm, side, { castleLost: cm, epSquare: em });
-    if (lm.length === 1) addSupport(lm[0], 2.0, 'forced', m);
+    if (!isInCheck(bm, side)) continue; // unique legal move only happens in check
+    const st = stateAfter(m);
+    if (st.legal.length !== 1) continue;
+    const u = st.legal[0];
+    if (u.length !== 4) continue; // promotion premove: never premoved
+    if (!forcedCandidates.has(u)) forcedCandidates.set(u, m);
   }
-  for (const [u, s] of support) {
-    if (s.score < 1.0) continue;
-    const F = sqToRC(u.slice(0, 2)), T = sqToRC(u.slice(2, 4));
-    const pc = board[F.r] && board[F.r][F.f];
-    const isCastle = !!(pc && pc.toLowerCase() === 'k' && Math.abs(T.f - F.f) === 2);
-    // Cautious castling must be book/PV supported by a decent margin.
-    if (isCastle && s.score < 1.2) continue;
-    const reason = isCastle ? 'castle'
-      : s.hasPv ? 'pv' : s.hasBook ? 'book' : 'forced';
-    const rank = 12 + Math.min(18, s.score * 10) - (isCastle ? 2 : 0);
-    consider({ uci: u, reason, reply: s.reply, score: rank });
+  if (forcedCandidates.size) {
+    // Forced-only safety check: the premove must never be legal after an
+    // opponent move where it is NOT the unique legal reply (otherwise it
+    // would fire unforced when the opponent plays something else). If it is
+    // illegal for some reply the site simply cancels the premove — safe.
+    for (const [u, reply] of forcedCandidates) {
+      let onlyWhenForced = true;
+      for (const m of oppLegal) {
+        const st = stateAfter(m);
+        if (!st.legal.includes(u)) continue; // cancelled on this reply
+        if (st.legal.length !== 1) { onlyWhenForced = false; break; }
+      }
+      if (onlyWhenForced) consider({ uci: u, reason: 'forced', reply, score: 24 });
+    }
+  }
+
+  // --- 3) Guaranteed mate-in-1 ----------------------------------------------
+  // The same move is legal AND checkmates after EVERY legal opponent reply.
+  const isMateAfter = (st, u) => {
+    const b2 = applyUci(st.board, u);
+    const c2 = mergeCastleLost(st.castleLost, castleRightsLostByMove(st.board, u));
+    const e2 = epSquareAfter(st.board, u);
+    if (!isInCheck(b2, opp)) return false;
+    return legalMoves(b2, opp, { castleLost: c2, epSquare: e2 }).length === 0;
+  };
+  // Intersect our legal moves across every opponent reply, stopping as soon
+  // as the intersection is empty (almost always after the first two replies).
+  let common = null, allStates = null;
+  for (const m of oppLegal) {
+    const st = stateAfter(m);
+    if (!allStates) allStates = [];
+    allStates.push(st);
+    if (!common) common = new Set(st.legal);
+    else {
+      const set = new Set(st.legal);
+      for (const u of [...common]) if (!set.has(u)) common.delete(u);
+    }
+    if (!common.size) break;
+  }
+  if (common && common.size && allStates.length === oppLegal.length) {
+    for (const u of common) {
+      if (u.length !== 4) continue;
+      if (allStates.every(st => isMateAfter(st, u))) {
+        consider({ uci: u, reason: 'mate', reply: null, score: 42 });
+      }
+    }
   }
   return best ? { uci: best.uci, reason: best.reason, reply: best.reply || null } : null;
 }
@@ -2430,9 +2469,13 @@ function humanPickMove(opts) {
 //    pace — ~42% of the way to their recent think time in the middlegame and
 //    ~20% in the opening, capped so a slow/AFK opponent can never pin our
 //    moves to a ceiling (slow: at most +40% + 300ms; bullet +20% + 100ms)
-//  - opening/book moves are capped tightly (book <= 1.0s, first <= 1.2s,
-//    opening <= 1.8s, any move <= 6s or 7.5s with >3 minutes left) and never
-//    take a critical-think or deep-tank boost
+//  - opening/book moves are capped tighter than calculation (book <= 0.8s,
+//    first <= 1.1s, opening <= 1.2s, any move <= 4s or 4.5s with >3 minutes
+//    left) and never take a critical-think or deep-tank boost
+// v6.3.2: the calibrated 1.0x base is kept (v6.3.1's 0.5x compression made
+// Human mode feel as fast as Fast mode). The extreme 6-7.5s tanks are trimmed
+// by the caps above, and main.js waits the full think beat after analysis in
+// normal games so Human mode visibly thinks longer than Fast/Beast.
 // opts: {elo, mode, complexity, isCapture, isCheck, isRecapture, isBook,
 // isFirstMove, isCritical, moveNumber, phase, materialDiff, isBlunder, tilt,
 // style, myTimeMs, oppTimeMs, oppPaceMs, prevThinkMs, rng}. Returns ms.
@@ -2607,17 +2650,19 @@ function humanThinkDelayMs(opts) {
   // lockstep).
   delay *= 0.88 + rng() * 0.26;
 
-  // 12) Caps. Routine moves peak at 6s (7.5s with >3 minutes left). Opening
-  // moves are quick: opening phase <= 1.8s, book/early <= 1.0s, first move
-  // <= 1.2s. Fast controls (<= 75s on the clock) never let one move eat more
-  // than ~3.5% of the remaining clock (300ms floor), and no move may ever
-  // burn more than 5% of the clock.
-  let cap = o.mode === 'puzzle-rush' ? 2600 : o.mode === 'puzzle' ? 6000
-    : (myMs != null && myMs > 180000 ? 7500 : 6000);
-  if (inOpening || earlyMove) cap = Math.min(cap, 1800);
-  if (openingBook) cap = Math.min(cap, 1000);
-  if (isFirst) cap = Math.min(cap, 1200);
-  if (o.isRecapture) cap = Math.min(cap, 2400); // a recapture is never a 6s think
+  // 12) Caps. Routine moves peak at 4s (4.5s with >3 minutes left), so Human
+  // mode thinks visibly longer than Fast/Beast without v6.3.1's 6-7.5s tanks.
+  // Opening moves are quick: opening phase <= 1.2s, book/early <= 0.8s, first
+  // move <= 1.1s, recaptures <= 1.2s. Fast controls (<= 75s on the clock)
+  // never let one move eat more than ~3.5% of the remaining clock (300ms
+  // floor), and no game move may ever burn more than 5% of the clock (180ms
+  // floor).
+  let cap = o.mode === 'puzzle-rush' ? 1800 : o.mode === 'puzzle' ? 4500
+    : (myMs != null && myMs > 180000 ? 4500 : 4000);
+  if (inOpening || earlyMove) cap = Math.min(cap, 1200);
+  if (openingBook) cap = Math.min(cap, 800);
+  if (isFirst) cap = Math.min(cap, 1100);
+  if (o.isRecapture) cap = Math.min(cap, 1200); // a recapture is never a long think
   if (fastClock) delay = Math.min(delay, Math.max(300, myMs * 0.035));
   if (o.mode === 'game' && myMs != null) delay = Math.min(delay, Math.max(180, myMs * 0.05));
   return Math.round(Math.max(floorMs, Math.min(cap, delay)));
