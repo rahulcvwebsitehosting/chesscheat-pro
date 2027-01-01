@@ -1284,10 +1284,28 @@ check('time pressure: v6.3.3 scramble thresholds are gentle (no whole-game press
   /clocksPick\.mineMs < 10000\) timePressure = 0\.8/.test(mainSrcForPromo) &&
   /clocksPick\.mineMs < 20000\) timePressure = 0\.45/.test(mainSrcForPromo) &&
   /clocksPick\.mineMs < 40000\) timePressure = 0\.2/.test(mainSrcForPromo));
+// v6.3.4: Human mode + autoplay in EVERY Chess.com mode (games, live, daily,
+// puzzles, Puzzle Rush, analysis) and multi-board robustness.
+const bridgeSrcForModes = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'page-bridge.js'), 'utf8');
+check('v6.3.4: Human mode applies in every mode (games, puzzles, Puzzle Rush) and forces autoplay on',
+  /if \(humanModeEnabled\) autoplayEnabled = true;/.test(mainSrcForPromo) &&
+  /e\.target\.checked \|\| humanModeEnabled/.test(mainSrcForPromo) &&
+  /if \(humanModeEnabled && S\.liveLines && isYourTurn\(\)\)/.test(mainSrcForPromo) &&
+  /Human think time: applies in EVERY mode/.test(mainSrcForPromo) &&
+  /function startHumanAutoplayIfNeeded/.test(mainSrcForPromo) &&
+  /startHumanAutoplayIfNeeded\(10\)/.test(mainSrcForPromo) &&
+  /autoStartCancelled/.test(mainSrcForPromo));
+check('v6.3.4: bridge + live-board FEN work in every mode; game URLs are never misread as puzzles',
+  /const bridge = readPageBridgeState\(\);/.test(mainSrcForPromo) &&
+  /function activeBoardEl\(\)/.test(mainSrcForPromo) &&
+  (mainSrcForPromo.match(/document\.querySelector\('wc-chess-board'\)/g) || []).length === 1 &&
+  /play\\\/online/.test(mainSrcForPromo) &&
+  /querySelectorAll\('wc-chess-board'\)/.test(bridgeSrcForModes) &&
+  /histFensLen/.test(bridgeSrcForModes));
 check('page bridge: manifest declares the MAIN-world document_start content script',
   (() => {
     const man = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
-    return man.version === '6.3.3' && Array.isArray(man.content_scripts) &&
+    return man.version === '6.3.4' && Array.isArray(man.content_scripts) &&
       man.content_scripts.some(cs => cs.world === 'MAIN' && cs.run_at === 'document_start' &&
         Array.isArray(cs.js) && cs.js.includes('scripts/page-bridge.js'));
   })());

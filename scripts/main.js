@@ -27,6 +27,11 @@ var brilliantModeEnabled = false; // attacking sacrifice / Brilliant (!!) huntin
 var rankPushEnabled = true;   // auto-start the next game (same mode) after game over
 var moveBadgesEnabled = true; // on-board move-quality symbols (brilliant/best/blunder…)
 var evalBarEnabled = true; // built-in eval rail beside the board
+// Human-mode auto-start bookkeeping: Human mode auto-starts analysis/autoplay
+// in EVERY chess.com mode, but a manual Stop (autoStartCancelled) must be
+// respected until the user starts again or re-toggles Human mode.
+var autoStartCancelled = false;
+var autoStartInFlight = false;
 
 // Persisted settings (depth + autoplay + fast/beast mode + board display)
 try {
@@ -48,6 +53,9 @@ try {
   if (brilliantModeEnabled) { fastModeEnabled = false; beastModeEnabled = false; humanModeEnabled = false; }
   else if (humanModeEnabled) { fastModeEnabled = false; beastModeEnabled = false; }
   else if (beastModeEnabled) fastModeEnabled = false;
+  // Human mode always means autoplay: enable it wherever the user plays
+  // (games, puzzles, Puzzle Rush, analysis, ...) without a second toggle.
+  if (humanModeEnabled) autoplayEnabled = true;
 } catch (e) {}
 function saveSettings() {
   try {
@@ -61,6 +69,45 @@ function saveSettings() {
   } catch (e) {}
 }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+// Autoplay status text shared by the panel sync and the toggle handlers.
+function autoplayStatusText() {
+  if (!autoplayEnabled) return 'Off';
+  if (humanModeEnabled) return 'On — Human mode autoplay (all modes)';
+  return hackRunning ? 'On — watching for your turn' : 'On — will move for you once analysis starts';
+}
+// Human mode always runs with autoplay in every Chess.com mode: when Human mode
+// is switched on (or loaded from settings) and analysis is not running yet,
+// start it automatically once the board is available (with a couple of retries
+// while a game/puzzle finishes loading).
+function startHumanAutoplayIfNeeded(maxAttempts) {
+  if (!humanModeEnabled || hackRunning || autoStartCancelled || autoStartInFlight) return;
+  const maxTries = maxAttempts != null ? maxAttempts : 8;
+  autoStartInFlight = true;
+  const attempt = (n) => {
+    if (!humanModeEnabled || hackRunning || autoStartCancelled) { autoStartInFlight = false; return; }
+    try {
+      Promise.resolve(startAnalysis()).then((result) => {
+        if (result && result.status) {
+          autoStartInFlight = false;
+          hackRunning = true;
+          updateUIState(true);
+          console.log('[ChessCheat] Human mode: auto-started analysis/autoplay');
+        } else if (n < maxTries) {
+          setTimeout(() => attempt(n + 1), 1500);
+        } else {
+          autoStartInFlight = false;
+        }
+      }).catch(() => {
+        if (n < maxTries) setTimeout(() => attempt(n + 1), 1500);
+        else autoStartInFlight = false;
+      });
+    } catch (e) {
+      if (n < maxTries) setTimeout(() => attempt(n + 1), 1500);
+      else autoStartInFlight = false;
+    }
+  };
+  attempt(0);
+}
 
 // Session state
 const S = {
@@ -460,9 +507,43 @@ function injectStyles() {
 }
 
 /* ============================ BOARD READING ============================ */
+// Pick the real, visible board element. Chess.com pages (live games, review,
+// analysis, puzzles) can render more than one `wc-chess-board` (hidden /
+// preview / sidebar boards); blindly taking querySelector()'s first match can
+// point the extension at a board that never changes. Prefer a visible board
+// with a live Chess.com game controller, then the largest visible board, and
+// fall back to the first one.
+function boardIsVisible(el) {
+  if (!el) return false;
+  try { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; } catch (e) { return false; }
+}
+function activeBoardEl() {
+  let boards = [];
+  try { boards = Array.from(document.querySelectorAll('wc-chess-board')); } catch (e) {}
+  if (!boards.length) { try { const one = document.querySelector('wc-chess-board'); if (one) boards = [one]; } catch (e) {} }
+  if (!boards.length) return null;
+  if (boards.length === 1) return boards[0];
+  const visible = boards.filter(boardIsVisible);
+  const pool = visible.length ? visible : boards;
+  for (const b of pool) {
+    try {
+      const g = b.game || b.gameController;
+      if (g && (typeof g.getFEN === 'function' || typeof g.getFen === 'function')) return b;
+    } catch (e) {}
+  }
+  let best = pool[0], bestArea = -1;
+  for (const b of pool) {
+    try {
+      const r = b.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > bestArea) { bestArea = area; best = b; }
+    } catch (e) {}
+  }
+  return best;
+}
 function getFenString() {
   let fen = '', empty = 0;
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   if (!boardEl) return '';
   const pieces = boardEl.querySelectorAll('.piece');
   // Cache square -> piece class in one pass (square ids are absolute board
@@ -524,7 +605,7 @@ function readPageFullFen() {
     if (bridge && bridge.fen) return bridge.fen;
   } catch (e) {}
   try {
-    const el = document.querySelector('wc-chess-board');
+    const el = activeBoardEl();
     if (!el) return null;
     const sources = [el.game, el.game && el.game.game];
     for (const g of sources) {
@@ -543,10 +624,10 @@ function readPageFullFen() {
 // game FEN wins when available (it never shows an animation transient or a
 // premove's visual relocation); otherwise read the DOM board as before.
 function liveBoardFen() {
-  if (S.mode === 'game') {
-    const b = readPageBridgeState();
-    if (b && b.boardFen) return b.boardFen;
-  }
+  // In EVERY mode (games, puzzles, Puzzle Rush) the bridge's clean game FEN
+  // wins when available; DOM reading is the fallback.
+  const b = readPageBridgeState();
+  if (b && b.boardFen) return b.boardFen;
   return getFenString();
 }
 
@@ -604,19 +685,25 @@ function detectMode() {
   if (/puzzle-rush|puzzle\/rush|rush/.test(url) && /puzzle/.test(url)) return 'puzzle-rush';
   if (/puzzle-rush|puzzle\/rush/.test(url)) return 'puzzle-rush';
   if (/puzzles?(\/|$)/.test(url) || /daily-puzzle/.test(url)) return 'puzzle';
-  // DOM fallbacks — ignore nav/menu links advertising Puzzle Rush (they exist
-  // on ordinary puzzle and game pages too); only in-layout, visible,
-  // non-anchor elements count.
+  // v6.3.4: known game surfaces (live/daily games, Play vs Computer, Play
+  // Online, analysis) are ALWAYS games. The old DOM heuristics matched any
+  // visible `[class*="puzzle"]` promo/widget on the page and could classify a
+  // live game as a puzzle — disabling the bridge, enabling puzzle-side
+  // guessing and stalling autoplay after the first move.
+  if (/^\/(game|live|analysis|play\/computer|play\/online|play\/friend|play\/bots?|play)(\/|$)/.test(url)) return 'game';
+  // DOM fallbacks for other URLs — ignore nav/menu links and sidebar puzzle
+  // promos (they exist on ordinary game pages too); require board-like
+  // elements that are visible and outside the extension panel.
   const inLayoutHit = (sel) => {
     for (const el of document.querySelectorAll(sel)) {
-      if (el.closest('a, nav, header, footer')) continue;
+      if (el.closest('a, nav, header, footer, #cc-panel')) continue;
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) return true;
     }
     return false;
   };
   if (inLayoutHit('[data-testid*="puzzle-rush"], [class*="puzzle-rush"], [class*="puzzleRush"], [data-testid*="rush-timer"], [class*="rush-streak"]')) return 'puzzle-rush';
-  if (inLayoutHit('[data-testid*="puzzle"], [class*="daily-puzzle"], [class*="puzzle-board"]')) return 'puzzle';
+  if (inLayoutHit('[data-testid*="puzzle-board"], [class*="puzzle-board"], [class*="daily-puzzle"], wc-chess-board[class*="puzzle"]')) return 'puzzle';
   return 'game';
 }
 
@@ -1070,7 +1157,7 @@ function updateBadges() {
   if (title) title.textContent = isYourTurn()
     ? (brilliantModeEnabled && S.mode === 'game'
         ? 'Brilliant path (!!) — and why'
-        : humanModeEnabled && S.mode === 'game'
+        : humanModeEnabled
           ? 'Human move (~' + humanElo + ') — and why'
           : S.mode === 'game' ? 'Your best move — and why' : 'Puzzle solution — and why')
     : (S.mode === 'game' ? 'Opponent to move — waiting for their move' : 'Bot to move — waiting for their move');
@@ -1102,6 +1189,8 @@ function updateUIState(isRunning) {
     status.classList.add('active');
     statusText.textContent = 'Active';
     if (bestMove) { bestMove.classList.add('calculating'); bestMove.classList.remove('ready'); bestMove.textContent = 'Calculating...'; }
+    const apRun = document.getElementById('cc-autoplay-status');
+    if (apRun) apRun.textContent = autoplayStatusText();
   } else {
     btn.classList.remove('stop');
     btn.innerHTML = '<span id="cc-toggle-text">Start analysis</span>';
@@ -1111,7 +1200,7 @@ function updateUIState(isRunning) {
     setWhy('cc-why-main', []); setWhy('cc-why-reply', []); setWhy('cc-why-opp-last', []);
     ['cc-reply-card', 'cc-opp-last-card'].forEach(id => { const e = document.getElementById(id); if (e) e.style.display = 'none'; });
     const ap = document.getElementById('cc-autoplay-status');
-    if (ap) ap.textContent = autoplayEnabled ? 'On — will move for you' : 'Off';
+    if (ap) ap.textContent = autoplayStatusText();
   }
 }
 
@@ -1146,7 +1235,7 @@ function renderEvalRail() {
   const label = document.getElementById('cc-eval-rail-label');
   if (!rail || !label) return;
   if (!evalBarEnabled) { rail.style.display = 'none'; label.style.display = 'none'; return; }
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   const score = S.evalScore;
   if (!boardEl || !score) { rail.style.display = 'none'; label.style.display = 'none'; return; }
   const rect = boardEl.getBoundingClientRect();
@@ -1193,7 +1282,7 @@ function clearHighlights() {
 // high z-index always show, and they also survive board re-renders because
 // every tick()/applyHighlights() call re-derives their position.
 function renderHighlightBoxes() {
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   if (!boardEl) return;
   const rect = boardEl.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
@@ -1263,7 +1352,7 @@ function renderMoveBadge() {
     clearMoveBadge();
     return;
   }
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   if (!boardEl) { clearMoveBadge(); return; }
   const rect = boardEl.getBoundingClientRect();
   if (!rect.width || !rect.height) { clearMoveBadge(); return; }
@@ -1409,7 +1498,7 @@ function gradeLastPlayedMove() {
 
 /* ============================ AUTOPLAY (simulated drag) ============================ */
 function squareCenter(sq) {
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   if (!boardEl) return null;
   const rect = boardEl.getBoundingClientRect();
   const { r, f } = sqToRC(sq);
@@ -1422,7 +1511,7 @@ function squareCenter(sq) {
   };
 }
 function firePointer(type, x, y, el, buttons) {
-  const target = el || document.elementFromPoint(x, y) || document.querySelector('wc-chess-board');
+  const target = el || document.elementFromPoint(x, y) || activeBoardEl();
   if (!target) return;
   const proto = type.startsWith('pointer') ? PointerEvent : MouseEvent;
   // `buttons` matters: during a drag Chess.com ignores moves that report no
@@ -1445,7 +1534,7 @@ function firePointer(type, x, y, el, buttons) {
 // event when it covers part of the board — piece-aimed events always reach
 // the board's handlers through bubbling.
 function pieceElementAt(sq) {
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   if (!boardEl || !sq) return null;
   const { r, f } = sqToRC(sq);
   const keys = ['square-' + sq, 'square-' + (f + 1) + (8 - r)];
@@ -1456,7 +1545,7 @@ function pieceElementAt(sq) {
 }
 // The board's square element for an empty square (if the board renders one).
 function squareElementAt(sq) {
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   if (!boardEl || !sq) return null;
   const { r, f } = sqToRC(sq);
   const num = '' + (f + 1) + (8 - r);
@@ -1471,7 +1560,7 @@ function squareElementAt(sq) {
 // event then goes nowhere and the move silently never happens (the classic
 // "piece gets selected but never moves" autoplay failure). Always re-query.
 function targetAt(sq) {
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   const piece = pieceElementAt(sq);       // a real piece: events bubble to the board
   if (piece) return piece;
   const sqEl = squareElementAt(sq);       // explicit empty-square element
@@ -1497,7 +1586,7 @@ function fireTypes(el, types, x, y, buttons) {
 // picker was open — that was the promotion bug).
 function existingBoardPieces() {
   const set = new Set();
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   if (boardEl) boardEl.querySelectorAll('.piece').forEach(el => set.add(el));
   return set;
 }
@@ -1525,7 +1614,7 @@ async function dragMove(uci, kind, shouldAbort) {
   const a = squareCenter(from), b = squareCenter(dropSq);
   if (!a || !b) return false;
   const prePieces = uci[4] ? existingBoardPieces() : null;
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   const k = INPUT_KINDS[kind] || INPUT_KINDS.both;
   const abortRequested = () => { try { return !!(shouldAbort && shouldAbort()); } catch (e) { return false; } };
   // Abort mid-drag (used by premoves when the opponent moves while our drag is
@@ -1540,7 +1629,7 @@ async function dragMove(uci, kind, shouldAbort) {
   const src = targetAt(from);
   if (!src) return false;
   if (abortRequested()) return false;
-  const humanLike = humanModeEnabled && S.mode === 'game';
+  const humanLike = humanModeEnabled;
   if (humanLike) {
     // Human Mode: curved, jittered drag with variable micro-pauses. Platform
     // behavioural analysis flags perfectly straight, constant-speed synthetic
@@ -1619,7 +1708,7 @@ async function clickMove(uci, kind) {
   if (!a || !b) return false;
   const prePieces = uci[4] ? existingBoardPieces() : null;
   const k = INPUT_KINDS[kind] || INPUT_KINDS.both;
-  const humanLike = humanModeEnabled && S.mode === 'game';
+  const humanLike = humanModeEnabled;
   // Resolve (and dispatch to) each target immediately before using it — the
   // first click makes Chess.com re-render, which detaches the old nodes.
   for (const [sq, p] of [[from, a], [secondSq, b]]) {
@@ -1711,7 +1800,7 @@ async function tryPromotionPicker(uci, prePieces, expectedFen) {
   const typeWord = { q: 'queen', r: 'rook', b: 'bishop', n: 'knight' }[wantType] || '';
   const glyph = { q: '♕', r: '♖', b: '♗', n: '♘' }[wantType] || '';
   const dest = squareCenter(uci.slice(2, 4));
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   const sqSize = boardEl ? boardEl.getBoundingClientRect().width / 8 : 0;
   const promoBoxSel = '[class*="promot"], [class*="Promotion"], [class*="promo"], [data-cy*="promot"], [data-testid*="promot"]';
   const matchesWant = (el) => {
@@ -2027,8 +2116,9 @@ function maybeAutoplay() {
     // Turbo attacking tempo: short calculation beat so moves come quickly.
     delay = 90 + Math.round(Math.random() * 140);
   }
-  if (humanModeEnabled && S.mode === 'game') {
-    // Human think time: varies with the position and the move, never instant.
+  if (humanModeEnabled) {
+    // Human think time: applies in EVERY mode (games, puzzles, Puzzle Rush).
+    // Varies with the position and the move, never instant.
     // Complexity = how many engine candidates are near-equal (more choices
     // = more thinking); captures/recaptures are spotted faster.
     let complexity = 0.5;
@@ -2107,7 +2197,9 @@ function maybeAutoplay() {
   // time already spent in the engine search still counts so the bot never
   // burns its clock on top of the search.
   let wait = delay;
-  if (humanModelDelay > 0 && humanFastClockNow) {
+  if (humanModelDelay > 0 && (S.mode !== 'game' || humanFastClockNow)) {
+    // Puzzles / Puzzle Rush and fast controls: count the analysis time already
+    // spent as thinking so autoplay stays snappy; normal games wait the full beat.
     const elapsed = Math.max(0, Date.now() - (S.lastChangeAt || Date.now()));
     wait = Math.max(0, delay - elapsed);
   }
@@ -3130,12 +3222,12 @@ function startSearch() {
   // table on every move is a silent multi-second stall.
   sendEngineOptions(engine);
   engine.postMessage('position fen ' + fen);
-  const searchClocks = (humanModeEnabled || brilliantModeEnabled) && S.mode === 'game' ? readClocks() : null;
+  const searchClocks = (humanModeEnabled || brilliantModeEnabled) ? readClocks() : null;
   // Human Mode opening moves (observed move history, first 16 plies) use a
   // shorter verification search — a real player plays the opening from memory
   // and the bot's first moves must not wait a full second of engine time on
   // top of the human think beat.
-  const humanOpening = humanModeEnabled && S.mode === 'game' &&
+  const humanOpening = humanModeEnabled &&
     !!(S.historyFromStart && S.uciHistory && S.uciHistory.length <= 16);
   const goCmd = buildGoCommand({ fast: fastModeEnabled, beast: beastModeEnabled,
     human: humanModeEnabled, brilliant: brilliantModeEnabled,
@@ -3211,10 +3303,11 @@ function finishAnalysis(bestMove) {
     const y = scoreForColor(b.scoreWhite, S.sideToMove) || 0;
     return y - x;
   });
-  if (humanModeEnabled && S.mode === 'game' && S.liveLines && isYourTurn()) {
-    // Sample like a human of the chosen Elo from the MultiPV candidates
-    // (see humanPickMove). The engine still searched at full strength; the
-    // pick — and therefore the explained/played move — is the human one.
+  if (humanModeEnabled && S.liveLines && isYourTurn()) {
+    // Sample like a human of the chosen Elo from the MultiPV candidates in
+    // EVERY mode (games, puzzles, Puzzle Rush) — see humanPickMove. The engine
+    // still searched at full strength; the pick (and therefore the explained/
+    // played move) is the human one.
     const candLines = candLinesAll;
     if (candLines.length > 1) {
       const cpOf = (c) => { const v = scoreForColor(c.scoreWhite, S.sideToMove); return v == null ? null : v * 100; };
@@ -3661,7 +3754,7 @@ function applyDoublePlyState(dp, now, baseFen) {
   }
 }
 function tick() {
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   if (!boardEl) return;
   const now = Date.now();
 
@@ -3685,16 +3778,26 @@ function tick() {
   updateBadges();
 
   const domFen = getFenString();
-  // MAIN-world bridge: in games Chess.com's own game controller gives the
-  // exact board placement, side to move, castling/en-passant fields and ply
-  // count. DOM scraping can miss a move during an animation or show a queued
-  // premove's visual relocation; the bridge FEN has neither problem. When the
-  // bridge is missing/stale (unsupported browser, blocked injection, no game)
-  // we fall back to the DOM board and the existing diff/echo logic below.
-  const bridge = S.mode === 'game' ? readPageBridgeState() : null;
+  // MAIN-world bridge: Chess.com's own game controller gives the exact board
+  // placement, side to move, castling/en-passant fields and ply count in
+  // EVERY mode (games, puzzles, Puzzle Rush, analysis). DOM scraping can miss
+  // a move during an animation or show a queued premove's visual relocation;
+  // the bridge FEN has neither problem. When the bridge is missing/stale
+  // (unsupported browser, blocked injection, no board) we fall back to the DOM
+  // board and the existing diff/echo logic below.
+  const bridge = readPageBridgeState();
   const bridgeActive = !!(bridge && isValidFenPart(bridge.boardFen));
   const fenPart = bridgeActive ? bridge.boardFen : domFen;
   if (!isValidFenPart(fenPart)) return;
+  // Human-mode autoplay watchdog: if analysis is not running yet (board loaded
+  // late, SPA navigation into a new mode, user enabled Human before a board
+  // existed), start it automatically. A manual Stop sets autoStartCancelled so
+  // this never fights the user.
+  if (humanModeEnabled && autoplayEnabled && !hackRunning && !autoStartCancelled && !autoStartInFlight &&
+      now - (S.lastHumanAutoStartAt || 0) > 4000) {
+    S.lastHumanAutoStartAt = now;
+    startHumanAutoplayIfNeeded(4);
+  }
   // Promotion picker open (pawn parked on the back rank): not a settled
   // position — wait for the picker click to resolve the promotion, then
   // diff clean-board → promoted-board as one move.
@@ -3803,7 +3906,7 @@ function tick() {
     if (bridgeNewPos) {
       // A brand-new game (rematch / new game) or a takeback: re-derive
       // everything for this position from the bridge snapshot.
-      S.yourColor = (bridge.playingAs === 'w' || bridge.playingAs === 'b')
+      S.yourColor = (S.mode === 'game' && (bridge.playingAs === 'w' || bridge.playingAs === 'b'))
         ? bridge.playingAs : S.bottomColor;
       S.preAmbiguousBoard = null;
       S.oppPaceMs = null; S.oppTurnStartedAt = 0; // new game: pace re-learns
@@ -3828,7 +3931,8 @@ function tick() {
       // let the fresh analysis below handle the new position. A missed DOM
       // diff can therefore never leave the turn stuck on the wrong side.
       S.preAmbiguousBoard = null;
-      if (bridge.playingAs === 'w' || bridge.playingAs === 'b') S.yourColor = bridge.playingAs;
+      if (S.mode === 'game' && (bridge.playingAs === 'w' || bridge.playingAs === 'b')) S.yourColor = bridge.playingAs;
+      else if (S.mode !== 'game') S.yourColor = S.bottomColor;
       S.sideToMove = bridge.turn;
       S.turnConfirmed = true; S.turnSource = 'bridge';
       S.lastMoveHighlight = bridge.lastMove
@@ -4026,9 +4130,11 @@ function tick() {
     const prevColor = S.yourColor;
     S.preAmbiguousBoard = null;
     applyBridgeAnchor(bridge, S.board);
-    // Also keep our colour anchored to the game controller's playingAs (a
-    // rematch can swap colours; a flipped board must not change who we play).
-    if (bridge.playingAs === 'w' || bridge.playingAs === 'b') S.yourColor = bridge.playingAs;
+    // Also keep our colour anchored to the game controller's playingAs in
+    // games (a rematch can swap colours; a flipped board must not change who
+    // we play). In puzzles/Rush the solver is always the bottom-side player.
+    if (S.mode === 'game' && (bridge.playingAs === 'w' || bridge.playingAs === 'b')) S.yourColor = bridge.playingAs;
+    else if (S.mode !== 'game') S.yourColor = S.bottomColor;
     if (prevSide !== S.sideToMove || prevColor !== S.yourColor) {
       console.log('[ChessCheat] Turn resync:', prevSide, '→', S.sideToMove,
         prevColor !== S.yourColor ? '(yourColor ' + prevColor + '→' + S.yourColor + ', bridge)' : '(bridge)');
@@ -4191,34 +4297,35 @@ function tick() {
 
 /* ============================ START / STOP ============================ */
 async function startAnalysis() {
-  const boardEl = document.querySelector('wc-chess-board');
+  const boardEl = activeBoardEl();
   if (!boardEl) return { status: false, error: 'Chess board not found. Make sure you are on chess.com' };
   S.mode = detectMode();
   const domFen = getFenString();
-  // Prefer the MAIN-world bridge's authoritative game FEN (board, side to
-  // move, castling, en passant, player colour) in games; otherwise read the
-  // DOM board as before.
-  const bridge = S.mode === 'game' ? readPageBridgeState() : null;
+  // Prefer the MAIN-world bridge's authoritative FEN (board, side to move,
+  // castling, en passant, player colour) in EVERY mode (games, puzzles,
+  // Puzzle Rush, analysis); otherwise read the DOM board as before.
+  const bridge = readPageBridgeState();
   const bridgeActive = !!(bridge && isValidFenPart(bridge.boardFen));
   const fenPart = bridgeActive ? bridge.boardFen : domFen;
   if (!isValidFenPart(fenPart)) return { status: false, error: 'Could not read the board yet — wait for it to load, then try again.' };
 
   S.puzzlePath = location.pathname;
   S.bottomColor = detectFlipped(boardEl) ? 'b' : 'w';
-  S.yourColor = bridgeActive && (bridge.playingAs === 'w' || bridge.playingAs === 'b')
+  S.yourColor = (S.mode === 'game' && bridgeActive && (bridge.playingAs === 'w' || bridge.playingAs === 'b'))
     ? bridge.playingAs : S.bottomColor;
-  if (S.mode !== 'game') {
-    // Puzzles: do NOT assume the solver moves next (the bot often moves
-    // first). In-check inference is certain; otherwise solver is only a
-    // guess until tick() confirms it (observed bot move or grace period) —
-    // and puzzle autoplay is gated on that confirmation, so it can never
-    // drag the bot's piece on a guess.
-    const r = resolvePuzzleSide(parseBoard(fenPart), S.yourColor);
-    S.sideToMove = r.side; S.turnConfirmed = r.confirmed; S.turnSource = r.source;
-  } else if (bridgeActive) {
-    // Game mode with the bridge: side to move is authoritative, no voting.
+  if (bridgeActive) {
+    // Bridge available: the FEN's active colour is authoritative in every
+    // mode — no vote, no puzzle-side guessing, no grace-period delay.
     S.sideToMove = bridge.turn;
     S.turnConfirmed = true; S.turnSource = 'bridge';
+  } else if (S.mode !== 'game') {
+    // Puzzles without the bridge: do NOT assume the solver moves next (the bot
+    // often moves first). In-check inference is certain; otherwise solver is
+    // only a guess until tick() confirms it (observed bot move or grace
+    // period) — and puzzle autoplay is gated on that confirmation, so it can
+    // never drag the bot's piece on a guess.
+    const r = resolvePuzzleSide(parseBoard(fenPart), S.yourColor);
+    S.sideToMove = r.side; S.turnConfirmed = r.confirmed; S.turnSource = r.source;
   } else {
     S.sideToMove = voteInitialSide(fenPart, S.bottomColor, S.mode);
     S.turnConfirmed = false; S.turnSource = 'vote';
@@ -4267,6 +4374,8 @@ async function startAnalysis() {
 
 function stopAnalysis() {
   hackRunning = false;
+  autoStartCancelled = true; // manual Stop: don't let Human-mode auto-start fight it
+  autoStartInFlight = false;
   try { localStorage.removeItem('cc-session'); } catch (e) {}
   if (getPlays) { clearInterval(getPlays); getPlays = null; }
   S.searching = false;
@@ -4427,9 +4536,11 @@ function initialize() {
     if (brilliantStatus) brilliantStatus.textContent = brilliantModeEnabled
       ? 'On — sound sacrifices, Brilliant (!!) hunting'
       : 'Off';
+    if (autoplayToggle) autoplayToggle.checked = autoplayEnabled;
+    if (autoplayStatus) autoplayStatus.textContent = autoplayStatusText();
     if (humanToggle) humanToggle.checked = humanModeEnabled;
     if (humanStatus) humanStatus.textContent = humanModeEnabled
-      ? 'On — Behavioral Clone ~' + humanElo
+      ? 'On — Behavioral Clone ~' + humanElo + ' · autoplay all modes'
       : 'Off';
     if (humanEloInput) humanEloInput.value = humanElo;
     if (humanEloStatus) humanEloStatus.textContent = '~' + humanElo;
@@ -4480,6 +4591,7 @@ function initialize() {
     } else {
       toggleBtn.disabled = true;
       toggleBtn.innerHTML = '<span>Starting…</span>';
+      autoStartCancelled = false;
       const result = await startAnalysis();
       if (result.status) { hackRunning = true; updateUIState(true); }
       else alert(result.error);
@@ -4503,14 +4615,22 @@ function initialize() {
     if (humanModeEnabled) {
       fastModeEnabled = false; beastModeEnabled = false; brilliantModeEnabled = false; // Human supersedes both
       if (!S.humanStyle) S.humanStyle = humanNewStyle();
+      // Human mode ALWAYS enables autoplay, in every Chess.com mode.
+      autoplayEnabled = true;
+      if (autoplayToggle) autoplayToggle.checked = true;
+      if (autoplayStatus) autoplayStatus.textContent = autoplayStatusText();
       // Premoves need Chess.com's own "Enable Premoves" setting on; open the
       // settings helper once (auto rate-limited, fail-open) when autoplay is on.
-      if (humanPremoveEnabled && autoplayEnabled) requestChessComPremoveSetup(false);
+      if (humanPremoveEnabled) requestChessComPremoveSetup(false);
     }
     saveSettings();
     syncFastUI();
     clearPlaySchedule();
     if (hackRunning && S.fenPart) requestAnalysis(); // re-search with MultiPV candidates
+    if (humanModeEnabled) {
+      autoStartCancelled = false; // toggling Human mode on arms auto-start again
+      startHumanAutoplayIfNeeded(6); // auto-start if not running yet
+    }
   });
 
   if (humanEloInput) humanEloInput.addEventListener('input', (e) => {
@@ -4604,12 +4724,14 @@ function initialize() {
   });
 
   autoplayToggle.addEventListener('change', (e) => {
-    autoplayEnabled = e.target.checked;
+    // In Human mode autoplay is mandatory (it drives the human-paced play in
+    // every mode), so the switch cannot be turned off while Human mode is on.
+    const want = e.target.checked || humanModeEnabled;
+    if (want !== e.target.checked) e.target.checked = want;
+    autoplayEnabled = want;
     if (!autoplayEnabled) clearPlaySchedule();
     saveSettings();
-    autoplayStatus.textContent = autoplayEnabled
-      ? (hackRunning ? 'On — watching for your turn' : 'On — will move for you once analysis starts')
-      : 'Off';
+    autoplayStatus.textContent = autoplayStatusText();
     if (autoplayEnabled) {
       maybeAutoplay();
       if (humanModeEnabled && humanPremoveEnabled) requestChessComPremoveSetup(false);
@@ -4658,7 +4780,13 @@ function initialize() {
   // silently stop working until the user presses Start again.
   let sessionRunning = false;
   try { sessionRunning = !!(JSON.parse(localStorage.getItem('cc-session') || '{}').running); } catch (e) {}
-  if (sessionRunning) {
+  if (humanModeEnabled) {
+    // Human mode auto-starts autoplay on every page/mode (games, live, daily,
+    // puzzles, Puzzle Rush, analysis); the retry loop waits for the board.
+    startHumanAutoplayIfNeeded(10);
+  } else if (sessionRunning) {
+    // A remembered session resumes after Rank Push / navigation even outside
+    // Human mode.
     const resume = (attempt) => {
       if (hackRunning) return;
       startAnalysis().then(result => {

@@ -22,9 +22,7 @@
     return null;
   };
 
-  function findGame() {
-    let el = null;
-    try { el = document.querySelector('wc-chess-board'); } catch (e) {}
+  function controllerOf(el) {
     if (!el) return null;
     // Live Chess.com exposes the controller directly on el.game; older builds
     // nested it under el.game.game. Try each known shape, then any property.
@@ -44,6 +42,30 @@
     return null;
   }
 
+  // v6.3.4: scan ALL wc-chess-board elements and pick the visible, largest
+  // one with a live controller. Live-game/review pages can contain hidden or
+  // preview boards; blindly using the first match could publish a board that
+  // never changes and stall autoplay.
+  function findGame() {
+    let boards = [];
+    try { boards = Array.from(document.querySelectorAll('wc-chess-board')); } catch (e) {}
+    if (!boards.length) return null;
+    const found = [];
+    for (let i = 0; i < boards.length; i++) {
+      const el = boards[i];
+      const g = controllerOf(el);
+      if (!g) continue;
+      let area = 0;
+      try { const r = el.getBoundingClientRect(); area = Math.max(0, r.width) * Math.max(0, r.height); } catch (e) {}
+      found.push({ g, area, i });
+    }
+    if (!found.length) return null;
+    // Visible boards have positive area; among visible boards take the largest
+    // (the main game board), preserving DOM order on ties.
+    found.sort((a, b) => (b.area - a.area) || (a.i - b.i));
+    return found[0].g;
+  }
+
   function validFen(f) {
     if (typeof f !== 'string' || !f) return false;
     const parts = f.trim().split(/\s+/);
@@ -57,10 +79,11 @@
   // count (main.js uses the ply delta to tell 1-ply/2-ply/resync apart). Read
   // the FEN before and after the metadata and only accept a coherent snapshot.
   function readSnapshot(g) {
-    let fen = null, sans = null, lastMoveRaw = null, playingAsRaw = null, stateRaw = null, gameOverRaw = null;
+    let fen = null, sans = null, historyFens = null, lastMoveRaw = null, playingAsRaw = null, stateRaw = null, gameOverRaw = null;
     try { fen = g.getFEN ? g.getFEN() : null; } catch (e) { fen = null; }
     if (!validFen(fen)) return null;
     try { sans = g.getHistorySANs ? g.getHistorySANs() : null; } catch (e) { sans = null; }
+    try { historyFens = g.getHistoryFENs ? g.getHistoryFENs() : null; } catch (e) { historyFens = null; }
     try { lastMoveRaw = g.getLastMove ? g.getLastMove() : null; } catch (e) { lastMoveRaw = null; }
     try { playingAsRaw = g.getPlayingAs ? g.getPlayingAs() : null; } catch (e) { playingAsRaw = null; }
     try { stateRaw = g.getState ? String(g.getState()) : null; } catch (e) { stateRaw = null; }
@@ -68,7 +91,8 @@
     let fen2 = null;
     try { fen2 = g.getFEN ? g.getFEN() : null; } catch (e) { fen2 = null; }
     if (!validFen(fen2) || fen2.trim() !== fen.trim()) return null;
-    return { fen: fen.trim(), sans, lastMoveRaw, playingAsRaw, stateRaw, gameOverRaw };
+    return { fen: fen.trim(), sans, histFensLen: Array.isArray(historyFens) ? historyFens.length : 0,
+      lastMoveRaw, playingAsRaw, stateRaw, gameOverRaw };
   }
 
   function readState() {
@@ -105,6 +129,13 @@
         sansTail = snap.sans.slice(-12).map(s => String(s));
       }
     } catch (e) {}
+    // Some Chess.com surfaces (restored / daily / review boards) leave
+    // getHistorySANs() empty; fall back to the FEN history length or the last
+    // move's ply number so the ply delta stays meaningful.
+    if (!historyLen && snap.histFensLen) historyLen = snap.histFensLen;
+    if (!historyLen && snap.lastMoveRaw && Number.isFinite(Number(snap.lastMoveRaw.ply)) && Number(snap.lastMoveRaw.ply) > 0) {
+      historyLen = Math.floor(Number(snap.lastMoveRaw.ply));
+    }
     return {
       v: VERSION, at: Date.now(), fen: snap.fen, turn, playingAs, lastMove,
       historyLen, sansTail, state: snap.stateRaw, gameOver: snap.gameOverRaw,
