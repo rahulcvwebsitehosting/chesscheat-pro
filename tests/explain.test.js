@@ -1328,10 +1328,30 @@ check('v6.3.5: Human-mode auto-start watchdog interval runs even when tick() is 
   /Human mode auto-start watchdog \(independent of tick\)/.test(mainSrcForPromo) &&
   /if \(!humanModeEnabled \|\| !autoplayEnabled \|\| hackRunning \|\| autoStartCancelled \|\| autoStartInFlight\) return;/.test(mainSrcForPromo) &&
   /startHumanAutoplayIfNeeded\(3\)/.test(mainSrcForPromo));
+// v6.3.6: live-game Draw/Resign triggers live inside a cc-popover-wrapper-component
+// whose class matches [class*="popover"] and whose text includes "Draw"/"Resign".
+// It is NOT an open confirmation dialog: only an actually open native [popover]
+// (or a real modal) with a visible confirm button counts. This restores autoplay
+// in live human games (auto resign/draw previously held every scheduled move).
+check('v6.3.6: confirmation detection ignores closed cc-popover trigger wrappers and requires real open popovers/confirm controls',
+  /function humanConfirmBoxIsWrapper\(box\)/.test(mainSrcForPromo) &&
+  /popover-wrapper-component/.test(mainSrcForPromo) &&
+  /querySelector\(':scope > \[popover\]'\)/.test(mainSrcForPromo) &&
+  /matches\(':popover-open'\)/.test(mainSrcForPromo) &&
+  /if \(humanConfirmBoxIsWrapper\(box\)\) return false;/.test(mainSrcForPromo) &&
+  /function humanConfirmActionButton\(box, kind\)/.test(mainSrcForPromo) &&
+  /if \(humanConfirmActionButton\(box, kind\)\) return true;/.test(mainSrcForPromo) &&
+  /const btn = humanConfirmActionButton\(box, kind\);\s*\n\s*if \(btn\) \{ clickDomElement\(btn\); return true; \}/.test(mainSrcForPromo));
+check('v6.3.6: resign/abort confirmations accept the Abort label and Abort title (pre-resign live games)',
+  /txt\.includes\('resign'\) \|\| txt\.includes\('abort'\)/.test(mainSrcForPromo) &&
+  /\^\(resign\|abort\|yes\|confirm\|ok\|sure\)/.test(mainSrcForPromo));
+check('v6.3.6: autoplay timer hold is explicit and logged when a real auto-end surface is active',
+  /\(S\.humanConfirmKind \|\| S\.humanAutoEnded \|\|\s*\n\s*humanConfirmDialogOpen\('resign'\) \|\| humanConfirmDialogOpen\('draw'\)\)\) \{/.test(mainSrcForPromo) &&
+  /Autoplay timer held for auto resign\/draw/.test(mainSrcForPromo));
 check('page bridge: manifest declares the MAIN-world document_start content script',
   (() => {
     const man = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
-    return man.version === '6.3.5' && Array.isArray(man.content_scripts) &&
+    return man.version === '6.3.6' && Array.isArray(man.content_scripts) &&
       man.content_scripts.some(cs => cs.world === 'MAIN' && cs.run_at === 'document_start' &&
         Array.isArray(cs.js) && cs.js.includes('scripts/page-bridge.js'));
   })());

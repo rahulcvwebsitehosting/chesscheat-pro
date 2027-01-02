@@ -1,6 +1,6 @@
 {
   "name": "chesscheat-pro",
-  "version": "6.3.5",
+  "version": "6.3.6",
   "description": "Stockfish analysis for Chess.com with plain-English explanations, move-quality badges, an eval bar, Fast/Beast/Human (Elo-calibrated Behavioral Clone)/Brilliant modes, auto resign/draw, and autoplay for games, puzzles, and Puzzle Rush.",
   "scripts": {
     "test": "node tests/explain.test.js",

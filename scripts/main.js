@@ -2240,10 +2240,19 @@ function maybeAutoplay() {
     S.playScheduledFor = null;
     S.playDueAt = 0;
     // An auto resign/draw click or its confirm dialog started while we were
-    // "thinking": never also play a move behind the site modal.
+    // "thinking": never also play a move behind the site modal. Only our own
+    // pending auto-end or a REAL visible confirm dialog counts — never the
+    // site's Draw/Resign trigger buttons: since v6.3.x they live inside a
+    // `cc-popover-wrapper-component` (class contains "popover", text contains
+    // "Draw"/"Resign"), which used to make humanConfirmDialogOpen() true on
+    // every live game page and silently skip every scheduled move forever.
     if (humanModeEnabled && autoResignDrawEnabled &&
         (S.humanConfirmKind || S.humanAutoEnded ||
-         humanConfirmDialogOpen('resign') || humanConfirmDialogOpen('draw'))) return;
+         humanConfirmDialogOpen('resign') || humanConfirmDialogOpen('draw'))) {
+      const why = S.humanConfirmKind || (S.humanAutoEnded ? 'ended' : 'confirm dialog open');
+      console.log('[ChessCheat] Autoplay timer held for auto resign/draw (' + why + ')');
+      return;
+    }
     if (autoplayEnabled && hackRunning && isYourTurn() &&
         (S.mode === 'game' || S.turnConfirmed) && S.fenPart && S.analysis &&
         S.analysis.fenPart === S.fenPart && !S.playing) {
@@ -3608,38 +3617,85 @@ function clickHumanGameAction(kind) {
   return true;
 }
 const HUMAN_CONFIRM_SEL = '[role="dialog"], [class*="modal"], [class*="dialog"], [class*="popover"], [class*="popup"], [class*="confirmation"]';
+// v6.3.6: Chess.com's current Draw/Resign/Abort buttons are wrapped in a
+// cc-confirmation-popover whose root is `cc-popover-wrapper-component_…` —
+// it matches `[class*="popover"]` AND contains the trigger button label
+// ("Draw"/"Resign"), so treating every matching element as an open confirm
+// dialog made humanConfirmDialogOpen() permanently true on live human games
+// (stalling autoplay forever) and made clickHumanConfirm() click the trigger
+// instead of the confirm button. A popover trigger wrapper is NOT a dialog:
+// only the popover itself (open native [popover]) or a real visible
+// modal/dialog with a confirm control for the action counts.
+function humanConfirmBoxIsWrapper(box) {
+  try {
+    if (box.matches && box.matches('[class*="popover-wrapper-component"]')) return true;
+    if (box.querySelector && box.querySelector(':scope > [popover]')) return true;
+  } catch (e) {}
+  return false;
+}
 function humanConfirmBoxVisible(box) {
   if (!box || (box.closest && box.closest('#cc-panel'))) return false;
+  if (humanConfirmBoxIsWrapper(box)) return false;
+  if (box.closest && box.closest('nav, header, footer, [hidden], [aria-hidden="true"]')) return false;
+  // Native popover: only counts while actually open (closed popovers stay in
+  // the DOM with display:none / zero size).
+  try {
+    if (box.matches && box.matches('[popover]')) {
+      let open = false;
+      try { open = box.matches(':popover-open'); } catch (e) { open = false; }
+      if (!open) return false;
+    }
+  } catch (e) {}
   const br = box.getBoundingClientRect ? box.getBoundingClientRect() : null;
-  return !!(br && br.width && br.height);
+  if (!br || !br.width || !br.height) return false;
+  const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+  if (vw && vh && (br.right <= 0 || br.bottom <= 0 || br.left >= vw || br.top >= vh)) return false;
+  try {
+    const cs = window.getComputedStyle ? window.getComputedStyle(box) : null;
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' ||
+        cs.pointerEvents === 'none' || parseFloat(cs.opacity) === 0)) return false;
+  } catch (e) {}
+  return true;
+}
+function humanConfirmTextMatches(box, kind) {
+  const txt = (box.textContent || '').replace(/\s+/g, ' ').toLowerCase();
+  // The Resign button doubles as "Abort" before the site allows resigning.
+  return kind === 'resign'
+    ? (txt.includes('resign') || txt.includes('abort'))
+    : txt.includes('draw');
+}
+function humanConfirmActionButton(box, kind) {
+  const want = kind === 'resign' ? 'resign' : 'draw';
+  for (const el of box.querySelectorAll('button, [role="button"], a, [data-cy]')) {
+    if (!humanActionButtonVisible(el)) continue;
+    const label = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+    if (/(cancel|^no$|close|dismiss|back)/i.test(label)) continue;
+    const cy = String(el.getAttribute('data-cy') || '');
+    const ok = want === 'resign'
+      ? (/^(resign|abort|yes|confirm|ok|sure)\b/i.test(label) || /resign|abort/i.test(cy))
+      : (/^(offer( draw)?|draw|send|yes|confirm|ok|claim)\b/i.test(label) || /draw/i.test(cy));
+    if (!ok) continue;
+    return el;
+  }
+  return null;
 }
 function humanConfirmDialogOpen(kind) {
-  const want = kind === 'resign' ? 'resign' : 'draw';
   for (const box of document.querySelectorAll(HUMAN_CONFIRM_SEL)) {
     if (!humanConfirmBoxVisible(box)) continue;
-    if ((box.textContent || '').replace(/\s+/g, ' ').toLowerCase().includes(want)) return true;
+    if (!humanConfirmTextMatches(box, kind)) continue;
+    // Must be an actual confirmation surface with a real confirm control —
+    // not a trigger wrapper, tooltip, menu or game-over modal mentioning the word.
+    if (humanConfirmActionButton(box, kind)) return true;
   }
   return false;
 }
 // Follow-up click for Chess.com's "Resign game?" / draw confirmation modal.
 function clickHumanConfirm(kind) {
-  const want = kind === 'resign' ? 'resign' : 'draw';
   for (const box of document.querySelectorAll(HUMAN_CONFIRM_SEL)) {
     if (!humanConfirmBoxVisible(box)) continue;
-    const boxTxt = (box.textContent || '').replace(/\s+/g, ' ').toLowerCase();
-    if (!boxTxt.includes(want)) continue;
-    for (const el of box.querySelectorAll('button, [role="button"], a, [data-cy]')) {
-      if (!humanActionButtonVisible(el)) continue;
-      const label = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
-      if (/(cancel|^no$|close|dismiss|back)/i.test(label)) continue;
-      const cy = String(el.getAttribute('data-cy') || '');
-      const ok = want === 'resign'
-        ? (/^(resign|yes|confirm|ok|sure)\b/i.test(label) || /resign/i.test(cy))
-        : (/^(offer( draw)?|draw|send|yes|confirm|ok)\b/i.test(label) || /draw/i.test(cy));
-      if (!ok) continue;
-      clickDomElement(el);
-      return true;
-    }
+    if (!humanConfirmTextMatches(box, kind)) continue;
+    const btn = humanConfirmActionButton(box, kind);
+    if (btn) { clickDomElement(btn); return true; }
   }
   return false;
 }
