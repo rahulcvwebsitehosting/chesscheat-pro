@@ -69,6 +69,31 @@ function saveSettings() {
   } catch (e) {}
 }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+// Sleep used inside synthetic move gestures and board-outcome polling.
+// Chromium throttles setTimeout in hidden tabs to >= 1s, so a Human-mode drag
+// (~20 tiny waits) or a 90ms poll took 20s+ whenever the game tab lost focus
+// (another tab, the Chess.com premove-settings helper, the user switching
+// tabs) — the clock ran while the first move sat at "Playing e2→e4…".
+// Short waits therefore use a MessageChannel timer while the page is hidden
+// (not subject to background timer throttling); visible tabs keep setTimeout.
+function actionSleep(ms) {
+  const hidden = typeof document !== 'undefined' && document.hidden;
+  if (!hidden || !(ms > 0) || ms > 300 || typeof MessageChannel === 'undefined') return sleep(ms);
+  return new Promise((resolve) => {
+    let ch;
+    try { ch = new MessageChannel(); } catch (e) { setTimeout(resolve, ms); return; }
+    const deadline = Date.now() + ms;
+    const done = () => {
+      try { ch.port1.onmessage = null; ch.port1.close(); ch.port2.close(); } catch (e) {}
+      resolve();
+    };
+    ch.port1.onmessage = () => {
+      if (Date.now() >= deadline) done();
+      else { try { ch.port2.postMessage(0); } catch (e) { done(); } }
+    };
+    try { ch.port2.postMessage(0); } catch (e) { setTimeout(resolve, ms); }
+  });
+}
 // Autoplay status text shared by the panel sync and the toggle handlers.
 function autoplayStatusText() {
   if (!autoplayEnabled) return 'Off';
@@ -1636,13 +1661,13 @@ async function dragMove(uci, kind, shouldAbort) {
     // pointers; a little arc/overshoot + hand tremor looks like a person.
     const jx = (Math.random() - 0.5) * 4, jy = (Math.random() - 0.5) * 4;
     fireTypes(src, ['pointerover', 'mouseover'], a.x + jx, a.y + jy, 0);
-    await sleep(35 + Math.random() * 90);
+    await actionSleep(35 + Math.random() * 90);
     if (abortRequested()) return false;
     fireTypes(src, k.down, a.x + jx, a.y + jy, 1);
-    await sleep(45 + Math.random() * 80);
+    await actionSleep(45 + Math.random() * 80);
     if (abortRequested()) return abortDrag();
     fireTypes(boardEl, k.move, a.x + 3 + Math.random() * 3, a.y + (Math.random() - 0.5) * 3, 1);
-    await sleep(18 + Math.random() * 30);
+    await actionSleep(18 + Math.random() * 30);
     if (abortRequested()) return abortDrag();
     const dx = b.x - a.x, dy = b.y - a.y;
     const len = Math.hypot(dx, dy) || 1;
@@ -1658,25 +1683,25 @@ async function dragMove(uci, kind, shouldAbort) {
       px = a.x + dx * e + nx * arc * belly + (Math.random() - 0.5) * decay;
       py = a.y + dy * e + ny * arc * belly + (Math.random() - 0.5) * decay;
       fireTypes(boardEl, k.move, px, py, 1);
-      await sleep(7 + Math.random() * 20);
+      await actionSleep(7 + Math.random() * 20);
       if (abortRequested()) return abortDrag();
     }
-    await sleep(20 + Math.random() * 55); // brief hover before release
+    await actionSleep(20 + Math.random() * 55); // brief hover before release
     if (abortRequested()) return abortDrag();
   } else {
     const turbo = brilliantModeEnabled && S.mode === 'game';
     fireTypes(src, ['pointerover', 'mouseover'], a.x, a.y, 0);
     fireTypes(src, k.down, a.x, a.y, 1);
-    await sleep(turbo ? 32 : 60); // let the drag "grab" register before moving
+    await actionSleep(turbo ? 32 : 60); // let the drag "grab" register before moving
     if (abortRequested()) return abortDrag();
     // A tiny move inside the source square crosses Chess.com's drag threshold.
     fireTypes(boardEl, k.move, a.x + 3, a.y, 1);
-    await sleep(turbo ? 12 : 25);
+    await actionSleep(turbo ? 12 : 25);
     if (abortRequested()) return abortDrag();
     for (const t of [0.3, 0.55, 0.8, 1]) {
       const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
       fireTypes(boardEl, k.move, x, y, 1);
-      await sleep(turbo ? 14 : 35);
+      await actionSleep(turbo ? 14 : 35);
       if (abortRequested()) return abortDrag();
     }
   }
@@ -1685,7 +1710,7 @@ async function dragMove(uci, kind, shouldAbort) {
   if (humanLike) {
     const rx = b.x + (Math.random() - 0.5) * 3, ry = b.y + (Math.random() - 0.5) * 3;
     fireTypes(drop, k.move, rx, ry, 1);
-    await sleep(8 + Math.random() * 18);
+    await actionSleep(8 + Math.random() * 18);
     if (abortRequested()) return abortDrag();
     fireTypes(drop, k.up, rx, ry, 0);
   } else {
@@ -1717,9 +1742,9 @@ async function clickMove(uci, kind) {
     const jx = humanLike ? (Math.random() - 0.5) * 4 : 0;
     const jy = humanLike ? (Math.random() - 0.5) * 4 : 0;
     fireTypes(el, ['pointerover', 'mouseover'], p.x + jx, p.y + jy, 0);
-    if (humanLike) await sleep(12 + Math.random() * 28);
+    if (humanLike) await actionSleep(12 + Math.random() * 28);
     fireTypes(el, k.down, p.x + jx, p.y + jy, 1);
-    await sleep(humanLike ? (55 + Math.random() * 70) : 70);
+    await actionSleep(humanLike ? (55 + Math.random() * 70) : 70);
     fireTypes(el, k.up, p.x + jx, p.y + jy, 0);
     try {
       el.dispatchEvent(new MouseEvent('click', {
@@ -1727,7 +1752,7 @@ async function clickMove(uci, kind) {
         clientX: p.x + jx, clientY: p.y + jy, button: 0,
       }));
     } catch (e) {}
-    await sleep(humanLike ? (110 + Math.random() * 80) : 140); // selection/picker needs a beat to register
+    await actionSleep(humanLike ? (110 + Math.random() * 80) : 140); // selection/picker needs a beat to register
   }
   if (uci[4]) await tryPromotionPicker(uci, prePieces, expectedFenAfter(S.board, uci));
   return true;
@@ -1838,7 +1863,7 @@ async function tryPromotionPicker(uci, prePieces, expectedFen) {
     if (best) {
       firePointer('pointerdown', best.cx, best.cy, best.el);
       firePointer('mousedown', best.cx, best.cy, best.el);
-      await sleep(35);
+      await actionSleep(35);
       firePointer('pointerup', best.cx, best.cy, best.el);
       firePointer('mouseup', best.cx, best.cy, best.el);
       try {
@@ -1848,7 +1873,7 @@ async function tryPromotionPicker(uci, prePieces, expectedFen) {
         }));
       } catch (e) {}
       for (let v = 0; v < 10; v++) {
-        await sleep(80);
+        await actionSleep(80);
         const now = liveBoardFen();
         if (expectedFen ? now === expectedFen : now !== (S.fenPart || '')) return true;
       }
@@ -1858,7 +1883,7 @@ async function tryPromotionPicker(uci, prePieces, expectedFen) {
       // input method instead of spinning for 3+ seconds.
       if (i >= 6 && !promoPickerOpen()) return false;
     }
-    await sleep(75);
+    await actionSleep(75);
   }
   return false;
 }
@@ -1912,7 +1937,7 @@ async function waitBoardOutcome(startFen, expectedFen, timeoutMs, ctx) {
   const isPlayedFen = (f) => (expectedFen && f === expectedFen) ||
     (!!f && f !== startFen && followedByOpponentReply(expectedFromCtx, ourMover, f));
   while (Date.now() < deadline) {
-    await sleep(90);
+    await actionSleep(90);
     const nowFen = liveBoardFen();
     if (isPlayedFen(nowFen)) return 'played';
     if (nowFen === startFen) { lastFen = null; stable = 0; continue; }
@@ -2000,7 +2025,7 @@ async function playBestMove(uci) {
       outcome = await waitBoardOutcome(startFen, expectedFen,
         uci[4] ? 2400 : (i === 0 ? 1400 : 1100), outcomeCtx);
       if (outcome !== 'none') break;
-      await sleep(120); // let the board settle before the next method
+      await actionSleep(120); // let the board settle before the next method
     }
     played = outcome === 'played';
     wrongResult = outcome === 'wrong';
@@ -2362,22 +2387,20 @@ function chessComPremovesKnownOff() {
   } catch (e) { return false; }
 }
 function requestChessComPremoveSetup(force) {
-  let previous = null;
-  try { previous = JSON.parse(localStorage.getItem('cc-premove-setup-res') || 'null'); } catch (e) {}
-  if (!force && previous && (previous.status === 'enabled' || previous.status === 'already')) return false;
-  let auto = null;
-  try { auto = JSON.parse(localStorage.getItem('cc-premove-setup-auto') || 'null'); } catch (e) {}
-  if (!force && auto && auto.at && Date.now() - auto.at < 7 * 86400000) return false;
-  // Automatic setup (toggling Human mode / premoves / autoplay) must never
-  // yank focus away mid-game: opening a settings tab while a game is being
-  // watched freezes this tab's timers/input and can leave the game hanging.
-  // Manual "Turn on Chess.com premoves" presses (force) always open it.
-  if (!force && hackRunning) {
-    console.log('[ChessCheat] Premove setup helper skipped while a game is running — use the "Turn on Chess.com premoves" button if needed');
+  // v6.3.5: ONLY the explicit "Turn on Chess.com premoves" button may open the
+  // settings tab. Automatic opening (toggling Human / premoves / autoplay)
+  // stole focus from the game tab while a game was on screen; the hidden tab
+  // got background-throttled and the first move sat at "Playing e2→e4…" while
+  // the clock ran down (and for guests the settings URL redirects to a login
+  // tab that never closes). Premoves are enabled by default on Chess.com and
+  // Human premoves only ever queue forced replies, so auto-opening is not
+  // worth the risk — the manual button below remains for anyone who needs it.
+  if (!force) {
+    console.log('[ChessCheat] Premove settings helper is manual-only — click "Turn on Chess.com premoves" if the site setting is off');
     return false;
   }
   try {
-    localStorage.setItem('cc-premove-setup-req', JSON.stringify({ at: Date.now(), force: !!force }));
+    localStorage.setItem('cc-premove-setup-req', JSON.stringify({ at: Date.now(), force: true }));
     localStorage.setItem('cc-premove-setup-auto', JSON.stringify({ at: Date.now() }));
   } catch (e) {}
   if (isChessComSettingsPage()) { runPremoveSetupHelper(); return true; }
@@ -3931,8 +3954,8 @@ function tick() {
       // let the fresh analysis below handle the new position. A missed DOM
       // diff can therefore never leave the turn stuck on the wrong side.
       S.preAmbiguousBoard = null;
-      if (S.mode === 'game' && (bridge.playingAs === 'w' || bridge.playingAs === 'b')) S.yourColor = bridge.playingAs;
-      else if (S.mode !== 'game') S.yourColor = S.bottomColor;
+      if (bridge.playingAs === 'w' || bridge.playingAs === 'b') S.yourColor = bridge.playingAs;
+      else S.yourColor = S.bottomColor; // no playingAs (analysis/restored board): bottom is the player
       S.sideToMove = bridge.turn;
       S.turnConfirmed = true; S.turnSource = 'bridge';
       S.lastMoveHighlight = bridge.lastMove
@@ -4032,7 +4055,8 @@ function tick() {
       // A brand-new position (next Puzzle Rush puzzle — same URL!, new
       // puzzle, new game/rematch), NOT a move. Never just alternate the turn
       // here (the old bug): re-derive everything for this position.
-      S.yourColor = S.bottomColor; // solver/player colour for THIS puzzle
+      S.yourColor = (S.mode === 'game' && bridgeActive && (bridge.playingAs === 'w' || bridge.playingAs === 'b'))
+        ? bridge.playingAs : S.bottomColor; // player/solver colour for THIS position
       S.preAmbiguousBoard = null;
       S.oppPaceMs = null; S.oppTurnStartedAt = 0; // new game/puzzle: pace re-learns
       S.humanTilt = 0; S.humanStreak = 0; S.humanPlan = null; S.humanPrevThinkMs = 0; S.humanStyle = humanNewStyle(); // fresh game, fresh player
@@ -4132,9 +4156,13 @@ function tick() {
     applyBridgeAnchor(bridge, S.board);
     // Also keep our colour anchored to the game controller's playingAs in
     // games (a rematch can swap colours; a flipped board must not change who
-    // we play). In puzzles/Rush the solver is always the bottom-side player.
-    if (S.mode === 'game' && (bridge.playingAs === 'w' || bridge.playingAs === 'b')) S.yourColor = bridge.playingAs;
-    else if (S.mode !== 'game') S.yourColor = S.bottomColor;
+    // we play). When the controller has no playingAs (analysis boards, some
+    // restored/live views) or in puzzles/Rush, the bottom side is the player/
+    // solver — keep yourColor synced with the CURRENT orientation so a board
+    // that flips after startAnalysis can never leave autoplay waiting on the
+    // wrong colour.
+    if (bridge.playingAs === 'w' || bridge.playingAs === 'b') S.yourColor = bridge.playingAs;
+    else S.yourColor = S.bottomColor;
     if (prevSide !== S.sideToMove || prevColor !== S.yourColor) {
       console.log('[ChessCheat] Turn resync:', prevSide, '→', S.sideToMove,
         prevColor !== S.yourColor ? '(yourColor ' + prevColor + '→' + S.yourColor + ', bridge)' : '(bridge)');
@@ -4619,9 +4647,9 @@ function initialize() {
       autoplayEnabled = true;
       if (autoplayToggle) autoplayToggle.checked = true;
       if (autoplayStatus) autoplayStatus.textContent = autoplayStatusText();
-      // Premoves need Chess.com's own "Enable Premoves" setting on; open the
-      // settings helper once (auto rate-limited, fail-open) when autoplay is on.
-      if (humanPremoveEnabled) requestChessComPremoveSetup(false);
+      // Note: the Chess.com premove-settings helper is manual-only (the
+      // "Turn on Chess.com premoves" button) — auto-opening a tab here stole
+      // focus mid-game and stalled the first move while the clock ran.
     }
     saveSettings();
     syncFastUI();
@@ -4655,7 +4683,6 @@ function initialize() {
     if (!humanPremoveEnabled) { S.premove = null; S.premoveCheckedKey = ''; }
     saveSettings();
     syncFastUI();
-    if (humanPremoveEnabled && humanModeEnabled && autoplayEnabled) requestChessComPremoveSetup(false);
   });
 
   if (premoveSetupBtn) premoveSetupBtn.addEventListener('click', () => {
@@ -4734,7 +4761,6 @@ function initialize() {
     autoplayStatus.textContent = autoplayStatusText();
     if (autoplayEnabled) {
       maybeAutoplay();
-      if (humanModeEnabled && humanPremoveEnabled) requestChessComPremoveSetup(false);
     }
   });
 
@@ -4773,6 +4799,25 @@ function initialize() {
   setInterval(checkRankPush, 800);
   // Pick up the result written by the settings tab that enabled premoves.
   setInterval(syncPremoveSetupUI, 1500);
+  // Human mode auto-start watchdog (independent of tick): starts analysis/
+  // autoplay even when no board existed during initialize()'s retry window —
+  // e.g. SPA navigation into a game/puzzle after a long matchmaking wait, a
+  // late-rendered or restored board. Respects a manual Stop; shares the 4s
+  // throttle with tick()'s watchdog so the two never race.
+  setInterval(() => {
+    if (!humanModeEnabled || !autoplayEnabled || hackRunning || autoStartCancelled || autoStartInFlight) return;
+    const now = Date.now();
+    if (now - (S.lastHumanAutoStartAt || 0) < 4000) return;
+    try {
+      const boardEl = activeBoardEl();
+      if (!boardEl) return;
+      const bridge = readPageBridgeState();
+      const fen = (bridge && isValidFenPart(bridge.boardFen)) ? bridge.boardFen : getFenString();
+      if (!isValidFenPart(fen)) return;
+      S.lastHumanAutoStartAt = now;
+      startHumanAutoplayIfNeeded(3);
+    } catch (e) {}
+  }, 2000);
 
   // Auto-resume a remembered session (Rank Push clicks New Game → Chess.com
   // may reload the board page → fresh content script). Without this the

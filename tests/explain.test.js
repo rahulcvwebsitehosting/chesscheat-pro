@@ -1302,10 +1302,36 @@ check('v6.3.4: bridge + live-board FEN work in every mode; game URLs are never m
   /play\\\/online/.test(mainSrcForPromo) &&
   /querySelectorAll\('wc-chess-board'\)/.test(bridgeSrcForModes) &&
   /histFensLen/.test(bridgeSrcForModes));
+// v6.3.5: first-move reliability — never auto-open a foreground premove-settings
+// tab mid-game, keep human drags working in hidden tabs, sync yourColor when
+// the bridge has no playingAs (analysis/flipped/restored boards), and run a
+// Human-mode auto-start watchdog independent of tick().
+check('v6.3.5: premove-settings helper is manual-only (no automatic foreground tab that steals focus mid-game)',
+  /function requestChessComPremoveSetup\(force\)/.test(mainSrcForPromo) &&
+  /if \(!force\) \{/.test(mainSrcForPromo) &&
+  /Premove settings helper is manual-only/.test(mainSrcForPromo) &&
+  (mainSrcForPromo.match(/requestChessComPremoveSetup\(false\)/g) || []).length === 0 &&
+  /requestChessComPremoveSetup\(true\)/.test(mainSrcForPromo));
+check('v6.3.5: human drag/poll sleeps use MessageChannel pacing when the tab is hidden (no 20s background stall)',
+  /function actionSleep\(ms\)/.test(mainSrcForPromo) &&
+  /typeof MessageChannel === 'undefined'/.test(mainSrcForPromo) &&
+  /new MessageChannel\(\)/.test(mainSrcForPromo) &&
+  /const hidden = typeof document !== 'undefined' && document\.hidden/.test(mainSrcForPromo) &&
+  /await actionSleep\(35 \+ Math\.random\(\) \* 90\)/.test(mainSrcForPromo) &&
+  /await actionSleep\(90\)/.test(mainSrcForPromo) &&
+  /await actionSleep\(120\)/.test(mainSrcForPromo));
+check('v6.3.5: yourColor falls back to bottomColor when the bridge has no playingAs (flipped analysis/live boards)',
+  /if \(bridge\.playingAs === 'w' \|\| bridge\.playingAs === 'b'\) S\.yourColor = bridge\.playingAs;\s*\n\s*else S\.yourColor = S\.bottomColor;/.test(mainSrcForPromo) &&
+  (mainSrcForPromo.match(/else S\.yourColor = S\.bottomColor;/g) || []).length >= 2 &&
+  /S\.mode === 'game' && bridgeActive && \(bridge\.playingAs === 'w' \|\| bridge\.playingAs === 'b'\)/.test(mainSrcForPromo));
+check('v6.3.5: Human-mode auto-start watchdog interval runs even when tick() is not running yet',
+  /Human mode auto-start watchdog \(independent of tick\)/.test(mainSrcForPromo) &&
+  /if \(!humanModeEnabled \|\| !autoplayEnabled \|\| hackRunning \|\| autoStartCancelled \|\| autoStartInFlight\) return;/.test(mainSrcForPromo) &&
+  /startHumanAutoplayIfNeeded\(3\)/.test(mainSrcForPromo));
 check('page bridge: manifest declares the MAIN-world document_start content script',
   (() => {
     const man = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
-    return man.version === '6.3.4' && Array.isArray(man.content_scripts) &&
+    return man.version === '6.3.5' && Array.isArray(man.content_scripts) &&
       man.content_scripts.some(cs => cs.world === 'MAIN' && cs.run_at === 'document_start' &&
         Array.isArray(cs.js) && cs.js.includes('scripts/page-bridge.js'));
   })());
